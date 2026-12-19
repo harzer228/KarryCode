@@ -80,6 +80,7 @@ pub(in crate::native) struct TabBarItem {
     pub busy: bool,
     pub asking: bool,
     pub conflict: bool,
+    pub queued: bool,
     pub done: bool,
     pub temporary: bool,
 }

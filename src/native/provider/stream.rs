@@ -33,6 +33,11 @@ pub(in crate::native) struct Usage {
     pub(in crate::native) input: Option<u32>,
     pub(in crate::native) output: Option<u32>,
     pub(in crate::native) cached: Option<u32>,
+    pub(in crate::native) cache_write: Option<u32>,
+    // Anthropic reports ordinary input and cache counters in separate fields.
+    // Keep the original value across partial, possibly repeated SSE events.
+    ordinary_input: Option<u32>,
+    separate_cache: bool,
     pub(in crate::native) reasoning: Option<u32>,
 }
 
@@ -44,23 +49,31 @@ impl Usage {
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
         };
-        let cache_read = number("cache_read_input_tokens");
-        self.input = number("input_tokens")
+        let read = number("cache_read_input_tokens");
+        let write = number("cache_creation_input_tokens");
+        self.separate_cache |= read.is_some() || write.is_some();
+        self.ordinary_input = number("input_tokens")
             .or_else(|| number("prompt_tokens"))
-            .map(|tokens| {
-                tokens
-                    .saturating_add(number("cache_creation_input_tokens").unwrap_or_default())
-                    .saturating_add(cache_read.unwrap_or_default())
-            })
-            .or(self.input);
+            .or(self.ordinary_input);
+        self.cached = read
+            .or_else(|| nested("prompt_tokens_details", "cached_tokens"))
+            .or_else(|| nested("input_tokens_details", "cached_tokens"))
+            .or(self.cached);
+        self.cache_write = write
+            .or_else(|| nested("prompt_tokens_details", "cache_write_tokens"))
+            .or_else(|| nested("input_tokens_details", "cache_write_tokens"))
+            .or(self.cache_write);
+        self.input = self.ordinary_input.map(|n| {
+            if self.separate_cache {
+                n.saturating_add(self.cached.unwrap_or_default())
+                    .saturating_add(self.cache_write.unwrap_or_default())
+            } else {
+                n
+            }
+        });
         self.output = number("output_tokens")
             .or_else(|| number("completion_tokens"))
             .or(self.output);
-        self.cached = nested("prompt_tokens_details", "cached_tokens")
-            .or_else(|| nested("input_tokens_details", "cached_tokens"))
-            .or(cache_read)
-            .filter(|&n| n > 0)
-            .or(self.cached);
         self.reasoning = nested("completion_tokens_details", "reasoning_tokens")
             .or_else(|| nested("output_tokens_details", "reasoning_tokens"))
             .filter(|&n| n > 0)
@@ -85,6 +98,20 @@ impl std::fmt::Display for InterruptedStream {
 }
 
 impl std::error::Error for InterruptedStream {}
+
+#[derive(Debug)]
+pub(super) struct OutputTruncated;
+
+impl std::fmt::Display for OutputTruncated {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(tr!(
+            "Сервер прервал ответ по лимиту токенов. Проверь «Выход» в /model.",
+            "Provider output limit reached. Check Output in /model."
+        ))
+    }
+}
+
+impl std::error::Error for OutputTruncated {}
 
 #[derive(Debug, Default)]
 pub(in crate::native) struct ToolCall {
@@ -224,14 +251,10 @@ pub(in crate::native) fn decode_stream_mode(
             ));
             bail!("{}", detail.chars().take(1200).collect::<String>());
         }
-        ensure!(
-            event["delta"]["stop_reason"] != "max_tokens"
-                && event["choices"][0]["finish_reason"] != "length",
-            tr!(
-                "Достигнут лимит выхода модели. Увеличь «Выход» в /model или сократи задачу.",
-                "Model output limit reached. Increase Output in /model or shorten the task."
-            )
-        );
+        // The last Chat Completions event can also contain the final text delta.
+        // Publish the text, but never return a truncated tool call as a Reply.
+        let truncated = event["delta"]["stop_reason"] == "max_tokens"
+            || event["choices"][0]["finish_reason"] == "length";
         if event["type"] == "message_stop" {
             complete = true;
         }
@@ -295,13 +318,7 @@ pub(in crate::native) fn decode_stream_mode(
                 Some("response.incomplete")
                     if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" =>
                 {
-                    bail!(
-                        "{}",
-                        tr!(
-                            "Достигнут лимит выхода модели. Увеличь «Выход» в /model или сократи задачу.",
-                            "Model output limit reached. Increase Output in /model or shorten the task."
-                        )
-                    );
+                    return Err(OutputTruncated.into());
                 }
                 Some("response.failed" | "response.incomplete") => {
                     bail!(
@@ -402,6 +419,9 @@ pub(in crate::native) fn decode_stream_mode(
                 let _ = sender.send(Delta::Content(text.to_owned()));
             }
         }
+        if truncated {
+            return Err(OutputTruncated.into());
+        }
     }
     if !complete || (output.is_empty() && reasoning.is_empty() && tools.is_empty()) {
         let body = plain.trim();
@@ -455,6 +475,47 @@ pub(in crate::native) fn decode_stream_mode(
 mod summary_tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn length_stop_preserves_text_but_never_returns_a_truncated_call() {
+        let cancel = AtomicBool::new(false);
+        for (anthropic, responses, event) in [
+            (
+                false,
+                false,
+                json!({"choices":[{"finish_reason":"length","delta":{
+                    "content":"partial text","tool_calls":[{"id":"cut","function":{"name":"project","arguments":"{"}}]
+                }}]}),
+            ),
+            (
+                true,
+                false,
+                json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"}}),
+            ),
+            (
+                false,
+                true,
+                json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+            ),
+        ] {
+            let (tx, rx) = mpsc::channel();
+            let err = decode_stream_mode(
+                Cursor::new(format!("data: {event}\n")),
+                anthropic,
+                responses,
+                &cancel,
+                tx,
+            )
+            .unwrap_err();
+            assert!(err.is::<OutputTruncated>(), "{err}");
+            if !anthropic && !responses {
+                assert_eq!(
+                    rx.try_recv().unwrap(),
+                    Delta::Content("partial text".into())
+                );
+            }
+        }
+    }
 
     #[test]
     fn tui12_12_public_summary_isolated_from_raw_reasoning() -> Result<()> {
@@ -536,6 +597,38 @@ mod tests {
                 .as_deref()
                 .is_some_and(|detail| !detail.is_empty())
         );
+    }
+
+    #[test]
+    fn context_status_partial_and_repeated_usage() {
+        let mut usage = Usage::default();
+        usage.update(&json!({"input_tokens":500}));
+        assert_eq!(usage.cached, None);
+        usage.update(&json!({"cache_creation_input_tokens":100}));
+        for _ in 0..2 {
+            usage.update(&json!({"cache_read_input_tokens":400}));
+            usage.update(&json!({"input_tokens":500,"output_tokens":30}));
+        }
+        assert_eq!(
+            (usage.input, usage.cached, usage.cache_write),
+            (Some(1000), Some(400), Some(100))
+        );
+        for (total, details) in [
+            ("prompt_tokens", "prompt_tokens_details"),
+            ("input_tokens", "input_tokens_details"),
+        ] {
+            let mut u = Usage::default();
+            u.update(&json!({total:1200, details:{"cached_tokens":800,"cache_write_tokens":100}}));
+            assert_eq!(
+                (u.input, u.cached, u.cache_write),
+                (Some(1200), Some(800), Some(100))
+            );
+            u.update(&json!({details:{"cached_tokens":0}}));
+            assert_eq!(
+                (u.input, u.cached, u.cache_write),
+                (Some(1200), Some(0), Some(100))
+            );
+        }
     }
 
     #[test]

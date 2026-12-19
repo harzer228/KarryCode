@@ -6,7 +6,19 @@ use super::commands::{
 };
 use super::*;
 
-const MAX_TOOL_ROUNDS: usize = 96;
+pub(super) const MAX_TOOL_ROUNDS: usize = 96;
+
+pub(super) fn save_partial_reply(history: &mut Vec<Message>, output: String) {
+    let partial = output.trim_start();
+    if partial.is_empty() || partial.starts_with('{') || partial.starts_with("```json") {
+        return;
+    }
+    history.push(Message {
+        role: "interrupted".into(),
+        content: output,
+        ..Default::default()
+    });
+}
 
 pub(super) struct BackgroundTurn {
     pub op_key: events::OpKey,
@@ -25,6 +37,11 @@ pub(super) struct BackgroundTurn {
     pub stream_retries: usize,
     pub repeated_failure: Option<(String, String)>,
     pub pending_reply: Option<Reply>,
+    pub progress: Option<actions::RoundProgress>,
+    // Snapshot the owning project's prompt and tools when focus moves away.
+    pub mode: RequestMode,
+    pub extra: String,
+    pub installed_tools: Vec<extensions::Tool>,
 }
 
 pub(super) enum TurnOutcome {
@@ -113,6 +130,16 @@ impl Agent<'_> {
                 extensions::Registry::load(self.root, directory, &self.state.settings.extensions)
                     .tools(mode)
             };
+            let progress = resumed.as_mut().and_then(|bg| bg.progress.take());
+            let extra = turn_context(
+                &self.skills,
+                &self.hub,
+                directory,
+                self.screen.permission_mode(),
+                &draft,
+                mode,
+                &preferences,
+            );
             let (
                 input_tokens,
                 op_key,
@@ -135,15 +162,6 @@ impl Agent<'_> {
                 )
             } else {
                 let messages = self.history.clone();
-                let extra = turn_context(
-                    &self.skills,
-                    &self.hub,
-                    directory,
-                    self.screen.permission_mode(),
-                    &draft,
-                    mode,
-                    &preferences,
-                );
                 let mut prepared = prepare_work_request_with_extensions(
                     &provider,
                     &messages,
@@ -186,7 +204,8 @@ impl Agent<'_> {
                         compact::Outcome::Skipped => {}
                     }
                 }
-                self.screen.set_input_estimate(input_estimate(&prepared));
+                self.screen
+                    .sync_request(&prepared, &provider, &self.history);
                 let mut request_plan = match prepared {
                     Ok(plan) => plan,
                     Err(error) => {
@@ -208,6 +227,7 @@ impl Agent<'_> {
                 }
                 let input_tokens = request_plan.input_tokens;
                 let op_key = self.keys.next_op();
+                self.screen.begin_request(op_key, !self.images.is_empty());
                 let chat_only = provider.chat_only;
                 let reply_started = std::time::Instant::now();
                 let limit = self
@@ -242,6 +262,7 @@ impl Agent<'_> {
                 .unwrap_or_else(std::time::Instant::now);
             let mut needs_draw = true;
             let mut turn_canceled = false;
+            let mut switch_to = None;
             if pre_finished_reply.is_none() {
                 loop {
                     if self.poll_background_turns()? {
@@ -307,30 +328,8 @@ impl Agent<'_> {
                                 )
                             }) =>
                         {
-                            let tab_cmd = tabs::parse_control(&command).unwrap();
-                            self.plan = draft;
-                            self.bg_turns.insert(
-                                self.session_id,
-                                BackgroundTurn {
-                                    op_key,
-                                    canceled,
-                                    rx: env_rx,
-                                    resolved: turn_resolved.clone(),
-                                    turn_mode,
-                                    input_tokens,
-                                    reply_started,
-                                    pool_batch,
-                                    chat_only,
-                                    draft_plan: self.plan.clone(),
-                                    settings_changed,
-                                    label: label.to_owned(),
-                                    step,
-                                    stream_retries,
-                                    repeated_failure,
-                                    pending_reply: None,
-                                },
-                            );
-                            return Ok(TurnOutcome::Parked(tab_cmd));
+                            switch_to = tabs::parse_control(&command);
+                            break;
                         }
                         #[cfg(windows)]
                         ui::StreamControl::Command(command) if command == desktop::STOP_COMMAND => {
@@ -371,6 +370,9 @@ impl Agent<'_> {
                                     catalog::Source::Streaming,
                                 ),
                             ) {
+                                Some(("/status", "")) => {
+                                    self.screen.status_panel(label, directory)?
+                                }
                                 Some(("/permissions", "")) => self.screen.permissions_menu()?,
                                 Some(("/help", "")) => self.screen.help()?,
                                 Some((key @ ("/model" | "/provider"), "")) => {
@@ -500,31 +502,8 @@ impl Agent<'_> {
                                                 }
                                                 ui::BusyCdAction::NewTab => {
                                                     self.pending_new_tab_cd = Some(next);
-                                                    self.plan = draft;
-                                                    self.bg_turns.insert(
-                                                        self.session_id,
-                                                        BackgroundTurn {
-                                                            op_key,
-                                                            canceled,
-                                                            rx: env_rx,
-                                                            resolved: turn_resolved.clone(),
-                                                            turn_mode,
-                                                            input_tokens,
-                                                            reply_started,
-                                                            pool_batch,
-                                                            chat_only,
-                                                            draft_plan: self.plan.clone(),
-                                                            settings_changed,
-                                                            label: label.to_owned(),
-                                                            step,
-                                                            stream_retries,
-                                                            repeated_failure,
-                                                            pending_reply: None,
-                                                        },
-                                                    );
-                                                    return Ok(TurnOutcome::Parked(
-                                                        tabs::TabCommand::New,
-                                                    ));
+                                                    switch_to = Some(tabs::TabCommand::New);
+                                                    break;
                                                 }
                                                 ui::BusyCdAction::Cancel => {}
                                             }
@@ -534,16 +513,46 @@ impl Agent<'_> {
                                     }
                                 }
                                 _ => {
-                                    self.screen.stage_input(command);
-                                    self.screen.notice(tr!(
-                                        "Команда откроется после ответа.",
-                                        "The command will open after the reply."
-                                    ));
+                                    if self.screen.stage_input(command) {
+                                        self.screen.notice(tr!(
+                                            "Команда откроется после ответа.",
+                                            "The command will open after the reply."
+                                        ));
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+            if let Some(tab_cmd) = switch_to {
+                self.plan = draft;
+                self.bg_turns.insert(
+                    self.session_id,
+                    BackgroundTurn {
+                        op_key,
+                        canceled,
+                        rx: env_rx,
+                        resolved: turn_resolved.clone(),
+                        turn_mode,
+                        input_tokens,
+                        reply_started,
+                        pool_batch,
+                        chat_only,
+                        draft_plan: self.plan.clone(),
+                        settings_changed,
+                        label: label.to_owned(),
+                        step,
+                        stream_retries,
+                        repeated_failure,
+                        mode,
+                        extra,
+                        installed_tools,
+                        pending_reply: None,
+                        progress: None,
+                    },
+                );
+                return Ok(TurnOutcome::Parked(tab_cmd));
             }
             settings_changed |=
                 self.record_pool_limit(turn_provider.connection.id, pool_batch.as_ref());
@@ -569,17 +578,7 @@ impl Agent<'_> {
             self.screen.track(&output, &reasoning);
             if turn_canceled || canceled.load(Ordering::Relaxed) {
                 self.images.clear();
-                let partial = output.trim_start();
-                let tool_text = (partial.starts_with('{') || partial.starts_with("```json"))
-                    && partial.contains("\"action\"");
-                if !partial.is_empty() && !tool_text {
-                    self.history.push(Message {
-                        role: "interrupted".into(),
-                        content: output,
-                        reasoning: None,
-                        ..Default::default()
-                    });
-                }
+                save_partial_reply(&mut self.history, output);
                 self.resume_turn = true;
                 self.screen.notice(tr!(
                     "Запрос остановлен. /continue — продолжить.",
@@ -597,7 +596,11 @@ impl Agent<'_> {
                         true,
                         reply_started.elapsed().as_secs_f32(),
                     );
-                    if interrupted && stream_retries == 0 {
+                    if interrupted
+                        && stream_retries == 0
+                        && output.is_empty()
+                        && reasoning.is_empty()
+                    {
                         stream_retries += 1;
                         self.screen.notice(tr!(
                             "Поток оборвался. Повторяю текущий запрос…",
@@ -605,6 +608,7 @@ impl Agent<'_> {
                         ));
                         continue;
                     }
+                    save_partial_reply(&mut self.history, output);
                     self.images.clear();
                     let detail = if interrupted {
                         err_msg.unwrap_or_else(|| InterruptedStream(None).to_string())
@@ -628,64 +632,70 @@ impl Agent<'_> {
                 self.screen.notice("");
                 stream_retries = 0;
             }
-            self.images.clear();
-            let output_tokens = (answer.content.len()
-                + reasoning.len().max(answer.raw_reasoning.len())
-                + answer
-                    .calls
-                    .iter()
-                    .map(|call| call.arguments.len())
-                    .sum::<usize>())
-            .div_ceil(4) as u32;
-            self.screen.set_turn_model(&turn_provider.model);
-            let round_in = answer.usage.input.unwrap_or(input_tokens);
-            let round_out = answer.usage.output.unwrap_or(output_tokens);
-            self.screen.record_reply_details(
-                round_in,
-                round_out,
-                answer.usage.cached,
-                answer.usage.reasoning,
-                answer.usage.input.is_none() || answer.usage.output.is_none(),
-                reply_started.elapsed().as_secs_f32(),
-            );
-            self.screen
-                .set_actual_context_tokens(Some(round_in.saturating_add(round_out)));
             let native = !answer.calls.is_empty() && !chat_only;
-            let mut reasoning = answer.reasoning.clone();
-            let mut public_summary = answer.public_summary.clone();
-            if !native || !answer.content.is_empty() {
-                let entry = self.history.len();
-                let fallback = !chat_only && !native && parse_action(&answer.content).is_some();
-                self.history.push(Message {
-                    role: if native { "narration" } else { "assistant" }.into(),
-                    content: answer.content.clone(),
-                    reasoning: reasoning.take(),
-                    public_summary: public_summary.take(),
-                    ..Default::default()
-                });
-                if !native && !fallback {
-                    if self.planning && (!answer.content.trim().is_empty() || !draft.is_empty()) {
-                        self.proposed_plan = Some(if draft.is_empty() {
-                            answer.content.clone()
-                        } else {
-                            format!("{}\n\n{}", draft.render(), answer.content.trim())
-                        });
-                        self.screen
-                            .notice(tr!("/code — проверить план.", "/code to review the plan."));
+            let mut reasoning_payload = None;
+            let mut public_summary = None;
+            if progress.is_none() {
+                self.images.clear();
+                let output_tokens = (answer.content.len()
+                    + reasoning.len().max(answer.raw_reasoning.len())
+                    + answer
+                        .calls
+                        .iter()
+                        .map(|call| call.arguments.len())
+                        .sum::<usize>())
+                .div_ceil(4) as u32;
+                self.screen.set_turn_model(&turn_provider.model);
+                self.screen.complete_request(
+                    op_key,
+                    context::Measurement::new(
+                        &answer.usage,
+                        input_tokens,
+                        output_tokens,
+                        reply_started.elapsed().as_secs_f32(),
+                    ),
+                    answer.usage.reasoning,
+                );
+                reasoning_payload = answer.reasoning.clone();
+                public_summary = answer.public_summary.clone();
+                if !native || !answer.content.is_empty() {
+                    let entry = self.history.len();
+                    let fallback = !chat_only && !native && parse_action(&answer.content).is_some();
+                    self.history.push(Message {
+                        role: if native { "narration" } else { "assistant" }.into(),
+                        content: answer.content.clone(),
+                        reasoning: reasoning_payload.take(),
+                        public_summary: public_summary.take(),
+                        ..Default::default()
+                    });
+                    if !native && !fallback {
+                        if self.planning && (!answer.content.trim().is_empty() || !draft.is_empty())
+                        {
+                            self.proposed_plan = Some(if draft.is_empty() {
+                                answer.content.clone()
+                            } else {
+                                format!("{}\n\n{}", draft.render(), answer.content.trim())
+                            });
+                            self.screen.notice(tr!(
+                                "/code — проверить план.",
+                                "/code to review the plan."
+                            ));
+                        }
+                        self.history[entry].receipt = self.screen.finish_turn();
+                        if !answer.raw_reasoning.is_empty() {
+                            self.wire.insert(entry, answer);
+                        }
+                        succeeded = true;
+                        break;
                     }
-                    self.history[entry].receipt = self.screen.finish_turn();
-                    if !answer.raw_reasoning.is_empty() {
-                        self.wire.insert(entry, answer);
-                    }
-                    succeeded = true;
-                    break;
                 }
             }
 
-            let (canceled_tool, changed) = self.tool_round(ToolRound {
+            let result = self.tool_round(ToolRound {
                 answer,
+                progress,
                 native,
-                reasoning,
+                reasoning: reasoning_payload,
                 public_summary,
                 directory,
                 label,
@@ -695,7 +705,42 @@ impl Agent<'_> {
                 draft: &mut draft,
                 repeated_failure: &mut repeated_failure,
             })?;
-            settings_changed |= changed;
+            let canceled_tool = match result {
+                actions::RoundOutcome::Switch(tab_cmd, pending) => {
+                    let (answer, progress) = *pending;
+                    self.plan = draft;
+                    self.bg_turns.insert(
+                        self.session_id,
+                        BackgroundTurn {
+                            op_key,
+                            canceled,
+                            rx: env_rx,
+                            resolved: turn_resolved.clone(),
+                            turn_mode,
+                            input_tokens,
+                            reply_started,
+                            pool_batch,
+                            chat_only,
+                            draft_plan: self.plan.clone(),
+                            settings_changed,
+                            label: label.to_owned(),
+                            step,
+                            stream_retries,
+                            repeated_failure,
+                            mode,
+                            extra,
+                            installed_tools,
+                            pending_reply: Some(answer),
+                            progress: Some(progress),
+                        },
+                    );
+                    return Ok(TurnOutcome::Parked(tab_cmd));
+                }
+                actions::RoundOutcome::Done { canceled, changed } => {
+                    settings_changed |= changed;
+                    canceled
+                }
+            };
             if canceled_tool {
                 self.resume_turn = true;
                 self.screen.notice(tr!(

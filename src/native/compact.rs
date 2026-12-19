@@ -524,7 +524,7 @@ pub(super) fn run(
     );
     let after = estimate(history, wire);
     screen.set_input_estimate(after);
-    screen.set_actual_context_tokens(after);
+    screen.set_actual_context_tokens(None);
     let after_tokens = after.unwrap_or_else(|| {
         history
             .iter()

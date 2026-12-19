@@ -190,25 +190,12 @@ pub(in crate::native) struct Details {
     open_reasoning: HashSet<TurnId>,
     open_tools_section: HashSet<TurnId>,
     open_tools: HashSet<OpKey>,
-    auto_opened: HashSet<OpKey>,
     version: u64,
 }
 
 impl Details {
     pub(in crate::native) fn version(&self) -> u64 {
         self.version
-    }
-
-    /// Auto-expands parent group, tools list, and this tool ONCE for a newly started `OpKey`.
-    /// Subsequent events for the same key never reopen a group the user collapsed.
-    pub(in crate::native) fn started(&mut self, key: OpKey) {
-        if self.auto_opened.insert(key) {
-            let turn = (key.session, key.turn);
-            self.open_groups.insert(turn);
-            self.open_tools_section.insert(turn);
-            self.open_tools.insert(key);
-            self.version = self.version.wrapping_add(1);
-        }
     }
 
     pub(in crate::native) fn toggle_group(&mut self, key: OpKey) {
@@ -1282,9 +1269,8 @@ mod tests {
         };
         let mut d = Details::default();
         assert!(!d.is_open(k));
-        d.started(k);
+        d.toggle_tool(k);
         d.toggle_group(k);
-        d.started(k);
         assert!(!d.is_open(k));
         d.toggle_group(k);
         assert!(d.tool_open(k));
@@ -1374,7 +1360,6 @@ mod tests {
         ];
         let mut details = Details::default();
         let mut stream = CommandStream::started("cargo test --all-targets --locked".into());
-        details.started(key);
         stream.apply(CommandEvent::Out("Compiling app\n".into()));
         stream.apply(CommandEvent::Err("error: broken\n".into()));
         stream.apply(CommandEvent::Done {
@@ -1385,7 +1370,8 @@ mod tests {
         let mut cmds = HashMap::new();
         cmds.insert(key, stream);
 
-        // Auto-expanded once -> shows wrapped $ command, stdout, stderr, exit code 7
+        // A manual selection shows the wrapped command, stdout, stderr and exit code.
+        details.toggle_tool(key);
         let (rows, _, _) = render_history(&history, 40, 1, &details, &cmds, None);
         let text: String = rows
             .iter()
@@ -1434,6 +1420,7 @@ mod tests {
             rounds: 3,
             model: Some("Provider / qwen4-35".into()),
             context_tokens: Some(1620),
+            last_request: None,
         };
         let compact = format_receipt_line(&receipt, ReplyMetricsMode::Compact, 80)
             .expect("compact")

@@ -169,6 +169,19 @@ class ScenarioTerminal:
             assert self._linux_fd is not None
             os.write(self._linux_fd, data.encode("utf-8"))
 
+    def shortcut(self, letter: str, *, ctrl: bool = False) -> None:
+        char = chr(ord(letter.upper()) - 64) if ctrl else letter
+        if self._win is None:
+            self.write(char if ctrl else "\x1b" + letter)
+            return
+        # ConPTY maps ESC + a Latin letter missing from the active keyboard
+        # layout to VK 255 with Ctrl+Shift+Alt. Send the actual Win32 key event
+        # (VK, scan code, Unicode, down/up, left Ctrl or Alt, repeat count).
+        scan = {"n": 49, "w": 17, "u": 22}[letter]
+        modifier = 8 if ctrl else 2
+        key = f"{ord(letter.upper())};{scan};{ord(char)}"
+        self.write(f"\x1b[{key};1;{modifier};1_\x1b[{key};0;{modifier};1_")
+
     def resize(self, cols: int, rows: int) -> None:
         self.cols = cols
         self.rows = rows
@@ -183,7 +196,8 @@ class ScenarioTerminal:
     def exit_cleanly(self, timeout: float = 6.0) -> bool:
         self.write("\x1b\x1b")
         time.sleep(0.08)
-        self.write("\x15/exit\r")
+        self.shortcut("u", ctrl=True)
+        self.write("/exit\r")
         until = time.monotonic() + timeout
         while self.isalive() and time.monotonic() < until:
             self.display()
@@ -217,6 +231,15 @@ class ScenarioTerminal:
             if self._win.isalive():
                 with contextlib.suppress(Exception):
                     self._win.terminate(force=True)
+            # pywinpty marks the process closed in isalive(), even if its
+            # reader sockets are still open. close() alone then does nothing.
+            with contextlib.suppress(OSError):
+                self._win.close(force=True)
+            for name in ("fileobj", "_server"):
+                socket = getattr(self._win, name, None)
+                if socket is not None:
+                    with contextlib.suppress(OSError):
+                        socket.close()
         elif self._linux_proc is not None:
             if self._linux_proc.poll() is None:
                 with contextlib.suppress(Exception):
@@ -240,6 +263,9 @@ class ScenarioServer(ThreadingHTTPServer):
         self.requests: list[dict] = []
         self.scripted_replies: list[str] = []
         self.on_reply_sent = None
+        self.scripted_usage: list[dict] = []
+        self.status_in_request = False
+        self.observed_chats: list[list[dict]] = []
 
 
 class ScenarioHandler(BaseHTTPRequestHandler):
@@ -271,6 +297,13 @@ class ScenarioHandler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         srv: ScenarioServer = self.server  # type: ignore[assignment]
         srv.requests.append({"path": path, "model": body.get("model"), "stream": body.get("stream")})
+        if srv.scripted_usage:
+            payload = json.dumps(body.get("messages", []), ensure_ascii=False)
+            dialog = [m for m in body.get("messages", []) if m.get("role") != "system"]
+            srv.observed_chats.append(dialog)
+            srv.status_in_request |= any(label in payload for label in (
+                "/status", "Последний запрос", "Cache write", "Записано в кэш",
+            ))
 
         if srv.mode == "http_401":
             self._json(401, {"error": {"message": "Invalid API key"}})
@@ -334,6 +367,9 @@ class ScenarioHandler(BaseHTTPRequestHandler):
                     time.sleep(delay)
                 self._chunk(model, {"content": piece})
             self._chunk(model, {}, "stop")
+            if srv.scripted_usage:
+                usage_event = {"choices": [], "usage": srv.scripted_usage.pop(0)}
+                self.wfile.write(f"data: {json.dumps(usage_event)}\n\n".encode("utf-8"))
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -470,7 +506,7 @@ def run_picker_case(exe: Path, size: tuple[int, int]) -> dict:
                 history_before = [ln[:hist_cols] for ln in before_lines[1:4]]
 
                 term.write("проверка")
-                time.sleep(0.15)
+                term.wait("проверка", seconds=4)
                 term.write("\x1b[H")  # Home
                 time.sleep(0.08)
                 term.write("\x10")  # Ctrl+P
@@ -487,7 +523,8 @@ def run_picker_case(exe: Path, size: tuple[int, int]) -> dict:
                 term.write("\x1b")  # Esc closes picker
                 time.sleep(0.12)
                 term.write("я")
-                time.sleep(0.18)
+                # Large ConPTY frames can arrive in several chunks under load.
+                term.wait("я(?:▏)?проверка", seconds=4)
                 after_lines = term.lines()
                 draft_after = extract_composer_draft(after_lines)
                 history_after = [ln[:hist_cols] for ln in after_lines[1:4]]
@@ -747,7 +784,7 @@ def run_errors_and_modes_case(exe: Path, size: tuple[int, int]) -> dict:
         try:
             term.wait(READY_RE)
             term.write("network down check\r")
-            frame = term.wait(r"connection failed|Не удалось подключиться", seconds=12.0)
+            frame = term.wait(r"connection refused|сервер отклонил подключение", seconds=12.0)
             checks["network_down"] = bool(frame) and term.exit_cleanly()
         finally:
             term.close()
@@ -789,24 +826,25 @@ def run_tabs_leak_case(exe: Path, size: tuple[int, int]) -> dict:
                 for cycle in range(20):
                     # Open 9 additional tabs (total 10), then close all 9
                     for _ in range(9):
-                        term.write("\x14")  # Ctrl+T
+                        term.shortcut("n")
                         time.sleep(0.015)
-                    term.display()
+                    term.wait(r"\A[^\n]*×[^\n]*×", seconds=10)
                     for _ in range(9):
-                        term.write("\x17")  # Ctrl+W
+                        term.shortcut("w")
                         time.sleep(0.015)
-                    term.display()
+                    term.wait(r"\A[^×\n]*×[^×\n]*\+[^×\n]*\n", seconds=12)
                     if cycle == 0:
                         rss_cycle1 = term.rss_mib()
                         handles_cycle1, _ = term.handles_and_children()
                 time.sleep(0.2)
                 rss_end = term.rss_mib()
                 handles_end, children_end = term.handles_and_children()
-                clean_exit = term.exit_cleanly()
+                clean_exit = term.exit_cleanly(timeout=10)
+                if not clean_exit:
+                    raise AssertionError(f"tabs_leak failed clean exit\n{term.display()}")
             finally:
                 term.close()
         srv.shutdown()
-    assert clean_exit, "tabs_leak failed clean exit"
     return {
         "version": exe_version(exe),
         "case": "tabs_leak",
@@ -937,7 +975,178 @@ def run_captures_case(exe: Path, size: tuple[int, int]) -> dict:
     }
 
 
+def run_context_case(exe: Path, size: tuple[int, int], case: str) -> dict:
+    """Drive the real terminal without keypresses during the idle measurement."""
+    frames: dict[str, str] = {}
+    ready = threading.Event()
+    release = threading.Event()
+
+    def hold_first(_text: str) -> None:
+        ready.set()
+        release.wait(25)
+
+    def click_label(term: ScenarioTerminal, pattern: str) -> None:
+        for i, line in enumerate(term.lines()):
+            hit = re.search(pattern, line)
+            if hit:
+                coords = f"0;{hit.start()+1};{i+1}"
+                term.write(f"\x1b[<{coords}M\x1b[<{coords}m")
+                return
+        raise AssertionError(f"Missing {pattern}\n{term.display()}")
+
+    def scroll_to_last(term: ScenarioTerminal) -> None:
+        if size[1] < 28:
+            term.wait(r"System prompt|Системный промпт", seconds=4)
+            term.write("\x1b[F")  # End
+
+    result = {"case": case, "size": size, "frames": frames}
+    with ScenarioServer() as srv, tempfile.TemporaryDirectory(
+        prefix="kc-context-", ignore_cleanup_errors=True
+    ) as td:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        workspace, env = seed_profile(exe, Path(td), f"http://127.0.0.1:{srv.server_port}")
+        srv.requests.clear()
+        srv.scripted_replies = ["First fixture result", "Second fixture result"]
+        srv.on_reply_sent = hold_first
+        srv.scripted_usage = [
+            {"prompt_tokens": 1200, "completion_tokens": 420,
+             "prompt_tokens_details": {"cached_tokens": 800, "cache_write_tokens": 100}},
+            {"prompt_tokens": 2700, "completion_tokens": 25,
+             "prompt_tokens_details": {"cached_tokens": 0}},
+        ]
+        term = ScenarioTerminal([str(exe)], workspace, env, size=size)
+        try:
+            term.wait(READY_RE)
+            if case == "idle_spinner":
+                term.write("wait for a reply\r")
+                assert ready.wait(8), term.display()
+                term.wait(r"Thinking|Думаю", seconds=3)
+                trace = []
+                started = time.monotonic()
+                while time.monotonic() - started < 3.05:
+                    screen = term.display()
+                    line = next((s.strip() for s in screen.splitlines()
+                                 if re.search(r"Thinking|Думаю", s)), "")
+                    if not trace or trace[-1][1] != line:
+                        trace.append((round(time.monotonic() - started, 3), line))
+                    if len(trace) == 1:
+                        frames["waiting"] = screen
+                    time.sleep(0.045)
+                release.set()
+                frames["spinner"] = "\n".join(f"{t:5.2f} {line}" for t, line in trace)
+                glyphs = {m[0] for _, line in trace if (m := re.search(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", line))}
+                seconds = {m[0] for _, line in trace if (m := re.search(r"\d+", line))}
+                assert len(glyphs) >= 3 and len(seconds) >= 3, trace
+                result.update(changes=len(trace), glyphs=len(glyphs), seconds=sorted(seconds))
+                term.wait("First fixture result")
+                time.sleep(0.15)
+                assert not re.search(r"Thinking…|Думаю…", term.display())
+            elif case == "context_tabs":
+                term.write("wait in tab A\r")
+                assert ready.wait(8), term.display()
+                term.wait(r"Thinking|Думаю")
+                term.write("/status\r")
+                term.wait(r"In progress|Выполняется")
+                term.write("\x1b")
+                term.wait(READY_RE)
+                elapsed = r"(Thinking|Думаю).*\b[1-9]\d*s"
+                frames["resumed-spinner"] = term.wait(elapsed, seconds=4)
+                click_label(term, r"\+")  # New tab while the request is still in flight
+                term.wait(r"New session|Новый сеанс|Новая сессия", seconds=4)
+                term.write("draft-in-B")
+                term.wait("draft-in-B", seconds=4)
+                term.write("\x10status\r")
+                empty = r"No requests yet|Запросов ещё не было"
+                term.wait(empty, seconds=4)
+                term.write("\x1b")
+                term.wait("draft-in-B")
+                term.write("\x1b1")  # Alt+1
+                frames["restored-spinner"] = term.wait(elapsed, seconds=4)
+                term.write("\x1b2")
+                term.wait("draft-in-B", seconds=4)
+                term.write("\x10status\r")
+                term.wait(empty, seconds=4)
+                release.set()
+                time.sleep(0.8)
+                frames["background-finished"] = term.display()
+                assert re.search(empty, frames["background-finished"])
+                assert "66.7%" not in frames["background-finished"]
+                term.write("\x1b")
+                term.wait("draft-in-B")
+                term.write("\x1b1")
+                term.wait("First fixture result", seconds=6)
+                term.write("/status\r")
+                frames["background-receipt"] = term.wait(r"66[.,]7%", seconds=4)
+                term.write("\x1b")
+                term.wait(READY_RE)
+                assert len(srv.requests) == 1
+                srv.mode = "http_429"
+                term.write("return an error\r")
+                term.wait("429")
+                term.write("/status\r")
+                frames["failed-status"] = term.wait(r"Unavailable  —|Нет данных  —", seconds=4)
+                assert not re.search(r"66[.,]7%", frames["failed-status"])
+                term.write("\x1b")
+                term.wait(READY_RE)
+            else:
+                status = r"Last request|Последний запрос"
+                term.write("/status\r")
+                scroll_to_last(term)
+                frames["empty-status"] = term.wait(r"No requests yet|Запросов ещё не было", seconds=4)
+                assert not srv.requests
+                term.write("\x1b")
+                term.wait(READY_RE)
+                term.write("measure this\r")
+                assert ready.wait(8)
+                term.wait(r"Thinking|Думаю")
+                term.write("/status\r")
+                scroll_to_last(term)
+                term.wait(r"In progress|Выполняется", seconds=3)
+                release.set()
+                if size[1] < 28:
+                    term.wait(r"(?:Input|Вход)\s+1 200", seconds=5)
+                    term.write("\x1b[F")
+                frames["complete-status"] = term.wait(r"66[.,]7%", seconds=5)
+                for n in ("800", "100", "420"):
+                    assert n in frames["complete-status"], frames["complete-status"]
+                assert len(srv.requests) == 1
+                term.write("\x1b")
+                term.wait("First fixture result")
+                term.write("second request\r")
+                term.wait("Second fixture result")
+                term.write("draft-keep")
+                term.wait("draft-keep")
+                if size[0] >= 100:
+                    click_label(term, r"Context\s+[\d≈~]|Контекст\s+[\d≈~]")
+                else:
+                    term.write("\x10status\r")
+                scroll_to_last(term)
+                frames["last-status"] = term.wait(r"Cache write|Записано в кэш", seconds=4)
+                compact = frames["last-status"].replace(" ", "")
+                assert "2700" in compact and "66.7%" not in compact, compact
+                assert re.search(r"(?:Cache read|Прочитано из кэша)\s+0\b", frames["last-status"])
+                assert re.search(r"(?:Cache write|Записано в кэш)\s+—", frames["last-status"])
+                term.write("\x1b")
+                time.sleep(0.2)
+                frames["closed-status"] = term.display()
+                assert "draft-keep" in extract_composer_draft(term.lines())
+                assert not re.search(status, frames["closed-status"])
+                assert len(srv.requests) == 2 and not srv.status_in_request
+                assert [m["role"] for m in srv.observed_chats[0]] == ["user"]
+                assert [m["role"] for m in srv.observed_chats[1]] == ["user", "assistant", "user"]
+                term.write("\x15")
+            result["requests"] = len(srv.requests)
+            assert term.exit_cleanly(), term.display()
+        finally:
+            release.set()
+            term.close()
+            srv.shutdown()
+    return result
+
+
 def run_case(exe: Path, size: tuple[int, int], case: str) -> dict:
+    if case in ("idle_spinner", "context_status", "context_tabs"):
+        return run_context_case(exe, size, case)
     if case == "picker":
         res = run_picker_case(exe, size)
         return res
@@ -970,6 +1179,9 @@ def main() -> None:
         choices=[
             "picker",
             "stream_latency",
+            "idle_spinner",
+            "context_status",
+            "context_tabs",
             "resize_mouse",
             "fuzz_2200",
             "errors_and_modes",
@@ -987,7 +1199,7 @@ def main() -> None:
 
     if args.case != "all":
         result = run_case(exe, size, args.case)
-        if args.case == "captures" and args.frames_dir and "frames" in result:
+        if args.frames_dir and "frames" in result:
             args.frames_dir.mkdir(parents=True, exist_ok=True)
             for fname, ftext in result["frames"].items():
                 (args.frames_dir / f"{fname}.txt").write_text(ftext, encoding="utf-8")
@@ -1013,9 +1225,9 @@ def main() -> None:
         summary["picker"].append(res_clean)
         print(f"picker {sz[0]}x{sz[1]}: OK {res_clean['visible_items']} ({res_clean['duration_s']}s)", flush=True)
 
-    for cname in ("stream_latency", "resize_mouse", "fuzz_2200", "errors_and_modes", "tabs_leak", "captures"):
+    for cname in ("idle_spinner", "context_status", "context_tabs", "stream_latency", "resize_mouse", "fuzz_2200", "errors_and_modes", "tabs_leak", "captures"):
         res = run_case(exe, (120, 30), cname)
-        if cname == "captures" and args.frames_dir:
+        if "frames" in res and args.frames_dir:
             args.frames_dir.mkdir(parents=True, exist_ok=True)
             for fname, ftext in res["frames"].items():
                 (args.frames_dir / f"{fname}.txt").write_text(ftext, encoding="utf-8")

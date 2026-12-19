@@ -154,6 +154,23 @@ impl Draft {
         self.parts.iter().map(Part::stops).sum()
     }
 
+    /// Keep both rich drafts and the caret relative to the newer one. The history
+    /// navigation scratch slot must never be the only copy of user input.
+    pub(in crate::native) fn prepend_queued(&mut self, mut queued: Draft) {
+        if self.is_empty() {
+            *self = queued;
+            return;
+        }
+        let offset = queued.total_stops() + 1;
+        queued.parts.push(Part::Text("\n".into()));
+        queued.parts.append(&mut self.parts);
+        queued.caret = offset + self.caret;
+        queued.pasted_command |= self.pasted_command;
+        queued.selected_all = false;
+        queued.normalize();
+        *self = queued;
+    }
+
     fn normalize(&mut self) {
         let mut merged: Vec<Part> = Vec::with_capacity(self.parts.len());
         for part in self.parts.drain(..) {
@@ -810,6 +827,7 @@ pub(in crate::native) struct Prepared {
     pub content: String,
     pub display: Option<String>,
     pub parts: Vec<PreparedPart>,
+    pub attachment_bytes: usize,
 }
 
 impl Prepared {
@@ -873,6 +891,7 @@ pub(in crate::native) fn prepare_with_skills(
     let mut has_compact_display = false;
     let mut total_image_bytes = 0usize;
     let mut total_image_pixels = 0u64;
+    let mut attachment_bytes = 0usize;
 
     let push_text = |output: &mut String, parts: &mut Vec<PreparedPart>, chunk: &str| {
         if chunk.is_empty() {
@@ -887,6 +906,7 @@ pub(in crate::native) fn prepare_with_skills(
     };
 
     for part in &draft.parts {
+        let start = output.len();
         match part {
             Part::Text(text) => {
                 push_text(&mut output, &mut parts, text);
@@ -1092,6 +1112,14 @@ pub(in crate::native) fn prepare_with_skills(
                 has_compact_display = true;
             }
         }
+        if matches!(
+            part,
+            Part::File(_) | Part::Directory(_) | Part::Reference { .. }
+        ) && !matches!(parts.last(), Some(PreparedPart::Image { .. }))
+        {
+            attachment_bytes =
+                attachment_bytes.saturating_add(serialized_text_bytes(&output[start..]));
+        }
     }
 
     ensure!(
@@ -1106,6 +1134,7 @@ pub(in crate::native) fn prepare_with_skills(
         content: output,
         display,
         parts,
+        attachment_bytes,
     })
 }
 
@@ -1170,6 +1199,7 @@ impl Draft {
             content: output,
             display,
             parts,
+            attachment_bytes: 0,
         })
     }
 }
@@ -1177,6 +1207,22 @@ impl Draft {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retract_keeps_parts_and_caret() {
+        let mut queued = Draft::from_text("old ");
+        queued.insert_part(Part::File("x.rs".into()));
+        let mut current = Draft::from_text("новый");
+        current.insert_part(Part::Paste("body\n".repeat(12)));
+        current.left();
+        current.prepend_queued(queued);
+        assert_eq!(current.chips(), 2);
+        assert_eq!(current.caret, current.total_stops() - 1);
+        assert!(matches!(current.part(1), Some(Part::File(_))));
+        assert!(matches!(current.part(3), Some(Part::Paste(_))));
+        current.insert("!");
+        assert!(current.plain().contains("новый!"));
+    }
 
     #[test]
     fn tui12_08_inline_draft_layout_and_click() {

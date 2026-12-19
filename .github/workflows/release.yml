@@ -139,6 +139,12 @@ jobs:
           tag="$GITHUB_REF_NAME"
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$draft" != true ]]; then
+              if [[ "$(gh release view "$tag" --json isPrerelease --jq .isPrerelease)" == true ]]; then
+                gh release upload "$tag" "${files[@]}" "${sums[@]}" SHA256SUMS --clobber
+                gh release edit "$tag" --target "$GITHUB_SHA"
+                echo 'Updated the existing pre-release.'
+                exit 0
+              fi
               echo 'This release is already public.'
               exit 0
             fi

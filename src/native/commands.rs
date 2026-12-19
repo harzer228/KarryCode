@@ -735,6 +735,13 @@ impl Agent<'_> {
                 return Ok(Flow::Next);
             }
             ("/clear", _) => {
+                if (!self.history.is_empty()
+                    || !self.plan.is_empty()
+                    || self.proposed_plan.is_some())
+                    && !self.screen.confirm_clear_conversation()?
+                {
+                    return Ok(Flow::Next);
+                }
                 self.history.clear();
                 self.wire.clear();
                 self.images.clear();

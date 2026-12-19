@@ -2,6 +2,63 @@ use super::agent::{Agent, restore_appearance};
 use super::commands::run_web_search;
 use super::files::{list_files, search_project};
 use super::*;
+pub(super) fn validated_tool_root(
+    action: &Value,
+    mode: RequestMode,
+    permissions: permissions::Mode,
+    directory: &Path,
+    installed_tools: &[extensions::Tool],
+) -> Result<PathBuf> {
+    if let Some(error) = tools::unknown(action) {
+        return Err(error);
+    }
+    ensure!(
+        !mode.planning || permissions::plan_allows_action(action),
+        tr!(
+            "Действие недоступно в /plan.",
+            "Action unavailable in /plan."
+        )
+    );
+    let name = field(action, "action");
+    ensure!(
+        tools::actions(mode).contains(&name)
+            || installed_tools.iter().any(|tool| tool.name == name),
+        tr!(
+            "Инструмент недоступен в этом режиме.",
+            "Tool unavailable in this mode."
+        )
+    );
+    permissions::tool_root(permissions, directory, action)
+}
+
+pub(super) fn project_read(
+    directory: &Path,
+    action: &Value,
+    baseline: &mut writes::Baseline,
+    results: &project_tools::Results,
+) -> Result<String> {
+    match field(action, "action") {
+        "read" => {
+            let text = project_tools::read(directory, action)?;
+            let _ = baseline.remember(directory, Path::new(field(action, "path")));
+            Ok(text)
+        }
+        "read_many" => {
+            let text = project_tools::read_many(directory, action)?;
+            if let Some(files) = action["files"].as_array() {
+                for file in files {
+                    let rel = field(file, "path");
+                    if !rel.is_empty() {
+                        let _ = baseline.remember(directory, Path::new(rel));
+                    }
+                }
+            }
+            Ok(text)
+        }
+        "read_tool_result" => results.read(action),
+        _ => bail!("Expected a project read"),
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct TurnStopped;
@@ -17,8 +74,24 @@ impl std::fmt::Display for TurnStopped {
 
 impl std::error::Error for TurnStopped {}
 
+/// A question may yield to another tab halfway through a multi-call reply.
+/// Entries before 'next' have already run, including any writes.
+pub(super) struct RoundProgress {
+    first: usize,
+    next: usize,
+    events: Vec<Message>,
+    errors: Vec<String>,
+    settings_changed: bool,
+}
+
+pub(super) enum RoundOutcome {
+    Done { canceled: bool, changed: bool },
+    Switch(tabs::TabCommand, Box<(Reply, RoundProgress)>),
+}
+
 pub(super) struct ToolRound<'a> {
     pub answer: Reply,
+    pub progress: Option<RoundProgress>,
     pub native: bool,
     pub reasoning: Option<String>,
     pub public_summary: Option<String>,
@@ -32,9 +105,10 @@ pub(super) struct ToolRound<'a> {
 }
 
 impl Agent<'_> {
-    pub(super) fn tool_round(&mut self, round: ToolRound<'_>) -> Result<(bool, bool)> {
+    pub(super) fn tool_round(&mut self, round: ToolRound<'_>) -> Result<RoundOutcome> {
         let ToolRound {
             answer,
+            progress,
             native,
             mut reasoning,
             mut public_summary,
@@ -48,8 +122,20 @@ impl Agent<'_> {
         } = round;
         let chat_only = turn_provider.chat_only;
         let vision = turn_provider.vision;
-        let mut settings_changed = false;
-        let first = self.history.len();
+        let resuming = progress.is_some();
+        let RoundProgress {
+            first,
+            next,
+            mut events,
+            mut errors,
+            mut settings_changed,
+        } = progress.unwrap_or_else(|| RoundProgress {
+            first: self.history.len(),
+            next: 0,
+            events: Vec::new(),
+            errors: Vec::new(),
+            settings_changed: false,
+        });
         let actions: Vec<_> = if native {
             answer
                 .calls
@@ -65,12 +151,13 @@ impl Agent<'_> {
                 .map(|action| (None, None, action))
                 .collect()
         };
-        let mut events = Vec::new();
-        let mut errors = Vec::new();
+        let mut switch = None;
         let mut canceled_tool = false;
         let current_turn = self.keys.turn();
-        for (call_id, arguments, action) in actions {
-            if let Some(arguments) = arguments {
+        for (index, (call_id, arguments, action)) in actions.into_iter().enumerate().skip(next) {
+            if let Some(arguments) = arguments
+                && !(resuming && index == next)
+            {
                 self.history.push(Message {
                     role: "assistant".into(),
                     content: arguments.clone(),
@@ -109,25 +196,8 @@ impl Agent<'_> {
             self.screen
                 .tool_background(&self.history, label, directory)?;
             let permissions = self.screen.permission_mode();
-            let selected_root = if let Some(error) = tools::unknown(&action) {
-                Err(error)
-            } else if self.planning && !permissions::plan_allows_action(&action) {
-                Err(anyhow::anyhow!(tr!(
-                    "Действие недоступно в /plan.",
-                    "Action unavailable in /plan."
-                )))
-            } else if !tools::actions(mode).contains(&field(&action, "action"))
-                && !installed_tools
-                    .iter()
-                    .any(|tool| tool.name == field(&action, "action"))
-            {
-                Err(anyhow::anyhow!(tr!(
-                    "Инструмент недоступен в этом режиме.",
-                    "Tool unavailable in this mode."
-                )))
-            } else {
-                permissions::tool_root(permissions, directory, &action)
-            };
+            let selected_root =
+                validated_tool_root(&action, mode, permissions, directory, installed_tools);
             let directory = match selected_root {
                 Ok(selected) => selected,
                 Err(error) => {
@@ -250,28 +320,9 @@ impl Agent<'_> {
                     }
                     res
                 }
-                "read" => {
-                    let res = project_tools::read(directory, &action);
-                    if res.is_ok() {
-                        let _ = self
-                            .baseline
-                            .remember(directory, Path::new(field(&action, "path")));
-                    }
-                    res
+                "read" | "read_many" | "read_tool_result" => {
+                    project_read(directory, &action, &mut self.baseline, &self.results)
                 }
-                "read_many" => {
-                    let res = project_tools::read_many(directory, &action);
-                    if let Some(files) = action["files"].as_array() {
-                        for file in files {
-                            let rel = field(file, "path");
-                            if !rel.is_empty() {
-                                let _ = self.baseline.remember(directory, Path::new(rel));
-                            }
-                        }
-                    }
-                    res
-                }
-                "read_tool_result" => self.results.read(&action),
                 "extension_author" => self
                     .creator
                     .act(
@@ -369,15 +420,21 @@ impl Agent<'_> {
                 }
                 "ask_user" => {
                     if questions::Questions::has_group(&action) {
-                        questions::Questions::parse(&action).and_then(|group| {
-                            let answer = self.screen.ask_questions(
+                        match questions::Questions::parse(&action) {
+                            Err(error) => Err(error),
+                            Ok(group) => match self.screen.ask_questions(
                                 &self.history,
                                 label,
                                 directory,
                                 group,
-                            )?;
-                            Ok(answer.to_string())
-                        })
+                            )? {
+                                ui::QuestionOutcome::Answer(value) => Ok(value.to_string()),
+                                ui::QuestionOutcome::Switch(cmd) => {
+                                    switch = Some((cmd, index));
+                                    break;
+                                }
+                            },
+                        }
                     } else {
                         let options: Vec<String> = action["options"]
                             .as_array()
@@ -909,6 +966,16 @@ impl Agent<'_> {
                 ..Default::default()
             });
         }
+        if let Some((cmd, next)) = switch {
+            let progress = RoundProgress {
+                first,
+                next,
+                events,
+                errors,
+                settings_changed,
+            };
+            return Ok(RoundOutcome::Switch(cmd, Box::new((answer, progress))));
+        }
         if native {
             self.wire.insert(first, answer);
         }
@@ -921,7 +988,10 @@ impl Agent<'_> {
             );
         }
 
-        Ok((canceled_tool, settings_changed))
+        Ok(RoundOutcome::Done {
+            canceled: canceled_tool,
+            changed: settings_changed,
+        })
     }
 }
 fn request_permissions(screen: &mut ui::Screen, action: &Value) -> Result<String> {

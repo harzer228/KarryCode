@@ -40,7 +40,12 @@ pub(super) struct Profile {
 unsafe impl Send for Profile {}
 
 impl Profile {
-    pub(super) fn create(work: &Path, cancel: &AtomicBool) -> Result<Self> {
+    pub(super) fn create(temp: &Path, cancel: &AtomicBool) -> Result<Self> {
+        // Keep scratch files out of the project snapshot, even when the real project
+        // has a directory named .karrycode-tmp. Only grant the two private subtrees.
+        let work = temp.join("work");
+        let scratch = temp.join("tmp");
+        std::fs::create_dir_all(&scratch)?;
         let mut nonce = [0u8; 12];
         getrandom::fill(&mut nonce).map_err(|error| anyhow::anyhow!("{error}"))?;
         let identity = format!(
@@ -74,18 +79,20 @@ impl Profile {
         unsafe { LocalFree(sid_text.cast()) };
         let icacls = system_root().join("System32/icacls.exe");
         let grant = format!("*{sid_text_value}:(OI)(CI)M");
-        for args in [["/grant", &grant], ["/setintegritylevel", "(OI)(CI)L"]] {
-            let mut command = Command::new(&icacls);
-            command
-                .arg(work)
-                .args(args)
-                .creation_flags(CREATE_NO_WINDOW);
-            let output = tasks::execute_cancellable(command, work, 4, cancel)?;
-            ensure!(
-                output.success,
-                "Could not set access on the temporary AppContainer directory: {}",
-                output.text
-            );
+        for directory in [&work, &scratch] {
+            for args in [["/grant", &grant], ["/setintegritylevel", "(OI)(CI)L"]] {
+                let mut command = Command::new(&icacls);
+                command
+                    .arg(directory)
+                    .args(args)
+                    .creation_flags(CREATE_NO_WINDOW);
+                let output = tasks::execute_cancellable(command, &work, 4, cancel)?;
+                ensure!(
+                    output.success,
+                    "Could not set access on the temporary AppContainer directory: {}",
+                    output.text
+                );
+            }
         }
         Ok(profile)
     }
@@ -198,7 +205,7 @@ fn quote(arg: &OsStr, line: &mut Vec<u16>) {
     line.push(b'"' as u16);
 }
 
-fn env_block(work: &Path, isolated_extension: bool) -> Vec<u16> {
+fn env_block(work: &Path, scratch: &Path, isolated_extension: bool) -> Vec<u16> {
     let mut env = Vec::new();
     for (key, value) in [
         (
@@ -223,8 +230,8 @@ fn env_block(work: &Path, isolated_extension: bool) -> Vec<u16> {
         ),
         ("PYTHONIOENCODING", OsString::from("utf-8")),
         ("SystemRoot", system_root().into_os_string()),
-        ("TEMP", work.join(".karrycode-tmp").into_os_string()),
-        ("TMP", work.join(".karrycode-tmp").into_os_string()),
+        ("TEMP", scratch.as_os_str().to_owned()),
+        ("TMP", scratch.as_os_str().to_owned()),
         ("USERPROFILE", work.as_os_str().to_owned()),
         ("WINDIR", system_root().into_os_string()),
     ] {
@@ -534,12 +541,11 @@ fn execute_inner(
         "Command canceled before start"
     );
     let work = temp.join("work");
-    std::fs::create_dir_all(work.join(".karrycode-tmp"))?;
     let owned_profile;
     let profile = match shared_profile {
         Some(existing) => existing,
         None => {
-            owned_profile = Profile::create(&work, cancel)?;
+            owned_profile = Profile::create(temp, cancel)?;
             &owned_profile
         }
     };
@@ -561,7 +567,7 @@ fn execute_inner(
         quote(arg, &mut line);
     }
     line.push(0);
-    let mut env = env_block(&work, isolated_extension);
+    let mut env = env_block(&work, &temp.join("tmp"), isolated_extension);
     let (mut live, out, err) = match sink {
         Some(sink) => {
             let (streams, out_write, err_write) = tasks::LiveStreams::create(sink)?;

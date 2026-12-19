@@ -150,6 +150,10 @@ impl HitMap {
         self.active = None;
     }
 
+    pub(super) fn remove_row(&mut self, y: u16) {
+        self.regions.retain(|(rect, _, _)| rect.y != y);
+    }
+
     pub(in crate::native) fn push(&mut self, rect: Rect, id: u64, target: HitTarget) {
         if !rect.is_empty() {
             self.regions.push((rect, id, target));

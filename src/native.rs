@@ -14,11 +14,13 @@ use std::{
 mod actions;
 mod agent;
 mod appearance;
+mod background;
 mod browser;
 mod catalog;
 mod changes;
 mod commands;
 mod compact;
+mod context;
 mod desktop;
 mod draft;
 mod effort;
@@ -272,6 +274,9 @@ struct Message {
     display: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     receipt: Option<ui::Receipt>,
+    // Only the escaped length survives; never reopen local paths for statistics.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attachment_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     summary: bool,
     /// In-memory ordered multimodal parts for user messages; never serialized to profile JSON.
@@ -948,6 +953,44 @@ mod provider_tests {
                     .to_owned()
             })
             .collect()
+    }
+
+    #[test]
+    fn context_status_breakdown_matches_all_protocols_without_payload_changes() -> Result<()> {
+        for protocol in PROTOCOLS {
+            let mut provider = native_provider(protocol);
+            let prepare = |p: &Provider, history: &[Message]| {
+                prepare_work_request(p, history, RequestMode::default(), "", &WireCalls::new())
+            };
+            let plan = prepare(&provider, &[])?;
+            let empty = context::Breakdown::from_plan(&plan, &provider, &[]);
+            assert_eq!(empty.history, 0);
+            assert!(empty.tools > 0 && empty.system > 0 && empty.overhead >= 128);
+            let history = [Message {
+                role: "user".into(),
+                content: "a".repeat(120),
+                attachment_bytes: Some(80),
+                ..Default::default()
+            }];
+            let plan = prepare(&provider, &history)?;
+            let before = plan.body.clone();
+            let b = context::Breakdown::from_plan(&plan, &provider, &history);
+            assert_eq!(before, plan.body);
+            assert_eq!(
+                b.system + b.tools + b.attachments + b.history + b.overhead,
+                plan.input_tokens
+            );
+            assert_eq!(b.attachments, 20);
+            assert!(b.history >= 10 && b.history < 30);
+            assert_eq!(b.scope, empty.scope);
+            provider.chat_only = true;
+            let chat = prepare(&provider, &[])?;
+            let small = context::Breakdown::from_plan(&chat, &provider, &[]);
+            assert_eq!(small.tools, 0);
+            assert_ne!(small.scope, b.scope);
+            assert!(chat.input_tokens < plan.input_tokens);
+        }
+        Ok(())
     }
 
     #[test]

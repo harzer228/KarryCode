@@ -74,9 +74,7 @@ impl Workspace {
     ) -> Result<T> {
         let mut guard = self.profile.lock().unwrap_or_else(|e| e.into_inner());
         if guard.is_none() {
-            let work = self.temp.path().join("work");
-            fs::create_dir_all(work.join(".karrycode-tmp"))?;
-            *guard = Some(windows::Profile::create(&work, cancel)?);
+            *guard = Some(windows::Profile::create(self.temp.path(), cancel)?);
         }
         f(guard.as_ref().expect("profile initialized"))
     }
@@ -321,8 +319,7 @@ fn path_is_missing(root: &Path, path: &Path) -> std::io::Result<bool> {
 fn is_skipped_dir(root: &Path, full: &Path, name: &str) -> bool {
     if matches!(
         name,
-        ".karrycode-tmp"
-            | ".karrycode-runtime"
+        ".karrycode-runtime"
             | "target"
             | "node_modules"
             | ".venv"
@@ -485,6 +482,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn project_folder_named_like_old_scratch_is_a_regular_directory() -> Result<()> {
+        let project = tempfile::tempdir()?;
+        let rel = Path::new(".karrycode-tmp/create-probe.txt");
+        fs::create_dir(project.path().join(".karrycode-tmp"))?;
+        fs::write(project.path().join(rel), "original")?;
+        let ws = Workspace::prepare(project.path())?;
+        let staged = ws.temp.path().join("work").join(rel);
+        assert_eq!(fs::read_to_string(&staged)?, "original");
+        fs::write(staged, "edited")?;
+        assert!(matches!(ws.changes()?.as_slice(),
+            [Change::Replace { path, after: Some(content), .. }] if path == rel && content == "edited"));
+        assert_eq!(fs::read_to_string(project.path().join(rel))?, "original");
+        Ok(())
+    }
+
+    #[test]
     fn staged_edits_hide_credentials_and_abort_on_parallel_changes() -> Result<()> {
         let root = tempfile::tempdir()?;
         let temp = tempfile::tempdir()?;
@@ -599,6 +612,9 @@ mod tests {
         let ws = Workspace::prepare(root.path())?;
         let script = format!(
             "Write-Output ('READ=' + (Get-Content -Raw 'seed.txt').Trim()); \
+             if (Test-Path '.karrycode-tmp') {{ Write-Output 'PHANTOM' }}; \
+             Set-Content -Path (Join-Path $env:TEMP 'probe.txt') -Value 'TEMP_OK'; \
+             Write-Output (Get-Content (Join-Path $env:TMP 'probe.txt')); \
              Set-Content -Path 'written.txt' -Value 'INSIDE_OK'; \
              try {{ Get-Content -Raw '{}' -ErrorAction Stop | Out-Null; Write-Output 'HOST=LEAKED' }} catch {{ Write-Output 'HOST=BLOCKED' }}; \
              try {{ $c = New-Object System.Net.Sockets.TcpClient('1.1.1.1', 80); $c.Close(); Write-Output 'NET=LEAKED' }} catch {{ Write-Output 'NET=BLOCKED' }}",
@@ -609,9 +625,19 @@ mod tests {
         let out = ws.execute(Path::new(""), &cmd, 15, &AtomicBool::new(false))?;
         assert!(out.success, "sandbox powershell failed: {}", out.text);
         assert!(out.text.contains("READ=SEED_OK"), "{}", out.text);
+        assert!(
+            out.text.contains("TEMP_OK") && !out.text.contains("PHANTOM"),
+            "{}",
+            out.text
+        );
         assert!(out.text.contains("HOST=BLOCKED"), "{}", out.text);
         assert!(out.text.contains("NET=BLOCKED"), "{}", out.text);
         let changes = ws.changes()?;
+        assert_eq!(
+            changes.len(),
+            1,
+            "TEMP contents must stay outside the project"
+        );
         assert!(
             changes
                 .iter()

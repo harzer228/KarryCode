@@ -16,10 +16,12 @@ mod overview;
 mod picker;
 mod render;
 mod selection;
+mod status;
 pub(super) mod theme;
 
 use super::{
     Message,
+    context::{self, LastRequest, Measurement},
     draft::{Draft, Part},
     permissions::DialogMode,
 };
@@ -409,6 +411,8 @@ pub(super) struct Receipt {
     pub(super) model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) context_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) last_request: Option<Measurement>,
 }
 
 pub(super) fn human_tokens(tokens: u32) -> String {
@@ -492,10 +496,8 @@ struct ChatTasksRendered {
 
 #[derive(Clone, Default)]
 struct Stats {
-    tin: u32,
-    tout: u32,
-    turns: u32,
-    last: Option<Receipt>,
+    breakdown: Option<context::Breakdown>,
+    last: LastRequest,
 }
 
 #[derive(Clone)]
@@ -558,6 +560,12 @@ pub(super) enum StreamControl {
     Continue,
     Stop,
     Command(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum QuestionOutcome {
+    Answer(serde_json::Value),
+    Switch(super::tabs::TabCommand),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -724,6 +732,8 @@ pub struct Screen {
     tick: usize,
     turn: Option<Turn>,
     stats: Stats,
+    status: Option<status::View>,
+    hints: status::HintFrame,
     cache: Option<Cache>,
     pending_cache: Option<PendingCache>,
     context_limit: u32,
@@ -796,6 +806,7 @@ pub(in crate::native) struct TabUiState {
     pub(in crate::native) permission_mode: super::permissions::Mode,
     pub dialog_mode: DialogMode,
     stats: Stats,
+    turn: Option<Turn>,
     change_log: super::changes::ChangeLog,
     notice: Notice,
     session_key: u128,
@@ -805,6 +816,16 @@ pub(in crate::native) struct TabUiState {
 }
 
 impl TabUiState {
+    pub(in crate::native) fn stop_background(&mut self, key: super::events::OpKey) {
+        self.fail_background(key);
+        self.turn = None;
+        self.pending_questions = None;
+        self.submit_queued = false;
+        if let Some(queued) = self.queued.take() {
+            self.draft.prepend_queued(queued);
+        }
+    }
+
     pub(in crate::native) fn fresh(session_key: u128) -> Self {
         Self {
             draft: Draft::default(),
@@ -826,6 +847,7 @@ impl TabUiState {
             permission_mode: Default::default(),
             dialog_mode: DialogMode::Agent,
             stats: Stats::default(),
+            turn: None,
             change_log: super::changes::ChangeLog::default(),
             notice: Notice::default(),
             session_key,
@@ -924,6 +946,8 @@ impl Screen {
             tick: 0,
             turn: None,
             stats: Stats::default(),
+            status: None,
+            hints: Default::default(),
             cache: None,
             pending_cache: None,
             context_limit: CTX_TOKENS,
@@ -1079,6 +1103,7 @@ impl Screen {
             permission_mode: std::mem::take(&mut self.permission_mode),
             dialog_mode: self.dialog_mode,
             stats: std::mem::take(&mut self.stats),
+            turn: self.turn.take(),
             change_log: std::mem::take(&mut self.change_log),
             notice: std::mem::take(&mut self.notice),
             session_key: self.session_key,
@@ -1117,7 +1142,9 @@ impl Screen {
         self.input_estimate = ui.input_estimate;
         self.actual_context_tokens = ui.actual_context_tokens;
         self.temporary = ui.temporary || self.recovery;
-        self.turn = None;
+        self.turn = ui.turn;
+        self.status = None;
+        self.hints = Default::default();
         self.probe_status = None;
         self.history_actions.clear();
         self.last_details_key = None;
@@ -1292,23 +1319,53 @@ impl Screen {
         self.has_background_turns = active;
     }
 
-    pub(in crate::native) fn confirm_queue_message(&mut self, preview: &str) -> Result<bool> {
-        if self.headless.is_some() {
-            return Ok(false);
-        }
-        let was_approval = std::mem::replace(&mut self.approval_card, true);
-        let clipped = clip(&sanitize_text(preview), 48);
-        let title = trf!(
-            "Поставить в очередь? · {clipped}",
-            "Queue next message? · {clipped}"
-        );
+    pub(super) fn confirm_clear_conversation(&mut self) -> Result<bool> {
         let options = [
-            tr!("Поставить в очередь", "Queue message").into(),
-            tr!("Оставить в черновике", "Keep in draft").into(),
+            tr!("Отмена", "Cancel").into(),
+            tr!("Очистить историю и план", "Clear history and plan").into(),
         ];
+        Ok(self.choose(tr!("Очистить диалог?", "Clear conversation?"), &options)? == Some(1))
+    }
+
+    fn queue_current_draft(&mut self) -> Result<()> {
+        let (title, options, confirm) = if let Some(old) = &self.queued {
+            let preview = clip(&sanitize_text(&old.plain()), 40);
+            (
+                trf!(
+                    "Заменить сообщение в очереди? · {preview}",
+                    "Replace queued message? · {preview}"
+                ),
+                [
+                    tr!("Оставить оба как есть", "Keep both as they are").into(),
+                    tr!("Заменить", "Replace").into(),
+                ],
+                1,
+            )
+        } else {
+            let preview = clip(&sanitize_text(&self.draft.plain()), 48);
+            (
+                trf!(
+                    "Поставить в очередь? · {preview}",
+                    "Queue next message? · {preview}"
+                ),
+                [
+                    tr!("Поставить в очередь", "Queue message").into(),
+                    tr!("Оставить в черновике", "Keep in draft").into(),
+                ],
+                0,
+            )
+        };
+        let was_approval = std::mem::replace(&mut self.approval_card, true);
         let picked = self.choose(&title, &options);
         self.approval_card = was_approval;
-        Ok(picked? == Some(0))
+        if picked? == Some(confirm) {
+            self.queued = Some(std::mem::take(&mut self.draft));
+            self.submit_queued = false;
+            // The clickable banner is the single source of queue status. A
+            // separate notice could outlive a failed or background request.
+            self.notice.clear();
+        }
+        Ok(())
     }
 
     /// Arms a previously confirmed queued draft to submit on the next idle `input()` call.
@@ -1325,21 +1382,7 @@ impl Screen {
         let Some(queued) = self.queued.take() else {
             return false;
         };
-        if self.draft.is_empty() {
-            self.draft = queued;
-        } else {
-            // Preserve the fresher draft separately by saving it and putting the queued draft first
-            // only if saved_draft is empty, otherwise prepend cleanly with a separator.
-            if self.saved_draft.is_none() {
-                let newer = std::mem::replace(&mut self.draft, queued);
-                self.saved_draft = Some(newer);
-            } else {
-                let newer_text = self.draft.plain();
-                self.draft = queued;
-                self.draft.insert("\n");
-                self.draft.insert(&newer_text);
-            }
-        }
+        self.draft.prepend_queued(queued);
         true
     }
 
@@ -1660,6 +1703,7 @@ impl Screen {
 
     pub fn set_input_estimate(&mut self, tokens: Option<u32>) {
         self.input_estimate = tokens;
+        self.stats.breakdown = None;
         if tokens.is_none() {
             self.actual_context_tokens = None;
         }
@@ -1667,10 +1711,6 @@ impl Screen {
 
     pub fn set_actual_context_tokens(&mut self, tokens: Option<u32>) {
         self.actual_context_tokens = tokens;
-    }
-
-    pub fn actual_context_tokens(&self) -> Option<u32> {
-        self.actual_context_tokens
     }
 
     pub fn report(&mut self, title: &str, body: &str) -> Result<()> {
@@ -1695,6 +1735,8 @@ impl Screen {
         self.permission_mode = self.default_permission_mode;
         self.dialog_mode = DialogMode::Agent;
         self.stats = Stats::default();
+        self.status = None;
+        self.hints = Default::default();
         self.turn = None;
         self.input_estimate = None;
         self.actual_context_tokens = None;
@@ -1824,7 +1866,8 @@ impl Screen {
         let done = self.overview.steps.iter().filter(|s| s.done).count();
         let total = self.overview.steps.len();
         let ctx = self
-            .input_percentage()
+            .live_context_usage(directory)
+            .0
             .map_or("—".to_owned(), |p| format!("{}%", p.min(100)));
         let options = vec![
             trf!("Задачи  {done} / {total}", "Tasks  {done} / {total}"),
@@ -1933,6 +1976,10 @@ impl Screen {
                 )));
             }
             let event = event::read()?;
+            if self.status.is_some() {
+                redraw |= self.handle_status_event(event);
+                continue;
+            }
             if ignored_event(&event) {
                 continue;
             }
@@ -2123,7 +2170,7 @@ impl Screen {
                                 && super::catalog::parse(&command)
                                     .is_some_and(|(key, _)| key == "/status")
                             {
-                                let _ = self.submit_draft();
+                                self.draft.clear();
                                 self.status_panel(model, directory)?;
                                 continue;
                             }
@@ -2389,7 +2436,9 @@ impl Screen {
             }
             return Ok(StreamControl::Continue);
         }
-        self.tick = self.tick.wrapping_add(1);
+        if !redraw {
+            self.refresh_wait_line()?;
+        }
         let mut pending_draw = redraw;
         if pending_draw && !event::poll(Duration::ZERO)? {
             self.draw(history, Some((output, reasoning)), model, directory)?;
@@ -2406,6 +2455,12 @@ impl Screen {
                     self.escape.held = false;
                 }
                 if pending_draw {
+                    self.draw(history, Some((output, reasoning)), model, directory)?;
+                }
+                return Ok(StreamControl::Continue);
+            }
+            if self.status.is_some() {
+                if self.handle_status_event(ev) || pending_draw {
                     self.draw(history, Some((output, reasoning)), model, directory)?;
                 }
                 return Ok(StreamControl::Continue);
@@ -2442,19 +2497,23 @@ impl Screen {
                     input::UiAction::Resize(_, _) => {
                         self.hits.invalidate();
                         self.selection = None;
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::OpenCommands => {
                         self.picker.open_over_draft();
                         self.selection = None;
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::ToggleOverview => {
                         self.toggle_overview(model, directory)?;
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::OpenAccess => {
                         self.access_menu()?;
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::OpenModel => {
@@ -2466,16 +2525,19 @@ impl Screen {
                     input::UiAction::ToggleDetails => {
                         self.selection = None;
                         self.toggle_latest_details();
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::ToggleTools => {
                         self.selection = None;
                         self.toggle_latest_tools();
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::ToggleReasoningSummary => {
                         self.selection = None;
                         self.toggle_latest_reasoning();
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::TabClose => {
@@ -2484,6 +2546,7 @@ impl Screen {
                                 super::tabs::TabCommand::CloseActive,
                             )));
                         }
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::TabNew => {
@@ -2508,16 +2571,18 @@ impl Screen {
                     }
                     input::UiAction::ScrollTabs(delta) => {
                         self.scroll_tab_bar(if delta < 0 { -1 } else { 1 });
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     input::UiAction::ClosePicker if self.picker.open => {
                         self.picker.close();
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     _ => {}
                 }
             }
-            let is_key = matches!(ev, Event::Key(_));
+            let is_key = matches!(ev, Event::Key(key) if key.code != KeyCode::Esc);
             match ev {
                 Event::Key(key) if key.code == KeyCode::Esc && !self.picker.open => {
                     let release = cfg!(windows);
@@ -2539,6 +2604,7 @@ impl Screen {
                         {
                             return Ok(StreamControl::Command(command));
                         }
+                        self.draw(history, Some((output, reasoning)), model, directory)?;
                         return Ok(StreamControl::Continue);
                     }
                     match key.code {
@@ -2618,16 +2684,9 @@ impl Screen {
                         KeyCode::Enter
                             if !self.draft.is_empty() && key.modifiers == KeyModifiers::NONE =>
                         {
-                            let preview = self.draft.plain();
-                            if self.confirm_queue_message(&preview)? {
-                                let queued = std::mem::take(&mut self.draft);
-                                self.queued = Some(queued);
-                                self.submit_queued = false;
-                                self.notice(tr!(
-                                    "Сообщение поставлено в очередь. Кликни по строке очереди, чтобы вернуть.",
-                                    "Message queued. Click the queue banner to retract it."
-                                ));
-                            }
+                            self.queue_current_draft()?;
+                            // The modal and the queue hit target are outside the editor.
+                            pending_draw = true;
                         }
                         KeyCode::Up if !items.is_empty() && key.modifiers == KeyModifiers::NONE => {
                             self.selected = (self.selected + items.len() - 1) % items.len()
@@ -2760,7 +2819,7 @@ impl Screen {
     }
 
     pub(super) fn restore_draft(&mut self, draft: Draft) {
-        self.draft = draft;
+        self.draft.prepend_queued(draft);
     }
 
     fn paste_prompt(&mut self, text: &str) {
@@ -2935,56 +2994,27 @@ impl Screen {
     }
 
     pub(super) fn record_reply(&mut self, input: u32, output: u32, estimated: bool, elapsed: f32) {
-        self.record_reply_details(input, output, None, None, estimated, elapsed);
-    }
-
-    pub(super) fn record_reply_details(
-        &mut self,
-        input: u32,
-        output: u32,
-        cached: Option<u32>,
-        reasoning: Option<u32>,
-        estimated: bool,
-        elapsed: f32,
-    ) {
         if let Some(turn) = &mut self.turn {
-            turn.input = turn.input.saturating_add(input);
-            turn.output = turn.output.saturating_add(output);
-            turn.cached = turn.cached.saturating_add(cached.unwrap_or(0));
-            turn.reasoning = turn.reasoning.saturating_add(reasoning.unwrap_or(0));
-            turn.rounds = turn.rounds.saturating_add(1);
-            turn.last_round_context = input.saturating_add(output);
-            turn.estimated |= estimated;
-            turn.request_seconds += elapsed;
-            turn.writing = false;
+            turn.record(
+                Measurement {
+                    input,
+                    output,
+                    input_estimated: estimated,
+                    output_estimated: estimated,
+                    seconds: elapsed,
+                    ..Default::default()
+                },
+                None,
+            );
         }
     }
 
     pub(super) fn finish_turn(&mut self) -> Option<Receipt> {
         let turn = self.turn.take()?;
-        let duration = turn.started.elapsed().as_secs_f32();
-        let speed = turn.output as f32 / turn.request_seconds.max(0.05);
-        let ttft = turn
-            .first
-            .map(|first| first.duration_since(turn.started).as_secs_f32());
-        self.stats.tin = self.stats.tin.saturating_add(turn.input);
-        self.stats.tout = self.stats.tout.saturating_add(turn.output);
-        self.stats.turns = self.stats.turns.saturating_add(1);
-        let receipt = Receipt {
-            input: turn.input,
-            output: turn.output,
-            cached: (turn.cached > 0).then_some(turn.cached),
-            reasoning: (turn.reasoning > 0).then_some(turn.reasoning),
-            estimated: turn.estimated,
-            duration,
-            speed,
-            ttft,
-            rounds: turn.rounds,
-            model: turn.model,
-            context_tokens: (turn.last_round_context > 0).then_some(turn.last_round_context),
-        };
-        self.stats.last = Some(receipt.clone());
-        Some(receipt)
+        if matches!(self.stats.last, LastRequest::Pending(_)) {
+            self.stats.last = LastRequest::Unavailable;
+        }
+        Some(turn.receipt(self.stats.last.measured()))
     }
 
     fn picker_scope(&self, streaming: bool) -> super::catalog::Scope {
@@ -3073,7 +3103,7 @@ impl Screen {
                 };
                 let cmd = entry.key.to_owned();
                 self.picker.close();
-                if !streaming && cmd == "/status" {
+                if cmd == "/status" {
                     self.status_panel(model, directory)?;
                     return Ok(None);
                 }
@@ -3557,22 +3587,13 @@ impl Screen {
                     return Ok(None);
                 }
                 if self.last_streaming && self.draft.slash_command().is_none() {
-                    let preview = self.draft.plain();
-                    if self.confirm_queue_message(&preview)? {
-                        let queued = std::mem::take(&mut self.draft);
-                        self.queued = Some(queued);
-                        self.submit_queued = false;
-                        self.notice(tr!(
-                            "Сообщение поставлено в очередь. Кликни по строке очереди, чтобы вернуть.",
-                            "Message queued. Click the queue banner to retract it."
-                        ));
-                    }
+                    self.queue_current_draft()?;
                     return Ok(None);
                 }
                 if let Some(command) = self.draft.slash_command()
                     && super::catalog::parse(&command).is_some_and(|(key, _)| key == "/status")
                 {
-                    let _ = self.submit_draft();
+                    self.draft.clear();
                     self.status_panel(model, directory)?;
                     return Ok(None);
                 }
@@ -3694,7 +3715,7 @@ impl Screen {
                     if let Some(entry) = matches.get(index) {
                         let command = entry.key.to_owned();
                         self.picker.close();
-                        if !self.last_streaming && command == "/status" {
+                        if command == "/status" {
                             self.status_panel(model, directory)?;
                             return Ok(None);
                         }
@@ -3728,11 +3749,6 @@ impl Screen {
             }
             _ => Ok(None),
         }
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn tool_started(&mut self, key: super::events::OpKey) {
-        self.details.started(key);
     }
 
     fn attach_explorer_entry(&mut self, directory: &Path, rel: &str) {
@@ -4895,16 +4911,16 @@ impl Screen {
         model: &str,
         directory: &Path,
         questions: super::questions::Questions,
-    ) -> Result<serde_json::Value> {
+    ) -> Result<QuestionOutcome> {
         if let Some(headless) = &self.headless {
             let title = questions
                 .items()
                 .first()
                 .map_or("Questions", |q| q.title.as_str());
             headless.declined(title);
-            return Ok(questions.cancel());
+            return Ok(QuestionOutcome::Answer(questions.cancel()));
         }
-        self.pending_questions = Some((questions, false));
+        self.pending_questions.get_or_insert((questions, false));
         loop {
             self.draw(history, None, model, directory)?;
             let ev = read_ui_event()?;
@@ -4915,6 +4931,20 @@ impl Screen {
                     self.selection = None;
                 }
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    use super::tabs::TabCommand;
+                    use input::UiAction;
+                    let action =
+                        input::route(Event::Key(key), &self.layout, &mut input::Focus::Editor);
+                    let switch = match action {
+                        Some(UiAction::TabNew) => Some(TabCommand::New),
+                        Some(UiAction::TabRestore) => Some(TabCommand::Restore),
+                        Some(UiAction::TabStep(n)) => Some(TabCommand::Step(n)),
+                        Some(UiAction::TabSelect(i)) => Some(TabCommand::SelectSlot(i)),
+                        _ => None,
+                    };
+                    if let Some(cmd) = switch {
+                        return Ok(QuestionOutcome::Switch(cmd));
+                    }
                     let key = normalize_key(key);
                     match key.code {
                         KeyCode::F(4) => {
@@ -5085,13 +5115,13 @@ impl Screen {
                         KeyCode::Char('x') if key.modifiers == KeyModifiers::CONTROL => {
                             let cancelled = q.cancel();
                             self.pending_questions = None;
-                            return Ok(cancelled);
+                            return Ok(QuestionOutcome::Answer(cancelled));
                         }
                         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
                             if !self.copy_selection()
                                 && let Some((q, _)) = self.pending_questions.take()
                             {
-                                return Ok(q.cancel());
+                                return Ok(QuestionOutcome::Answer(q.cancel()));
                             }
                         }
                         KeyCode::Tab => {
@@ -5124,7 +5154,7 @@ impl Screen {
                                     } else if let Ok(payload) = q.confirm() {
                                         self.pending_questions = None;
                                         self.notice.clear();
-                                        return Ok(payload);
+                                        return Ok(QuestionOutcome::Answer(payload));
                                     } else if let Some(gap) = q.first_unanswered() {
                                         q.switch_tab(gap);
                                         self.notice(tr!(
@@ -5246,6 +5276,19 @@ impl Screen {
                     }
                     if let Some(target) = self.chat_mouse(mouse, 0) {
                         match target {
+                            input::HitTarget::Tab(index) => {
+                                return Ok(QuestionOutcome::Switch(
+                                    super::tabs::TabCommand::Switch(index),
+                                ));
+                            }
+                            input::HitTarget::NewTab => {
+                                return Ok(QuestionOutcome::Switch(super::tabs::TabCommand::New));
+                            }
+                            input::HitTarget::RestoreTab => {
+                                return Ok(QuestionOutcome::Switch(
+                                    super::tabs::TabCommand::Restore,
+                                ));
+                            }
                             input::HitTarget::QuestionsBadge => {
                                 if let Some((_, c)) = &mut self.pending_questions {
                                     *c = false;
@@ -5258,7 +5301,7 @@ impl Screen {
                             }
                             input::HitTarget::QuestionCancel => {
                                 if let Some((q, _)) = self.pending_questions.take() {
-                                    return Ok(q.cancel());
+                                    return Ok(QuestionOutcome::Answer(q.cancel()));
                                 }
                             }
                             input::HitTarget::QuestionPrev => {
@@ -5306,7 +5349,7 @@ impl Screen {
                                     if let Ok(payload) = q.confirm() {
                                         self.pending_questions = None;
                                         self.notice.clear();
-                                        return Ok(payload);
+                                        return Ok(QuestionOutcome::Answer(payload));
                                     } else if let Some(gap) = q.first_unanswered() {
                                         q.switch_tab(gap);
                                         self.notice(tr!(
@@ -5325,13 +5368,16 @@ impl Screen {
                 _ => {}
             }
         }
-        Ok(serde_json::json!({"cancelled": true}))
+        Ok(QuestionOutcome::Answer(
+            serde_json::json!({"cancelled": true}),
+        ))
     }
 
     /// Fast path that repaints only the composer box (~350 bytes) when a keystroke changes draft
     /// text without altering layout, picker, or history — cutting key-to-screen latency sharply.
     fn draw_composer_fast(&mut self, directory: &Path) -> Result<bool> {
         if self.headless.is_some()
+            || self.status.is_some()
             || self.background.is_empty()
             || self.picker.open
             || self.pending_questions.is_some()
@@ -5341,6 +5387,14 @@ impl Screen {
             return Ok(false);
         }
         let frame = self.layout;
+        let (pct, tokens, over) = self.live_context_usage(directory);
+        if pct != self.hints.pct
+            || over != self.hints.over
+            || (frame.rail.is_some()
+                && tokens.map(render::human) != self.hints.tokens.map(render::human))
+        {
+            return Ok(false);
+        }
         if frame.editor.w == 0 || frame.editor.h == 0 || frame.picker.is_some() {
             return Ok(false);
         }
@@ -5391,6 +5445,7 @@ impl Screen {
         queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
         fill_canvas(&mut self.frame_out, width, height)?;
         if width < 40 || height < 14 {
+            self.hints = Default::default();
             put_line(
                 &mut self.frame_out,
                 0,
@@ -5480,6 +5535,7 @@ impl Screen {
                     busy: streaming,
                     asking: self.pending_questions.is_some(),
                     conflict: false,
+                    queued: false,
                     done: false,
                     temporary: self.temporary,
                 }];
@@ -5537,6 +5593,8 @@ impl Screen {
                     "? "
                 } else if item.busy {
                     "◉ "
+                } else if item.queued {
+                    tr!("↳ Очередь ", "↳ Queued ")
                 } else if item.done {
                     "✓ "
                 } else if item.temporary {
@@ -6293,6 +6351,30 @@ impl Screen {
             }
         }
 
+        self.hints = status::HintFrame {
+            offset: self.frame_out.len(),
+            phase: self.spinner_phase(),
+            pct: live_ctx_pct,
+            tokens: live_ctx_tokens,
+            over: live_ctx_over,
+        };
+        self.draw_hints(streaming)?;
+
+        // Always keep the terminal's hardware cursor hidden so only our single crisp `▏`
+        // caret is shown (never a blinking white terminal cursor behind `/` or beside `▏`).
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        self.background.clone_from(&self.frame_out);
+        if self.status.is_some() {
+            return self.paint_status(directory);
+        }
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(())
+    }
+
+    fn draw_hints(&mut self, streaming: bool) -> Result<()> {
+        let frame = self.layout;
         // Bottom context hints bar (y = rows - 1): real shortcuts only
         if frame.hints.h > 0 {
             let hint_w = usize::from(frame.hints.w);
@@ -6441,7 +6523,7 @@ impl Screen {
                 // Only show ctx % in the bottom hints bar when the Overview rail is hidden
                 // (avoids duplicating Context % right under the rail, matching overview.png).
                 if frame.rail.is_none() {
-                    let indicator = render::context_indicator(live_ctx_pct, live_ctx_over);
+                    let indicator = render::context_indicator(self.hints.pct, self.hints.over);
                     let ind_w = indicator.width();
                     if hints.width() + ind_w < hint_w {
                         let ind_start = hint_w.saturating_sub(ind_w);
@@ -6477,14 +6559,6 @@ impl Screen {
                 )?;
             }
         }
-
-        // Always keep the terminal's hardware cursor hidden so only our single crisp `▏`
-        // caret is shown (never a blinking white terminal cursor behind `/` or beside `▏`).
-        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(&self.frame_out)?;
-        stdout.flush()?;
-        self.background = self.frame_out.clone();
         Ok(())
     }
 
@@ -6639,6 +6713,7 @@ impl Screen {
             .max(1)
     }
 
+    #[cfg(test)]
     fn input_percentage(&self) -> Option<u64> {
         self.effective_context_base()
             .map(|used| self.context_percent_for(used))
@@ -6726,11 +6801,12 @@ impl Screen {
     }
 
     fn spinner_line(&self, width: usize) -> Line {
-        let frame = render::SPIN[(self.tick / 2) % render::SPIN.len()];
         let Some(turn) = &self.turn else {
             return Line::of(tr!("  Думаю…", "  Thinking…"), Style::brand());
         };
-        let elapsed = render::dur(turn.started.elapsed().as_secs());
+        let phase = self.spinner_phase();
+        let frame = render::SPIN[phase as usize % render::SPIN.len()];
+        let elapsed = render::dur(phase / 10);
         let stage = if turn.writing {
             tr!("Пишу", "Writing")
         } else {
@@ -6755,107 +6831,6 @@ impl Screen {
             Style::dim(),
         );
         line
-    }
-
-    pub(super) fn status_panel(&mut self, model: &str, directory: &Path) -> Result<()> {
-        let show_limit = |limit| {
-            if limit == 0 {
-                "—".into()
-            } else {
-                render::human(limit)
-            }
-        };
-        let used = self
-            .input_estimate
-            .map_or("—".into(), |used| format!("~{used}"));
-        let remaining = self.input_estimate.map_or("—".into(), |used| {
-            format!("~{}", self.input_limit.saturating_sub(used))
-        });
-        let available = self.input_estimate.map_or("—".into(), |used| {
-            format!(
-                "~{}",
-                super::available_output(
-                    self.context_limit,
-                    self.input_limit,
-                    self.output_limit,
-                    used
-                )
-            )
-        });
-        let mode = if self.planning {
-            tr!("планирование", "plan")
-        } else if self.diagnose {
-            tr!("диагностика", "diagnose")
-        } else {
-            tr!("кодинг", "code")
-        };
-        let rows = [
-            (tr!("модель", "model"), model.to_owned()),
-            (tr!("окно", "window"), show_limit(self.context_limit)),
-            (
-                tr!("лимит входа", "input limit"),
-                show_limit(self.input_limit),
-            ),
-            (
-                tr!("лимит выхода", "output limit"),
-                show_limit(self.output_limit),
-            ),
-            (tr!("занято (оценка)", "used (estimate)"), used),
-            (tr!("осталось", "remaining"), remaining),
-            (tr!("доступный выход", "available output"), available),
-            (
-                tr!("reasoning", "reasoning"),
-                if self.reasoning == super::Reasoning::Off {
-                    tr!("выкл", "off").to_owned()
-                } else {
-                    self.reasoning.label().to_owned()
-                },
-            ),
-            (
-                tr!("токены", "tokens"),
-                format!(
-                    "↑ ~{}  ↓ ~{}",
-                    render::human(self.stats.tin),
-                    render::human(self.stats.tout)
-                ),
-            ),
-            (
-                tr!("скорость", "speed"),
-                self.stats
-                    .last
-                    .as_ref()
-                    .map_or("—".into(), |reply| format!("{:.0} tok/s", reply.speed)),
-            ),
-            (
-                tr!("последний", "last"),
-                self.stats
-                    .last
-                    .as_ref()
-                    .map_or("—".into(), |reply| format!("{:.1}s", reply.duration)),
-            ),
-            (
-                tr!("сеанс", "session"),
-                trf!("{} запросов", "{} turns", self.stats.turns),
-            ),
-            (tr!("режим", "mode"), mode.to_owned()),
-            (
-                tr!("диалог", "conversation"),
-                self.turn
-                    .as_ref()
-                    .map_or(self.dialog_mode, |turn| turn.mode)
-                    .label()
-                    .into(),
-            ),
-            (tr!("проект", "project"), crate::folders::display(directory)),
-        ];
-        let mut body = Vec::new();
-        for (key, value) in rows {
-            let mut line = Line::new();
-            line.push(format!("{key:<16} "), Style::dim());
-            line.push(value, Style::fg(render::FG));
-            body.push(line);
-        }
-        self.overlay(tr!("Состояние сеанса", "Session status"), body)
     }
 
     fn overlay(&mut self, title: &str, body: Vec<Line>) -> Result<()> {
@@ -7317,10 +7292,19 @@ pub enum McpAction {
 }
 
 impl Screen {
-    /// Scrollable preview used by `/init`: Enter accepts, Esc declines.
-    pub fn stage_input(&mut self, input: String) {
+    /// Do not overwrite an explicitly confirmed message with a deferred command.
+    pub fn stage_input(&mut self, input: String) -> bool {
+        if self.queued.is_some() {
+            self.draft.prepend_queued(Draft::from_text(&input));
+            self.notice(tr!(
+                "Очередь занята. Команда оставлена в поле ввода.",
+                "Queue occupied. Command kept in the editor."
+            ));
+            return false;
+        }
         self.queued = Some(Draft::from_text(&input));
         self.submit_queued = true;
+        true
     }
 
     pub fn ask_text(&mut self, title: &str, secret: bool) -> Result<Option<String>> {
@@ -7802,9 +7786,9 @@ impl Screen {
     ) {
         match event {
             super::events::CommandEvent::Started(cmd) => {
+                // Stream updates invalidate the output cache, never the user's disclosure state.
                 self.commands
                     .insert(key, details::CommandStream::started(cmd));
-                self.details.started(key);
             }
             other => {
                 if let Some(stream) = self.commands.get_mut(&key) {
@@ -11124,6 +11108,8 @@ mod tests {
             tick: 0,
             turn: None,
             stats: Stats::default(),
+            status: None,
+            hints: Default::default(),
             cache: None,
             pending_cache: None,
             context_limit: CTX_TOKENS,
@@ -11177,6 +11163,128 @@ mod tests {
     }
 
     #[test]
+    fn queued_message_survives_a_deferred_command_and_failed_submission() {
+        let mut screen = test_screen();
+        screen.queued = Some(Draft::from_text("confirmed"));
+        screen.draft = Draft::from_text("latest");
+        screen.saved_draft = Some(Draft::from_text("history"));
+        assert!(!screen.stage_input("/help".into()));
+        assert!(screen.return_queued_to_draft());
+        assert_eq!(screen.draft.plain(), "confirmed\n/help\nlatest");
+        assert_eq!(screen.saved_draft.as_ref().unwrap().plain(), "history");
+        let mut screen = test_screen();
+        screen.draft = Draft::from_text("newer");
+        screen.restore_draft(Draft::from_text("failed"));
+        assert_eq!(screen.draft.plain(), "failed\nnewer");
+    }
+
+    #[test]
+    fn idle_spinner_follows_elapsed_time_and_moves_with_tab() {
+        let mut screen = test_screen();
+        let start = Instant::now() - Duration::from_millis(2340);
+        screen.begin_turn(start);
+        screen.track("reply", "");
+        let tab = screen.take_tab_ui();
+        screen.load_tab_ui(TabUiState::fresh(2));
+        assert_eq!(screen.spinner_phase(), 0);
+        assert!(screen.turn.is_none());
+        screen.load_tab_ui(tab);
+        assert!(screen.spinner_phase() >= 23);
+        assert!(
+            screen
+                .turn
+                .as_ref()
+                .is_some_and(|t| t.started == start && t.writing && t.first.is_some())
+        );
+        screen.finish_turn();
+        assert_eq!(screen.spinner_phase(), 0);
+    }
+
+    #[test]
+    fn context_status_tab_rounds_and_failed_attempts_are_isolated() {
+        use crate::native::events::OpKey;
+        let mut screen = test_screen();
+        let key = OpKey::default();
+        let second = OpKey { op: 2, ..key };
+        let m = Measurement {
+            input: 2000,
+            output: 100,
+            read: Some(800),
+            ..Default::default()
+        };
+        screen.begin_turn(Instant::now());
+        screen.begin_request(key, false);
+        screen.complete_request(key, m, None);
+        screen.begin_request(second, false);
+        screen.complete_request(key, m, None);
+        let mut running = screen.take_tab_ui();
+        screen.load_tab_ui(TabUiState::fresh(2));
+        assert!(matches!(screen.stats.last, LastRequest::Empty));
+        let reply = Measurement {
+            input: 2700,
+            read: Some(0),
+            ..m
+        };
+        let receipt = running.complete_background(second, reply, None).unwrap();
+        assert!(running.complete_background(second, reply, None).is_none());
+        assert_eq!(
+            (receipt.rounds, receipt.input, receipt.output),
+            (2, 4700, 200)
+        );
+        assert_eq!(receipt.last_request.unwrap().input, 2700);
+        assert!(matches!(screen.stats.last, LastRequest::Empty));
+        screen.load_tab_ui(running);
+        assert!(screen.turn.is_none());
+        assert_eq!(screen.stats.last.measured().unwrap().read, Some(0));
+        let json = serde_json::to_string(&receipt).unwrap();
+        assert!(!json.contains("scope"));
+        let saved: Receipt = serde_json::from_str(&json).unwrap();
+        assert_eq!(saved.last_request.unwrap().input, 2700);
+        let legacy: Receipt = serde_json::from_str(r#"{"input":4700,"rounds":2}"#).unwrap();
+        assert!(legacy.last_request.is_none());
+        screen.begin_turn(Instant::now());
+        screen.begin_request(key, false);
+        screen.finish_turn();
+        assert!(matches!(screen.stats.last, LastRequest::Unavailable));
+        screen.complete_request(key, m, None);
+        assert!(screen.stats.last.measured().is_none());
+        screen.reset_conversation();
+        assert!(matches!(screen.stats.last, LastRequest::Empty));
+    }
+
+    #[test]
+    fn context_status_total_tracks_draft_and_never_resizes_prompt() {
+        let mut screen = test_screen();
+        let root = Path::new(".");
+        screen.set_limits(1_000_000, 1_000_000, 8192, super::super::Reasoning::Off);
+        screen.set_input_estimate(Some(5800));
+        assert_eq!(
+            screen.live_context_usage(root),
+            (Some(1), Some(5800), false)
+        );
+        screen.draft.insert(&"a".repeat(80));
+        assert_eq!(
+            screen.live_context_usage(root),
+            (Some(1), Some(5820), false)
+        );
+        for width in [30, 34, 40, 58] {
+            let lines = screen.status_lines(root, width);
+            assert!(lines.iter().all(|l| l.width() <= width));
+            assert!(lines[0].plain_text().contains("≈5 820"));
+            assert!(lines[1].plain_text().contains("≈994 180"));
+        }
+        screen.draft.clear();
+        assert_eq!(screen.live_context_usage(root).1, Some(5800));
+        screen.set_actual_context_tokens(Some(1_000_002));
+        assert!(screen.live_context_usage(root).2);
+        assert!(
+            screen.status_lines(root, 40)[1]
+                .plain_text()
+                .ends_with("≈0")
+        );
+    }
+
+    #[test]
     fn switching_dialog_modes_during_a_turn_updates_only_the_next_turn() {
         let mut screen = test_screen();
         screen.begin_turn(Instant::now());
@@ -11214,13 +11322,12 @@ mod tests {
         screen.record_reply(100, 10, false, 0.1);
         screen.track("second", "");
         screen.record_reply(200, 20, true, 0.1);
-        let _ = screen.finish_turn();
-        let receipt = screen.stats.last.as_ref().expect("receipt");
+        let receipt = screen.finish_turn().expect("receipt");
         assert_eq!(receipt.input, 300);
         assert_eq!(receipt.output, 30);
         assert_eq!(receipt.rounds, 2);
         assert!(receipt.duration >= 2.0 && receipt.estimated);
-        assert_eq!(screen.stats.turns, 1);
+        assert!(receipt.last_request.is_none());
         screen.stage_input("old draft".to_owned());
         screen.set_input_estimate(Some(500));
         screen.reset_conversation();
@@ -11232,11 +11339,41 @@ mod tests {
         assert_eq!(taken.plain().lines().count(), 60);
         assert!(screen.draft.is_empty() && screen.turn.is_none());
         assert!(screen.permission_mode() == crate::native::permissions::Mode::Auto);
-        assert!(screen.stats.last.is_none());
-        assert_eq!(screen.stats.turns, 0);
+        assert!(matches!(screen.stats.last, LastRequest::Empty));
         assert_eq!(screen.input_estimate, None);
         assert!(!screen.submit_queued);
         assert!(screen.queued.is_none());
+    }
+
+    #[test]
+    fn command_events_preserve_manual_details_across_operations() {
+        use crate::native::events::{CommandEvent, OpKey};
+        let mut screen = test_screen();
+        let first = OpKey {
+            session: 8,
+            turn: 1,
+            op: 1,
+        };
+        let next = OpKey { op: 2, ..first };
+        screen.apply_command_event(first, CommandEvent::Started("first".into()));
+        assert!(!screen.details.is_open(first));
+        screen.details.toggle_tool(first);
+        screen.details.toggle_group(first);
+        let version = screen.details.version();
+        screen.apply_command_event(next, CommandEvent::Started("second".into()));
+        screen.apply_command_event(next, CommandEvent::Out("working".into()));
+        assert_eq!(screen.details.version(), version);
+        assert!(!screen.details.is_open(next));
+        screen.details.toggle_group(first);
+        assert!(screen.details.tool_open(first));
+        assert!(!screen.details.tool_open(next));
+        screen.details.toggle_tools(next);
+        screen.apply_command_event(
+            OpKey { op: 3, ..first },
+            CommandEvent::Started("third".into()),
+        );
+        assert!(screen.details.is_open(first));
+        assert!(!screen.details.tools_open(first));
     }
 
     #[test]
@@ -11528,7 +11665,10 @@ mod tests {
         ]}))?;
         let mut headless = Screen::headless("task".into());
         let resp = headless.ask_questions(&[], "m", Path::new("."), q.clone())?;
-        assert_eq!(resp, serde_json::json!({"cancelled": true}));
+        assert_eq!(
+            resp,
+            QuestionOutcome::Answer(serde_json::json!({"cancelled": true}))
+        );
 
         // Exercise draw_questions_panel on both 40x14 and 120x30 (question tab + summary tab)
         let mut screen = test_screen();

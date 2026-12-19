@@ -49,9 +49,9 @@ struct Model {
     id: String,
     #[serde(default)]
     name: String,
-    context: u32,
+    context: Option<u32>,
     input: Option<u32>,
-    output: u32,
+    output: Option<u32>,
     vision: Option<bool>,
     #[serde(default)]
     reasoning: Reasoning,
@@ -146,22 +146,29 @@ impl Model {
                 && self.name.chars().count() <= 64,
             "Invalid model ID or name"
         );
-        let settings = ModelSettings {
+        ensure!(
+            self.context != Some(0) && self.output != Some(0) && self.input != Some(0),
+            "Explicit token limits must be positive"
+        );
+        let mut settings = ModelSettings {
             name: if self.name.is_empty() {
                 self.id.chars().take(64).collect()
             } else {
                 self.name
             },
             model: self.id,
-            context: self.context,
-            input: self.input.unwrap_or(self.context),
-            output: self.output,
+            context: self.context.unwrap_or_default(),
+            input: self.input.or(self.context).unwrap_or_default(),
+            output: self.output.unwrap_or_default(),
             vision: self.vision,
             reasoning: self.reasoning,
             reasoning_api: self.reasoning_api,
             reasoning_levels: self.reasoning_levels,
             enabled_reasoning: self.enabled_reasoning,
         };
+        if settings.missing_limits() {
+            settings.fill_from_preset();
+        }
         ensure!(
             (1..=MAX_MODEL_TOKENS).contains(&settings.context)
                 && settings.input > 0
@@ -208,9 +215,9 @@ impl ProfileFile {
                         provider: alias(state, model.connection),
                         id: settings.model.clone(),
                         name: settings.name.clone(),
-                        context: settings.context,
+                        context: Some(settings.context),
                         input: Some(settings.input),
-                        output: settings.output,
+                        output: Some(settings.output),
                         vision: settings.vision,
                         reasoning: settings.reasoning,
                         reasoning_api: settings.reasoning_api,
@@ -735,6 +742,26 @@ fn parse<T: DeserializeOwned>(path: &Path, data: &[u8]) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_uses_presets_for_omitted_limits_only() -> Result<()> {
+        let parse = |fields: &str| -> Result<ModelSettings> {
+            toml::from_str::<Model>(&format!("provider='local'\n{fields}"))?.settings()
+        };
+        let auto = parse("id='openai/gpt-4.1-mini'")?;
+        assert_eq!(
+            (auto.context, auto.input, auto.output),
+            (1_047_576, 1_047_576, 32_768)
+        );
+        let manual = parse("id='gpt-4o'\ncontext=12000\nvision=false")?;
+        assert_eq!(
+            (manual.input, manual.output, manual.vision),
+            (12000, 12000, Some(false))
+        );
+        assert!(parse("id='gpt-4o'\ncontext=0").is_err());
+        assert!(parse("id='unknown'").is_err());
+        Ok(())
+    }
 
     #[test]
     fn changing_the_endpoint_does_not_rebind_the_original_secret() -> Result<()> {

@@ -1,5 +1,7 @@
 //! Saved connections and models, legacy profiles, and provider catalogs.
 
+mod presets;
+
 use super::{
     Message, Provider, Reasoning, ReasoningApi, Session, State, apply_reasoning, chat_error,
     endpoint,
@@ -552,28 +554,41 @@ pub(super) fn fill_limits(model: &mut ModelSettings, catalog: Option<&CatalogMod
                 &data["contextWindow"],
                 &data["context_window"],
                 &data["context_length"],
+                &data["max_model_len"],
+                &data["max_context_length"],
+                &data["top_provider"]["context_length"],
                 &data["limit"]["context"],
                 &data["_meta"]["context_length"],
             ],
         )
         .unwrap_or_default();
     }
+    let ceiling = if model.context == 0 {
+        MAX_MODEL_TOKENS
+    } else {
+        model.context
+    };
     if model.input == 0 {
         model.input = capacity(
             1,
             &[
                 &data["max_input_tokens"],
+                &data["max_input_length"],
+                &data["inputTokenLimit"],
                 &data["maxInputTokens"],
                 &data["limit"]["input"],
             ],
         )
-        .unwrap_or(model.context);
+        .unwrap_or(model.context)
+        .min(ceiling);
     }
     if model.output == 0 {
         model.output = capacity(
             1,
             &[
                 &data["max_output_tokens"],
+                &data["max_output_length"],
+                &data["outputTokenLimit"],
                 &data["maxOutputTokens"],
                 &data["max_completion_tokens"],
                 &data["max_tokens"],
@@ -583,7 +598,8 @@ pub(super) fn fill_limits(model: &mut ModelSettings, catalog: Option<&CatalogMod
                 &data["_meta"]["max_output_tokens"],
             ],
         )
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .min(ceiling);
     }
 }
 
@@ -619,21 +635,31 @@ fn reasoning_levels(data: &Value) -> Option<Vec<ReasoningLevel>> {
             );
         }
     }
+    if data["capabilities"]["reasoning"]["supported"] == false || data["reasoning"] == false {
+        return Some(Vec::new());
+    }
     let levels = declared
         .and_then(Value::as_array)
         .or_else(|| data["effort"]["supported_levels"].as_array())
-        .or_else(|| data["capabilities"]["reasoning"]["supported_levels"].as_array())?;
+        .or_else(|| data["capabilities"]["reasoning"]["supported_levels"].as_array())
+        .or_else(|| {
+            data["reasoning_options"]
+                .as_array()?
+                .iter()
+                .find(|option| option["type"] == "effort")?["values"]
+                .as_array()
+        })?;
     Some(
         Reasoning::LEVELS
             .iter()
             .filter_map(|&level| {
-                let wire = levels
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .find(|value| Reasoning::parse(value) == Some(level))?;
+                let wire = levels.iter().filter_map(Value::as_str).find(|value| {
+                    Reasoning::parse(value) == Some(level)
+                        || (level == Reasoning::Off && *value == "none")
+                })?;
                 Some(ReasoningLevel {
                     level,
-                    wire: (level != Reasoning::Off).then(|| wire.to_owned()),
+                    wire: (level != Reasoning::Off || wire == "none").then(|| wire.to_owned()),
                 })
             })
             .collect(),
@@ -650,6 +676,12 @@ pub(super) fn valid_effort(input: &str) -> bool {
 
 impl CatalogModel {
     pub(super) fn settings(&self, connection: &Connection) -> ModelSettings {
+        let mut settings = self.declared_settings(connection);
+        settings.fill_from_preset();
+        settings
+    }
+
+    fn declared_settings(&self, connection: &Connection) -> ModelSettings {
         let data = &self.metadata;
         let vision = data["input_modalities"]
             .as_array()
@@ -840,10 +872,15 @@ fn model_preview(settings: &ModelSettings, connection: &Connection) -> String {
 }
 
 fn auto_fill(settings: &mut ModelSettings, connection: &Connection, models: &[CatalogModel]) {
+    fill_declared(settings, connection, models);
+    settings.fill_from_preset();
+}
+
+fn fill_declared(settings: &mut ModelSettings, connection: &Connection, models: &[CatalogModel]) {
     let metadata = models.iter().find(|item| item.id == settings.model);
     fill_limits(settings, metadata);
     if let Some(item) = metadata {
-        let declared = item.settings(connection);
+        let declared = item.declared_settings(connection);
         if settings.name.is_empty() {
             settings.name = declared.name;
         }
@@ -907,8 +944,8 @@ fn edit_settings(
             )
         } else {
             tr!(
-                "Заполни параметры вручную или нажми F5.",
-                "Enter the model settings or press F5."
+                "F5 — заполнить из каталога или пресета.",
+                "F5 — fill from catalog or preset."
             )
         }
         .to_owned()
@@ -923,7 +960,7 @@ fn edit_settings(
                 && settings.missing_limits()
                 && !settings.model.is_empty()
             {
-                auto_fill(&mut settings, connection, models);
+                fill_declared(&mut settings, connection, models);
                 if settings.missing_limits() {
                     let conn = connection.clone();
                     let model_id = settings.model.clone();
@@ -931,7 +968,9 @@ fn edit_settings(
                         tr!("Загружаю параметры модели…", "Loading model details…"),
                         move |_| model_details(&conn, &model_id),
                     )? {
-                        Some(Ok(Some(details))) => auto_fill(&mut settings, connection, &[details]),
+                        Some(Ok(Some(details))) => {
+                            fill_declared(&mut settings, connection, &[details])
+                        }
                         Some(Ok(None)) | None => {}
                         Some(Err(error)) => {
                             chat_error(history, tr!("Параметры модели", "Model details"), error)
@@ -943,8 +982,8 @@ fn edit_settings(
             message = if settings.missing_limits() {
                 Some(
                     tr!(
-                        "Каталог не сообщил все лимиты. Заполни пустые поля вручную.",
-                        "The catalog did not report all limits. Fill in the blank fields."
+                        "Для этой модели остались неизвестные лимиты. Заполни пустые поля.",
+                        "Some limits are still unknown for this model. Fill in the blanks."
                     )
                     .into(),
                 )
@@ -982,6 +1021,11 @@ fn edit_settings(
             }
             ModelEdit::Save(draft) => {
                 settings = draft;
+                if settings.missing_limits()
+                    && let Some(models) = cached.or(fetched.as_deref())
+                {
+                    auto_fill(&mut settings, connection, models);
+                }
                 if settings.missing_limits() {
                     if cached.is_none() && fetched.is_none() {
                         autofill = true;
@@ -1035,7 +1079,13 @@ pub(super) fn setup_model(
                     Some(Ok(models)) if !models.is_empty() => {
                         let available: Vec<_> = models.iter().collect();
                         if let Some(indices) = screen.catalog_picker(&available, false)? {
-                            break (models[indices[0]].settings(connection), models);
+                            let selected = &models[indices[0]];
+                            let draft = if connection.host_is("api.melious.ai") {
+                                selected.declared_settings(connection)
+                            } else {
+                                selected.settings(connection)
+                            };
+                            break (draft, models);
                         }
                     }
                     Some(Ok(_)) => {
@@ -1123,7 +1173,11 @@ fn import_catalog(
     };
     let mut drafts = Vec::new();
     for index in indices {
-        let settings = available[index].settings(connection);
+        let settings = if connection.host_is("api.melious.ai") {
+            available[index].declared_settings(connection)
+        } else {
+            available[index].settings(connection)
+        };
         if settings.missing_limits() || settings.validate_limits().is_err() {
             match edit_settings(
                 screen,
@@ -1478,6 +1532,83 @@ mod tests {
         let restored = state.active_provider(DialogMode::Agent).unwrap();
         assert_eq!(restored.connection.key, "synthetic-first");
         assert_eq!(restored.output_limit(), one.output);
+        Ok(())
+    }
+
+    #[test]
+    fn modal_catalog_limits_and_reasoning_are_used_on_the_wire() -> Result<()> {
+        let connection = Connection::default();
+        let catalog = parse_catalog(json!({"data":[{
+            "id":"deepseek-ai/DeepSeek-V4.1-Flash-1214", "owned_by":"modal",
+            "context_length":65536, "max_output_length":8192, "input_modalities":["text"],
+            "reasoning_options":[{"type":"other"},{"type":"effort","values":["none","low","max"]}]
+        }]}))?;
+        let mut model = catalog[0].settings(&connection);
+        assert_eq!(
+            (model.context, model.input, model.output),
+            (65536, 65536, 8192)
+        );
+        assert_eq!(model.vision, Some(false));
+        assert_eq!(
+            model.available_reasoning(&connection),
+            [
+                Reasoning::ProviderDefault,
+                Reasoning::Off,
+                Reasoning::Low,
+                Reasoning::Max
+            ]
+        );
+        model.reasoning = Reasoning::Off;
+        let mut body = json!({});
+        apply_reasoning(&model.resolve(&connection, DialogMode::Agent), &mut body)?;
+        assert_eq!(body, json!({"reasoning_effort":"none"}));
+        Ok(())
+    }
+
+    #[test]
+    fn preset_fills_only_missing_values_and_respects_disabled_levels() -> Result<()> {
+        let connection = Connection::default();
+        let mut model = ModelSettings {
+            model: "modal-deepseek/deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
+            enabled_reasoning: Some(vec![Reasoning::High, Reasoning::Max]),
+            ..Default::default()
+        };
+        auto_fill(&mut model, &connection, &[]);
+        assert_eq!(
+            (model.context, model.input, model.output),
+            (1_048_576, 1_048_576, 1_048_576)
+        );
+        assert_eq!(
+            model.available_reasoning(&connection),
+            [Reasoning::ProviderDefault, Reasoning::High, Reasoning::Max]
+        );
+        let catalog = parse_catalog(json!({"data":[
+            {"id":"gpt-5","max_model_len":65536,"reasoningEfforts":false},
+            {"id":"custom-gpt-5"},
+            {"id":"gpt-4o","inputTokenLimit":9000,"outputTokenLimit":2000}
+        ]}))?;
+        let item = catalog[0].settings(&connection);
+        assert_eq!(
+            (item.context, item.input, item.output),
+            (65536, 65536, 65536)
+        );
+        assert_eq!(
+            item.available_reasoning(&connection),
+            [Reasoning::ProviderDefault]
+        );
+        assert!(catalog[1].settings(&connection).missing_limits());
+        let mut manual = ModelSettings {
+            model: "gpt-4o".into(),
+            output: 1000,
+            vision: Some(false),
+            ..Default::default()
+        };
+        auto_fill(&mut manual, &connection, &catalog);
+        assert_eq!(
+            (manual.context, manual.input, manual.output),
+            (128000, 9000, 1000)
+        );
+        assert_eq!(manual.vision, Some(false));
         Ok(())
     }
 

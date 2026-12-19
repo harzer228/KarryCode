@@ -4,9 +4,19 @@
 
 First stable release of KarryCode CLI — featuring the redesigned two-column terminal interface, concurrent session tabs, read-version conflict protection, Windows AppContainer sandbox fixes, reply metrics, animated compaction, and contributions from the community.
 
+### Pre-release update · 19 December 2026
+- Added the on-demand **Context and last request** panel (`/status` or clicking the context indicator): local breakdown of system prompt, tools, history, attachments, draft and overhead, plus last-request input/output and cache read/write tokens.
+- Kept background conversations intact: persist a tab's first background reply and its errors or stops on exit, continue permitted project-only read rounds (`read`, `read_many`, `read_tool_result`) in the background, and let open questions yield to other tabs and resume the same tool call.
+- Made the message queue single-slot with explicit replacement confirmation, draft-preserving retraction and a `↳ Queued` badge; `/clear` now asks for confirmation before erasing history and plan.
+- Stopped auto-expanding tool details for newly started operations.
+- Hardened provider networking: distinct DNS, TLS, refused, timeout, proxy and disconnect errors without leaking keys or URLs, at most one reconnect before headers, and graceful output-limit handling (`length` / `max_tokens` / `max_output_tokens`) that keeps partial text and drops truncated tool calls.
+- Improved model metadata: parse `max_model_len`, `max_output_length`, `inputTokenLimit`, `reasoning_options` and disabled reasoning, add built-in presets for known model IDs (`deepseek-ai/DeepSeek-V4.1-Flash-1214`, GPT-4.1/4o/5, Claude, Gemini), and allow optional limits in profile TOML with `F5` catalog/preset fill.
+- Isolated the Windows sandbox `TEMP`/`TMP` directory from the project snapshot so a real project `.karrycode-tmp` directory is copied and tracked like any other folder.
+- Updated tab shortcuts (`Alt+N`/`Alt+W`/`Alt+T`), command hints, README and QA/audit documentation; added context and queue tests plus TUI regression scenarios.
+
 ### Terminal Workspace & UX
 - Redesigned two-column TUI with conversation feed and inline composer on the left and a live **Overview** rail on the right (interactive **Workspace** file explorer with right-click Reveal in Explorer, always-visible **Tasks** tracker with auto-collapsing **Workspace** and size-capped chat dock, changed files, and live **Context** token + percentage bar that stays accurate on 1M-context models).
-- Parallel session tabs (`Ctrl+T`, `Alt+←`/`Alt+→`, `Alt+1`–`Alt+9`, `Ctrl+W`, `Ctrl+Shift+T`) with background status badges (`◉` running, `?` needs answer, `!` conflict, `✓` done), shared per-connection request pools, and explicit message queueing while a tab is busy.
+- Parallel session tabs (`Alt+N`/`+`, `Alt+←`/`Alt+→`, `Alt+1`–`Alt+9`, `Alt+W`, `Alt+T`) with background status badges (`◉` running, `?` needs answer, `!` conflict, `✓` done), shared per-connection request pools, and explicit single-message queueing while a tab is busy.
 - Unified command picker (`Ctrl+P` / `/`) preserving draft and caret, `@` mentions for project files, folders, binary references, skills (`✦`), built-in tools (`⚙`), and MCP tools, plus clickable inline chips.
 - Per-reply metrics (`duration · tok/s · tokens`) rendered directly under every AI reply (default `Compact`, configurable in `/setting` as `Compact` / `Detailed` / `Full` / `Off`), with cached and reasoning token parsing across Chat Completions (`stream_options.include_usage` with automatic fallback), Responses, and Anthropic Messages.
 - Animated context compaction banner above the composer for manual `/compact` and auto-compaction with live left-to-right progress, `Esc`/`×` cancellation, and post-compaction token savings summary.

@@ -6,6 +6,7 @@ struct UserSubmission {
     content: String,
     display: Option<String>,
     parts: Vec<draft::PreparedPart>,
+    attachment_bytes: usize,
     draft: Option<draft::Draft>,
 }
 
@@ -371,6 +372,7 @@ impl<'a> Agent<'a> {
         loop {
             let _ = self.poll_background_turns()?;
             if let Some(bg) = self.bg_turns.remove(&self.session_id) {
+                self.sync_tab_bar();
                 let turn_mode = bg.turn_mode;
                 let turn_provider = bg.resolved.provider.clone();
                 let outcome = self.resume_background_turn(bg)?;
@@ -482,16 +484,7 @@ impl<'a> Agent<'a> {
                     &self.wire,
                     &tools,
                 );
-                self.screen.set_input_estimate(input_estimate(&request));
-                if self.screen.actual_context_tokens().is_none()
-                    && let Some(ctx) = self
-                        .history
-                        .iter()
-                        .rev()
-                        .find_map(|m| m.receipt.as_ref().and_then(|r| r.context_tokens))
-                {
-                    self.screen.set_actual_context_tokens(Some(ctx));
-                }
+                self.screen.sync_request(&request, &provider, &self.history);
                 format!(
                     "{} / {}",
                     provider.connection.display_name(&self.state.connections),
@@ -724,12 +717,14 @@ impl<'a> Agent<'a> {
                 content,
                 display,
                 parts: user_parts,
+                attachment_bytes,
                 draft: pending_draft,
             } = submission;
             let prepared_check = draft::Prepared {
                 content: content.clone(),
                 display: display.clone(),
                 parts: user_parts.clone(),
+                attachment_bytes,
             };
             if !continuing && prepared_check.has_images() {
                 if !turn_provider.vision {
@@ -769,6 +764,7 @@ impl<'a> Agent<'a> {
                     reasoning: None,
                     display,
                     user_parts,
+                    attachment_bytes: Some(attachment_bytes),
                     ..Default::default()
                 });
                 // Pre-check serialized message size & model input budget before starting turn so a failed draft is preserved intact.
@@ -832,10 +828,15 @@ impl<'a> Agent<'a> {
             let outcome = self.run_turn(&turn_resolved, turn_mode, &label)?;
             self.handle_turn_outcome(turn_mode, &turn_provider, outcome)?;
         }
-        // Targeted cancellation of any still-running background turns before exiting.
-        for (sid, bg) in self.bg_turns.drain() {
-            bg.canceled.store(true, Ordering::Relaxed);
-            self.runtime.clear_session(sid);
+        // A submitted prompt remains part of its session even if the user
+        // exits while another tab is still waiting for a response.
+        let mut changed = false;
+        for sid in self.bg_turns.keys().copied().collect::<Vec<_>>() {
+            changed |= self.stop_background(sid);
+        }
+        if changed {
+            save(self.profile.work.path(), &self.state)?;
+            self.profile.save_background()?;
         }
         Ok(())
     }
@@ -887,6 +888,10 @@ impl<'a> Agent<'a> {
         let mut changed = false;
         let mut finished: Vec<u128> = Vec::new();
         for sid in ids {
+            // The foreground owns this tab's history as soon as it is activated.
+            if sid == self.session_id {
+                continue;
+            }
             let Some(bg) = self.bg_turns.get_mut(&sid) else {
                 continue;
             };
@@ -933,9 +938,12 @@ impl<'a> Agent<'a> {
                 let native = !reply.calls.is_empty() && !bg.chat_only;
                 let fallback = !bg.chat_only && !native && parse_action(&reply.content).is_some();
                 if native || fallback {
-                    // Tool round requires interactive UI/approvals — keep parked and mark `?`
-                    // on the background tab without stealing active focus.
                     bg.pending_reply = Some(reply);
+                    if self.continue_project_reads(&mut bg) {
+                        self.bg_turns.insert(sid, bg);
+                        continue;
+                    }
+                    // Mixed rounds, interactive work and approvals wait for the owner.
                     self.runtime.start(bg.op_key);
                     self.runtime.dispatch(runtime::Envelope {
                         key: bg.op_key,
@@ -951,41 +959,17 @@ impl<'a> Agent<'a> {
                 self.runtime.retire(bg.op_key);
                 self.tabs.set_busy(sid, false);
                 if let Some(tab) = self.tab_states.get_mut(&sid) {
-                    let elapsed = bg.reply_started.elapsed().as_secs_f32();
-                    let est_out = (reply.content.len()
-                        + reply
-                            .reasoning
-                            .as_deref()
-                            .map_or(0, str::len)
-                            .max(reply.raw_reasoning.len())
-                        + reply
-                            .calls
-                            .iter()
-                            .map(|call| call.arguments.len())
-                            .sum::<usize>())
-                    .div_ceil(4) as u32;
-                    let out_tok = reply.usage.output.unwrap_or(est_out);
-                    let bg_in = reply.usage.input.unwrap_or(bg.input_tokens);
-                    let bg_receipt = ui::Receipt {
-                        input: bg_in,
-                        output: out_tok,
-                        cached: reply.usage.cached,
-                        reasoning: reply.usage.reasoning,
-                        estimated: reply.usage.input.is_none() || reply.usage.output.is_none(),
-                        duration: elapsed,
-                        speed: out_tok as f32 / elapsed.max(0.05),
-                        ttft: None,
-                        rounds: (bg.step + 1).min(usize::from(u16::MAX)) as u16,
-                        model: Some(bg.resolved.provider.model.clone()),
-                        context_tokens: Some(bg_in.saturating_add(out_tok)),
-                    };
+                    let measured = bg.measurement(&reply);
+                    let bg_receipt =
+                        tab.ui
+                            .complete_background(bg.op_key, measured, reply.usage.reasoning);
                     let entry = tab.history.len();
                     tab.history.push(Message {
                         role: "assistant".into(),
                         content: reply.content.clone(),
                         reasoning: reply.reasoning.clone(),
                         public_summary: reply.public_summary.clone(),
-                        receipt: Some(bg_receipt),
+                        receipt: bg_receipt,
                         ..Default::default()
                     });
                     if tab.planning && (!reply.content.trim().is_empty() || !tab.plan.is_empty()) {
@@ -1001,40 +985,21 @@ impl<'a> Agent<'a> {
                     if tab.ui.queued.is_some() {
                         tab.ui.submit_queued = true;
                     }
-                    if !tab.temporary {
-                        let history_clone = tab.history.clone();
-                        let mode_val = tab.ui.dialog_mode;
-                        let plan_clone = tab.plan.clone();
-                        let choice_clone = tab.choice.clone();
-                        let efforts_clone = tab.efforts.clone();
-                        let proposal_clone = tab.proposed_plan.clone();
-                        if let Some(idx) = self.find_session_index(sid) {
-                            self.state.sessions[idx].messages = history_clone;
-                            self.state.sessions[idx].mode = mode_val;
-                            self.state.sessions[idx].plan = plan_clone;
-                            self.state.sessions[idx].model = choice_clone;
-                            self.state.sessions[idx].efforts = efforts_clone;
-                            self.state.sessions[idx].proposal = proposal_clone;
-                            save_needed = true;
-                        }
-                    }
                 }
-                self.runtime.mark_done_unseen(sid);
+                if !self
+                    .tab_states
+                    .get(&sid)
+                    .is_some_and(|tab| tab.ui.submit_queued)
+                {
+                    self.runtime.mark_done_unseen(sid);
+                }
             } else {
                 self.runtime.retire(bg.op_key);
                 self.tabs.set_busy(sid, false);
                 if let Some(tab) = self.tab_states.get_mut(&sid) {
-                    if bg.canceled.load(Ordering::Relaxed) {
-                        let partial = output.trim_start();
-                        if !partial.is_empty() {
-                            tab.history.push(Message {
-                                role: "interrupted".into(),
-                                content: output,
-                                reasoning: None,
-                                ..Default::default()
-                            });
-                        }
-                    } else {
+                    tab.ui.stop_background(bg.op_key);
+                    super::turn::save_partial_reply(&mut tab.history, output);
+                    if !bg.canceled.load(Ordering::Relaxed) {
                         let detail = if interrupted {
                             err_msg.unwrap_or_else(|| InterruptedStream(None).to_string())
                         } else {
@@ -1047,23 +1012,44 @@ impl<'a> Agent<'a> {
                         );
                     }
                     tab.resume_turn = true;
-                    tab.ui.submit_queued = false;
-                    if let Some(queued) = tab.ui.queued.take() {
-                        if tab.ui.draft.is_empty() {
-                            tab.ui.draft = queued;
-                        } else if tab.ui.saved_draft.is_none() {
-                            let newer = std::mem::replace(&mut tab.ui.draft, queued);
-                            tab.ui.saved_draft = Some(newer);
-                        }
-                    }
                 }
             }
+            save_needed |= self.sync_background_session(sid);
         }
         if save_needed && !self.recovery {
             save(self.profile.work.path(), &self.state)?;
             self.profile.save_background()?;
         }
         Ok(changed)
+    }
+
+    /// Persist the owning tab, including its first turn, without changing the
+    /// active session's index, directory or model.
+    fn sync_background_session(&mut self, sid: u128) -> bool {
+        let Some(tab) = self.tab_states.get(&sid) else {
+            return false;
+        };
+        if tab.temporary || self.recovery {
+            return false;
+        }
+        let (project, portable) = project_location(&self.bundle, &tab.directory);
+        let session = Session {
+            id: Some(tabs::format_id(sid)),
+            project,
+            portable,
+            messages: tab.history.clone(),
+            mode: tab.ui.dialog_mode,
+            plan: tab.plan.clone(),
+            model: tab.choice.clone(),
+            efforts: tab.efforts.clone(),
+            proposal: tab.proposed_plan.clone(),
+        };
+        if let Some(idx) = self.find_session_index(sid) {
+            self.state.sessions[idx] = session;
+        } else {
+            self.state.sessions.push(session);
+        }
+        true
     }
 
     pub(super) fn find_session_index(&self, id: u128) -> Option<usize> {
@@ -1111,6 +1097,7 @@ impl<'a> Agent<'a> {
                         busy: self.tabs.is_busy(id) || phase.is_busy(),
                         asking: phase.needs_decision(),
                         conflict: phase.is_conflict(),
+                        queued: false,
                         done: false,
                         temporary: self.temporary,
                     }
@@ -1126,6 +1113,7 @@ impl<'a> Agent<'a> {
                         busy: self.tabs.is_busy(id) || phase.is_busy(),
                         asking: st.ui.pending_questions.is_some() || phase.needs_decision(),
                         conflict: phase.is_conflict(),
+                        queued: st.ui.submit_queued,
                         done,
                         temporary: st.temporary,
                     }
@@ -1136,6 +1124,7 @@ impl<'a> Agent<'a> {
                         busy: self.tabs.is_busy(id) || phase.is_busy(),
                         asking: phase.needs_decision(),
                         conflict: phase.is_conflict(),
+                        queued: false,
                         done,
                         temporary: false,
                     }
@@ -1366,23 +1355,47 @@ impl<'a> Agent<'a> {
         Ok(())
     }
 
+    fn stop_background(&mut self, sid: u128) -> bool {
+        let Some(bg) = self.bg_turns.remove(&sid) else {
+            self.runtime.clear_session(sid);
+            return false;
+        };
+        bg.canceled.store(true, Ordering::Relaxed);
+        if let Some(tab) = self.tab_states.get_mut(&sid) {
+            if bg.pending_reply.is_none()
+                && let Some(state) = self.runtime.state_mut(sid)
+            {
+                let partial = state.output.trim_start();
+                if !(partial.is_empty()
+                    || ((partial.starts_with('{') || partial.starts_with("```json"))
+                        && partial.contains("\"action\"")))
+                {
+                    tab.history.push(Message {
+                        role: "interrupted".into(),
+                        content: std::mem::take(&mut state.output),
+                        ..Default::default()
+                    });
+                }
+            }
+            tab.resume_turn = true;
+            tab.ui.stop_background(bg.op_key);
+        }
+        self.runtime.clear_session(sid);
+        self.sync_background_session(sid)
+    }
+
     fn close_tab_id(&mut self, target_id: u128) -> Result<()> {
         if self.tabs.is_busy(target_id) {
             if !self.screen.confirm_close_busy_tab()? {
                 return Ok(());
             }
-            if let Some(bg) = self.bg_turns.remove(&target_id) {
-                bg.canceled.store(true, Ordering::Relaxed);
-            }
-            self.runtime.clear_session(target_id);
             self.tabs.close_stopped(target_id);
         } else if !self.tabs.close_idle(target_id) {
             return Ok(());
-        } else {
-            if let Some(bg) = self.bg_turns.remove(&target_id) {
-                bg.canceled.store(true, Ordering::Relaxed);
-            }
-            self.runtime.clear_session(target_id);
+        }
+        if self.stop_background(target_id) {
+            save(self.profile.work.path(), &self.state)?;
+            self.profile.save_background()?;
         }
         if target_id == self.session_id {
             self.stash_active_tab();
@@ -1416,6 +1429,7 @@ impl<'a> Agent<'a> {
                         content: prepared.content,
                         display: prepared.display,
                         parts: Vec::new(),
+                        attachment_bytes: prepared.attachment_bytes,
                         draft: Some(draft),
                     }),
                     Err(error) => {
@@ -1429,6 +1443,7 @@ impl<'a> Agent<'a> {
                 content: input.to_owned(),
                 display: None,
                 parts: Vec::new(),
+                attachment_bytes: 0,
                 draft: None,
             });
         }
@@ -1440,6 +1455,7 @@ impl<'a> Agent<'a> {
                 ),
                 display: Some(tr!("Начать реализацию плана", "Start implementing the plan").into()),
                 parts: Vec::new(),
+                attachment_bytes: 0,
                 draft: None,
             }
         } else if let Some(skill_request) = command.strip_prefix("/skill ") {
@@ -1456,6 +1472,7 @@ impl<'a> Agent<'a> {
                     ),
                     display: Some(input.to_owned()),
                     parts: Vec::new(),
+                    attachment_bytes: 0,
                     draft: None,
                 },
                 Err(error) => {
@@ -1480,6 +1497,7 @@ impl<'a> Agent<'a> {
                         content: prepared.content,
                         display: prepared.display,
                         parts,
+                        attachment_bytes: prepared.attachment_bytes,
                         draft: Some(draft),
                     }
                 }
@@ -1495,6 +1513,7 @@ impl<'a> Agent<'a> {
                     content,
                     display,
                     parts: Vec::new(),
+                    attachment_bytes: 0,
                     draft: None,
                 },
                 Err(error) => {

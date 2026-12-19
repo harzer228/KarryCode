@@ -1,12 +1,17 @@
 use super::super::{Provider, Reasoning, ReasoningApi, models::Protocol, subagents};
 use super::request::{RequestPlan, apply_reasoning, constrain_request, output_field};
-use super::stream::{Delta, InterruptedStream, Reply, decode_stream_mode};
+use super::stream::{Delta, InterruptedStream, OutputTruncated, Reply, decode_stream_mode};
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
-    io::{BufReader, Read},
-    sync::{Mutex, OnceLock, atomic::AtomicBool, mpsc},
+    error::Error as _,
+    io::{BufReader, ErrorKind as IoKind, Read},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -87,6 +92,105 @@ pub(in crate::native) fn http_error_text(status: u16, body: &str, key: &str) -> 
     }
 }
 
+// Never display the raw transport or URL: either can include credentials.
+fn connection_failure(error: &ureq::Transport) -> (&'static str, bool) {
+    use ureq::ErrorKind as Kind;
+    let io = error
+        .source()
+        .and_then(|e| e.downcast_ref::<std::io::Error>())
+        .map(std::io::Error::kind);
+    let tls = error
+        .message()
+        .is_some_and(|msg| msg.to_ascii_lowercase().contains("tls"));
+    match (error.kind(), io) {
+        (Kind::Dns, _) => (
+            tr!(
+                "DNS не нашёл адрес провайдера. Проверь имя сервера.",
+                "DNS could not resolve the provider hostname."
+            ),
+            true,
+        ),
+        (Kind::InvalidUrl | Kind::UnknownScheme | Kind::InsecureRequestHttpsOnly, _) => (
+            tr!(
+                "Некорректный адрес провайдера. Проверь URL в /provider.",
+                "Invalid provider URL. Check /provider."
+            ),
+            false,
+        ),
+        (Kind::ProxyConnect | Kind::ProxyUnauthorized | Kind::InvalidProxyUrl, _) => (
+            tr!(
+                "Не удалось подключиться через прокси. Проверь настройки прокси.",
+                "Proxy connection failed. Check proxy settings."
+            ),
+            false,
+        ),
+        (Kind::ConnectionFailed, Some(IoKind::ConnectionRefused)) => (
+            tr!(
+                "Сервер отклонил подключение. Проверь адрес и порт.",
+                "Connection refused. Check the server address and port."
+            ),
+            true,
+        ),
+        (Kind::ConnectionFailed, Some(IoKind::TimedOut | IoKind::WouldBlock)) => (
+            tr!(
+                "Истекло время подключения к провайдеру.",
+                "Timed out connecting to the provider."
+            ),
+            true,
+        ),
+        (Kind::Io, Some(IoKind::TimedOut | IoKind::WouldBlock)) => (
+            tr!(
+                "Истекло время ожидания ответа провайдера.",
+                "Timed out waiting for the provider response."
+            ),
+            false,
+        ),
+        (
+            Kind::ConnectionFailed | Kind::Io,
+            Some(
+                IoKind::ConnectionReset
+                | IoKind::ConnectionAborted
+                | IoKind::UnexpectedEof
+                | IoKind::BrokenPipe,
+            ),
+        ) => (
+            tr!(
+                "Соединение с провайдером оборвалось до начала ответа.",
+                "Provider connection closed before the response started."
+            ),
+            true,
+        ),
+        _ if tls => (
+            tr!(
+                "Не удалось установить TLS-соединение. Проверь сертификат и адрес сервера.",
+                "TLS handshake failed. Check the server certificate and address."
+            ),
+            false,
+        ),
+        (Kind::ConnectionFailed, _) => (
+            tr!(
+                "Не удалось установить соединение с сервером провайдера.",
+                "Could not connect to the provider server."
+            ),
+            true,
+        ),
+        (Kind::TooManyRedirects, _) => (
+            tr!(
+                "Провайдер перенаправляет запрос. Проверь адрес API.",
+                "Provider redirected the request. Check the API URL."
+            ),
+            false,
+        ),
+        _ => (
+            tr!(
+                "Не удалось прочитать HTTP-ответ провайдера. Проверь адрес API.",
+                "Could not read the provider HTTP response. Check the API URL."
+            ),
+            false,
+        ),
+    }
+}
+
 pub(in crate::native) fn provider_transport_error(error: ureq::Error, key: &str) -> anyhow::Error {
     match error {
         ureq::Error::Status(status, response) => {
@@ -101,10 +205,7 @@ pub(in crate::native) fn provider_transport_error(error: ureq::Error, key: &str)
             }
             anyhow::anyhow!("{detail}")
         }
-        _ => anyhow::anyhow!(tr!(
-            "Не удалось подключиться к провайдеру. Проверь интернет и адрес.",
-            "Provider connection failed. Check network and endpoint."
-        )),
+        ureq::Error::Transport(error) => anyhow::anyhow!("{}", connection_failure(&error).0),
     }
 }
 
@@ -142,7 +243,7 @@ pub(in crate::native) fn request_with_timeout(
         .timeout_read(Duration::from_secs(read_timeout_seconds))
         .timeout_write(Duration::from_secs(15))
         .build();
-    let send = |body: &Value| {
+    let send_once = |body: &Value| {
         provider
             .connection
             .authorize(
@@ -153,6 +254,30 @@ pub(in crate::native) fn request_with_timeout(
             .send_string(&body.to_string())
             .map_err(Box::new)
     };
+    // At most one reconnect across the original and the stream_options fallback.
+    // Never replay a received stream, an HTTP rejection or a slow inference here.
+    let mut reconnected = false;
+    let mut send = |body: &Value| {
+        let result = send_once(body);
+        if !reconnected
+            && let Err(error) = &result
+            && let ureq::Error::Transport(transport) = error.as_ref()
+            && connection_failure(transport).1
+        {
+            reconnected = true;
+            for _ in 0..10 {
+                if canceled.load(Ordering::Relaxed) {
+                    return result;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if !canceled.load(Ordering::Relaxed) {
+                return send_once(body);
+            }
+        }
+        result
+    };
+    ensure!(!canceled.load(Ordering::Relaxed), "Canceled");
     let response = match send(&plan.body) {
         Ok(response) => response,
         Err(error)
@@ -182,7 +307,14 @@ pub(in crate::native) fn request_with_timeout(
     )
     .map_err(|mut error| {
         let key = &provider.connection.key;
-        if error.is::<InterruptedStream>() || key.is_empty() {
+        if error.is::<OutputTruncated>() {
+            let limit = plan.body[output_field(provider)].as_u64().unwrap_or(provider.output_limit().into());
+            anyhow::anyhow!("{}", trf!(
+                "{error} В запросе до {} токенов, включая рассуждения. Снизь уровень рассуждений или разбей задачу.",
+                "{error} Requested up to {} tokens including reasoning. Reduce reasoning or split the task.",
+                limit
+            ))
+        } else if error.is::<InterruptedStream>() || key.is_empty() {
             error
         } else if let Some(concurrency) = error.downcast_mut::<subagents::ConcurrencyError>() {
             concurrency.redact(key);
@@ -316,6 +448,87 @@ pub(in crate::native) fn probe_provider(provider: &Provider) -> Result<Probe> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        io::{BufRead, Write},
+        net::TcpListener,
+        time::Instant,
+    };
+
+    fn exercise_server(responses: &[Option<&str>]) -> Result<Reply> {
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut provider =
+            crate::native::provider_tests::provider("local", "private-test-value", 32000);
+        provider.connection.url = format!("http://{}/v1", listener.local_addr()?);
+        listener.set_nonblocking(true)?;
+        let plan = RequestPlan {
+            body: json!({"max_tokens":1234}),
+            input_tokens: 10,
+            suffix: "chat/completions",
+        };
+        let (tx, _) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || -> Result<()> {
+                for response in responses {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut socket = loop {
+                        match listener.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(e) if e.kind() == IoKind::WouldBlock && Instant::now() < deadline =>
+                                std::thread::sleep(Duration::from_millis(10)),
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    socket.set_nonblocking(false)?;
+                    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    let mut reader = BufReader::new(&socket);
+                    let mut size = 0;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line)? == 0 || line == "\r\n" { break; }
+                        if let Some(value) = line.to_lowercase().strip_prefix("content-length:") {
+                            size = value.trim().parse::<usize>()?;
+                        }
+                    }
+                    let mut body = vec![0; size];
+                    reader.read_exact(&mut body)?;
+                    assert_eq!(serde_json::from_slice::<Value>(&body)?["max_tokens"], 1234);
+                    if let Some(response) = response {
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())?;
+                    }
+                }
+                Ok(())
+            });
+            let result = request_with_timeout(&provider, &plan, &AtomicBool::new(false), tx, 3);
+            server.join().unwrap()?;
+            result
+        })
+    }
+
+    #[test]
+    fn reconnects_once_before_headers_and_reports_persistent_failure() -> Result<()> {
+        let response =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(exercise_server(&[None, Some(response)])?.content, "ok");
+        let error = exercise_server(&[None, None]).unwrap_err();
+        assert!(!error.is::<InterruptedStream>());
+        let message = error.to_string();
+        assert!(!message.contains("private-test-value") && !message.contains("http://"));
+        assert!(
+            message.contains("оборвалось") || message.contains("closed"),
+            "{message}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn length_stop_reports_actual_request_limit() {
+        let err = exercise_server(&[Some(
+            "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n",
+        )])
+        .unwrap_err();
+        assert!(err.to_string().contains("1234"), "{err}");
+        assert!(!err.is::<InterruptedStream>());
+    }
 
     #[test]
     fn stream_options_rejection_detector_recognizes_provider_errors_and_caches_url() {

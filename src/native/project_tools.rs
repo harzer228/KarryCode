@@ -270,7 +270,7 @@ pub(super) fn patch(root: &Path, arguments: &Value) -> Result<Vec<changes::Chang
         .collect()
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Results {
     entries: VecDeque<(String, String)>,
     bytes: usize,

@@ -83,7 +83,6 @@ pub(in crate::native) enum Payload {
     NeedDecision(DecisionKind),
     Decision(DecisionAnswer),
     RequestDone(Reply),
-    RequestInterrupted,
     RequestError {
         message: String,
         retryable: bool,
@@ -292,16 +291,12 @@ impl Runtime {
                 state.phase = Phase::Done;
                 state.dirty = true;
             }
-            Payload::RequestInterrupted => {
-                state.interrupted = true;
-                state.phase = Phase::Done;
-                state.dirty = true;
-            }
             Payload::RequestError {
                 message,
                 retryable,
                 rate_limited,
             } => {
+                state.interrupted = retryable;
                 state.error = Some((message, retryable, rate_limited));
                 state.phase = Phase::Done;
                 state.dirty = true;
@@ -468,13 +463,12 @@ impl Runtime {
             } else {
                 match result {
                     Ok(reply) => Payload::RequestDone(reply),
-                    Err(error) if error.is::<InterruptedStream>() => Payload::RequestInterrupted,
                     Err(error) => {
                         let rate_limited = error.is::<super::subagents::ConcurrencyError>()
                             || error.to_string().contains("HTTP 429");
                         Payload::RequestError {
                             message: error.to_string(),
-                            retryable: false,
+                            retryable: error.is::<InterruptedStream>(),
                             rate_limited,
                         }
                     }
@@ -689,6 +683,7 @@ mod tests {
         assert_eq!(r.phase(9), Phase::Done);
         assert!(!r.accepts(key));
         let st = r.state(9).unwrap();
+        assert!(st.interrupted);
         assert_eq!(
             st.error.as_ref().map(|(m, retry, _)| (m.as_str(), *retry)),
             Some(("Provider connection failed", true))
