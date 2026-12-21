@@ -87,7 +87,7 @@ fn receive(path: &Path) -> Result<Option<Value>> {
 impl Host {
     fn start(dir: &Path, grant: &Grant, sid: u128, cancel: &AtomicBool) -> Result<Self> {
         let workspace = sandbox::Workspace::extension(HOST, "host.mjs", &BTreeMap::new())?;
-        let work = workspace.plugin_work();
+        let work = workspace.staged_root();
         let hash = install::snapshot(dir, Some(&work.join("package")))?;
         ensure!(
             hash == grant.current.hash,

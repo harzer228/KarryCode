@@ -62,6 +62,7 @@ impl ReplyMetricsMode {
 #[serde(default)]
 pub(super) struct Settings {
     pub desktop: bool,
+    pub trust_all_mcp: bool,
     subagents: u8,
     pub provider_limits: BTreeMap<u32, super::subagents::Limit>,
     connection_limits: BTreeMap<u32, u8>,
@@ -80,6 +81,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             desktop: true,
+            trust_all_mcp: false,
             subagents: 2,
             provider_limits: BTreeMap::new(),
             connection_limits: BTreeMap::new(),
@@ -380,6 +382,18 @@ pub(super) fn menu(
                 state.settings.subagents.min(MAX_SUBAGENTS)
             ),
             parallel,
+            if state.settings.trust_all_mcp {
+                tr!(
+                    "MCP · доверять всем автоматически",
+                    "MCP · trust all automatically"
+                )
+            } else {
+                tr!(
+                    "MCP · запрашивать по режиму доступа",
+                    "MCP · follow permission mode"
+                )
+            }
+            .into(),
         ];
         match screen.choose(tr!("Настройки агента", "Agent settings"), &options)? {
             Some(0) => {
@@ -497,6 +511,24 @@ pub(super) fn menu(
                     changed |= state.settings.edit_connection_limit(screen, id)?;
                 }
             }
+            Some(6) => {
+                let options = [
+                    tr!("Запрашивать по режиму доступа", "Follow permission mode").to_owned(),
+                    tr!("Доверять всем автоматически", "Trust all automatically").to_owned(),
+                ];
+                if let Some(pick) =
+                    screen.choose(tr!("Подтверждение MCP", "MCP approval"), &options)?
+                {
+                    let trust = pick == 1;
+                    if state.settings.trust_all_mcp != trust && (!trust || screen.confirm(
+                        tr!("Доверять всем подключённым MCP-серверам?", "Trust all connected MCP servers?"),
+                        tr!("Инструменты смогут получать аргументы и запускать код с твоими правами без запроса даже в Ask. Настройка действует во всех чатах до отключения.","Tools can receive arguments and run code as you without prompting, even in Ask. Applies to all chats until disabled.")
+                    )?) {
+                        state.settings.trust_all_mcp = trust;
+                        changed = true;
+                    }
+                }
+            }
             Some(_) => {}
             None => {
                 if changed {
@@ -554,6 +586,7 @@ mod tests {
     #[test]
     fn reply_metrics_setting_and_legacy_receipt_deserialize_cleanly() -> Result<()> {
         let old_settings: Settings = serde_json::from_str(r#"{"desktop":true}"#)?;
+        assert!(!old_settings.trust_all_mcp);
         assert_eq!(old_settings.reply_metrics, ReplyMetricsMode::Compact);
 
         let updated = Settings {

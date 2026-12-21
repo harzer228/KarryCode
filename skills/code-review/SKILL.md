@@ -7,18 +7,16 @@ description: "Review a project or a diff for bugs, security problems and regress
 
 ## When to use
 
-Use this skill when the user says «проверь код», «сделай ревью», «что тут может
-сломаться», «review this change», or before committing a risky edit. Do not use
-it for ordinary explanation of code that the user did not ask to review.
+Use this skill for requests to review code, check a change for regressions,
+or identify what could break before a risky commit. Match the intent in any
+language. Skip the review workflow for a simple request to explain code.
 
 ## Workflow
 
-1. Establish the scope: a file, a module, a diff, or the whole project. If the
-   user did not name a scope, ask one short question instead of reviewing
-   everything.
-2. Read the relevant files with `action: read`. Use `action: search` for a
-   literal symbol or error text. Respect the 64 KiB per file limit and the 50
-   match search limit; read in slices when a file is large.
+1. Establish the scope from the request and available evidence. For a local
+   diff, check `git_status` and `git_diff`, including staged changes when relevant.
+2. Read the affected code, its callers and relevant tests. Use `search` for
+   symbols or exact errors and `read` with line ranges for large files.
 3. Look for, in this order:
    - correctness: wrong conditions, off-by-one, unchecked errors, races;
    - data and safety: path traversal, command injection, secrets in logs,
@@ -26,10 +24,9 @@ it for ordinary explanation of code that the user did not ask to review.
    - regressions: changed behavior that existing tests do not cover;
    - resource limits: unbounded reads, allocations, retries, timeouts;
    - readability only when it hides a real defect.
-4. Check the tests that cover the changed behavior. If the project has a test
-   task, offer `action: run` with `cargo-test` or `npm-test`; the user must
-   confirm it.
-5. Report findings, not a rewrite.
+4. Verify each finding against a concrete input or execution path. If allowed,
+   run focused tests with `run_task` and distinguish test results from static analysis.
+5. Prioritize defects introduced by the change. Label pre-existing issues separately.
 
 ## Output format
 
@@ -46,9 +43,6 @@ checks you performed. Never invent a line number: quote the code you saw.
 
 ## Edits
 
-Do not edit during a review unless the user asks to fix. When they do, propose
-exactly one `action: edit` per file with `path`, `reason`, `before`, `after`;
-the user reviews every replacement. Do not combine several files into one edit
-object.
-
-Use git_status and git_diff to establish scope and read the surrounding lines. Use a reviewed change group if the user asks to apply fixes.
+Only edit when the user asks for fixes and the current mode allows them.
+Read the current files again if the diff has changed. Group related changes
+and add a focused regression check when possible.

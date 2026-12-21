@@ -500,11 +500,13 @@ pub(in crate::native) fn render_history_with_metrics(
                     .trim_end_matches(crate::native::actions::RETRY_HINT)
                     .to_owned();
                 let project_error = m.content.starts_with("Tool result (project error)\n");
-                let failed = project_error
-                    || body.contains("Exit code") && !body.contains("Exit code 0")
-                    || body.contains("Код выхода") && !body.contains("Код выхода 0")
-                    || body.starts_with("Error:")
-                    || body.starts_with("Ошибка");
+                let failed = m.tool_failed.unwrap_or_else(|| {
+                    project_error
+                        || body.starts_with("Exit code ") && !body.starts_with("Exit code 0")
+                        || body.starts_with("Код выхода ") && !body.starts_with("Код выхода 0")
+                        || body.starts_with("Error:")
+                        || body.starts_with("Ошибка")
+                });
                 if let Some(last_tool) = tools.last_mut()
                     && last_tool.output.is_empty()
                 {
@@ -598,9 +600,9 @@ pub(in crate::native) fn render_history_with_metrics(
                 tr!("Подробности", "Details"),
                 apply_bg(Style::brand().bold(), bg),
             );
-            let any_running = tools
-                .iter()
-                .any(|t| commands.get(&t.key).is_some_and(CommandStream::is_running));
+            let any_running = tools.iter().any(|t| {
+                t.is_command && commands.get(&t.key).is_some_and(CommandStream::is_running)
+            });
             let mut meta = Vec::new();
             if any_running {
                 meta.push(tr!("выполняется", "running").to_owned());
@@ -716,7 +718,7 @@ pub(in crate::native) fn render_history_with_metrics(
                     offset += 1;
                     if t_open {
                         for tool in &tools {
-                            let stream = commands.get(&tool.key);
+                            let stream = commands.get(&tool.key).filter(|_| tool.is_command);
                             let is_failed =
                                 tool.failed || stream.is_some_and(CommandStream::failed);
                             let item_open = details.tool_open(tool.key);
@@ -980,12 +982,13 @@ pub(in crate::native) fn render_history_with_metrics(
 
             // Failed command/tool error summary stays visible even when collapsed!
             if !open {
-                for tool in tools
-                    .iter()
-                    .filter(|t| t.failed || commands.get(&t.key).is_some_and(CommandStream::failed))
-                {
-                    let stream = commands.get(&tool.key);
+                for tool in tools.iter().filter(|t| {
+                    t.failed
+                        || t.is_command && commands.get(&t.key).is_some_and(CommandStream::failed)
+                }) {
+                    let stream = commands.get(&tool.key).filter(|_| tool.is_command);
                     let first_err = stream
+                        .filter(|s| s.failed())
                         .and_then(|s| {
                             s.lines
                                 .iter()
@@ -1006,7 +1009,7 @@ pub(in crate::native) fn render_history_with_metrics(
                         .map(|s| s.command.as_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(tool.target.as_str());
-                    if !shown_target.is_empty() {
+                    if !tool.is_command && !shown_target.is_empty() {
                         err_line.push(shown_target, Style::fg(render::WARN));
                         err_line.push(" · ", Style::dim());
                     }

@@ -619,7 +619,7 @@ mod tests {
             root.path().join("form.html"),
             "<!doctype html><title>Form</title><label for=name>Name</label><input id=name value=old><div style='height:150vh'></div>",
         )?;
-        let preview = super::super::preview::Preview::start(root.path())?;
+        let preview = super::super::preview::Preview::start(root.path(), "")?;
         let mut browser = Browser::start()?;
         let response = ureq::get(preview.url()).call()?;
         assert!(response.into_string()?.contains("Add one"));

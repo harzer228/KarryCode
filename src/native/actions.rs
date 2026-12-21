@@ -254,6 +254,7 @@ impl Agent<'_> {
             };
             let directory = directory.as_path();
             let mut skill_result = false;
+            let mut command_failed = false;
             let result = match action["action"].as_str().unwrap_or("") {
                 "delegate" if !chat_only && !self.diagnose && !self.planning => {
                     let limit = self
@@ -665,10 +666,12 @@ impl Agent<'_> {
                     if field(&action, "operation") == "stop" {
                         self.preview = None;
                         Ok("Preview stopped".into())
-                    } else if let Some(server) = &self.preview {
+                    } else if let Some(server) = &self.preview
+                        && field(&action, "entry").is_empty()
+                    {
                         Ok(format!("Preview: {}", preview::Preview::url(server)))
                     } else if !self.diagnose {
-                        match preview::Preview::start(directory) {
+                        match preview::Preview::start(directory, field(&action, "entry")) {
                             Ok(server) => {
                                 let url = server.url().to_owned();
                                 self.preview = Some(server);
@@ -788,7 +791,18 @@ impl Agent<'_> {
                                     );
                                     session.focus(&stop)?;
                                 }
-                                let (text, image) = session.observe(screenshot, &stop)?;
+                                let (mut text, image) = session.observe(screenshot, &stop)?;
+                                if screenshot {
+                                    ensure!(
+                                        image.as_ref().is_some_and(|s| !s.is_empty()),
+                                        "{}",
+                                        tr!(
+                                            "Снимок недоступен. Попробуй tree.",
+                                            "Screenshot unavailable. Try tree."
+                                        )
+                                    );
+                                    text.push_str(tr!("\nСнимок будет приложен к следующему запросу модели.","\nScreenshot attached separately to the next model request."));
+                                }
                                 if let Some(data) = image {
                                     self.images.push(Visual {
                                         mime: "image/jpeg".into(),
@@ -843,12 +857,13 @@ impl Agent<'_> {
                         .and_then(|cwd| {
                             ensure!(cwd.is_dir(), "Expected a directory inside the project");
                             let (command, detail) = tasks::shell(script)?;
-                            command_in_chat(
-                                &mut self.screen,
-                                &self.history,
+                            self.command_in_chat(
                                 label,
+                                turn_provider.connection.id,
                                 op_key,
                                 CommandRequest {
+                                    failed: &mut command_failed,
+                                    is_shell: true,
                                     root: directory,
                                     cwd: &cwd,
                                     process: command,
@@ -857,10 +872,6 @@ impl Agent<'_> {
                                     timeout,
                                     secrets: &secrets,
                                 },
-                                &self.writes,
-                                &mut self.baseline,
-                                &mut self.batch_undo,
-                                &mut self.undo_baseline,
                             )
                         })
                         .map_err(|err| {
@@ -903,40 +914,82 @@ impl Agent<'_> {
                         let title = format!("MCP: {server}.{tool}");
                         let detail = format!(
                             "{}\n\n{}",
-                            tr!(
-                                "Сервер и инструмент получат эти аргументы. Вызов выполняется от твоего имени.",
-                                "The server and tool receive these arguments. The call runs as you."
-                            ),
+                            if permissions == permissions::Mode::Auto {
+                                tr!(
+                                    "Разрешить этому инструменту сервера вызовы от твоего имени до конца чата? Следующие аргументы могут отличаться.",
+                                    "Allow this server tool to run as you for the rest of the chat? Future arguments can differ."
+                                )
+                            } else {
+                                tr!(
+                                    "Сервер и инструмент получат эти аргументы. Вызов выполняется от твоего имени.",
+                                    "The server and tool receive these arguments. The call runs as you."
+                                )
+                            },
                             mcp::describe_arguments(&arguments)
                         );
-                        match self.screen.confirm_in_turn(&title, &detail)? {
+                        let key = (self.session_id, server.to_owned(), tool.to_owned());
+                        let ask = self.hub.needs_confirmation(
+                            self.state.settings.trust_all_mcp,
+                            permissions,
+                            &key,
+                        );
+                        let decision = if ask {
+                            self.screen.confirm_in_turn(&title, &detail)?
+                        } else {
+                            ui::ReviewOutcome::Confirm
+                        };
+                        match decision {
                             ui::ReviewOutcome::StopTurn => Err(TurnStopped.into()),
                             ui::ReviewOutcome::DeclineStep => Ok(tr!(
                                 "Вызов MCP отклонён пользователем.",
                                 "The user declined the MCP call."
                             )
                             .to_owned()),
-                            ui::ReviewOutcome::Confirm => self
-                                .hub
-                                .call(server, tool, &arguments)
-                                .and_then(|(text, screenshot)| {
-                                    if let Some(screenshot) = screenshot
-                                        && vision
-                                        && self.screen.confirm(
-                                            tr!(
-                                                "Отправить изображение модели?",
-                                                "Send the image to the model?"
-                                            ),
-                                            tr!(
-                                                "Изображение MCP используется один раз.",
-                                                "The MCP image is used once."
-                                            ),
-                                        )?
-                                    {
-                                        self.images.push(screenshot);
-                                    }
-                                    Ok(text)
-                                }),
+                            ui::ReviewOutcome::Confirm => {
+                                if ask && permissions == permissions::Mode::Auto {
+                                    self.hub.grant(key);
+                                }
+                                let cancel = AtomicBool::new(false);
+                                let op = self.keys.next_op();
+                                let mut hub = std::mem::take(&mut self.hub);
+                                let result = std::thread::scope(|scope| {
+                                    let worker =
+                                        scope.spawn(|| hub.call(server, tool, &arguments, &cancel));
+                                    self.wait_live(
+                                        label,
+                                        turn_provider.connection.id,
+                                        title,
+                                        op,
+                                        &cancel,
+                                        None,
+                                        worker,
+                                    )
+                                });
+                                self.hub = hub;
+                                if cancel.load(Ordering::Relaxed) {
+                                    Err(TurnStopped.into())
+                                } else {
+                                    result?
+                                }
+                            }
+                            .and_then(|(text, screenshot)| {
+                                if let Some(screenshot) = screenshot
+                                    && vision
+                                    && self.screen.confirm(
+                                        tr!(
+                                            "Отправить изображение модели?",
+                                            "Send the image to the model?"
+                                        ),
+                                        tr!(
+                                            "Изображение MCP используется один раз.",
+                                            "The MCP image is used once."
+                                        ),
+                                    )?
+                                {
+                                    self.images.push(screenshot);
+                                }
+                                Ok(text)
+                            }),
                         }
                     }
                 }
@@ -955,20 +1008,18 @@ impl Agent<'_> {
                         .and_then(|cwd| {
                             ensure!(cwd.is_dir(), "Expected a directory inside the project");
                             if task.is_empty() {
-                                return Ok(format!(
-                                    "Available tasks: {}",
-                                    tasks::available(&cwd).join(", ")
-                                ));
+                                let available=tasks::available(&cwd);
+                                if available.is_empty(){return Ok(tr!("В этой папке нет поддерживаемых задач. Проверь путь и файлы проекта.","No supported tasks here. Check the directory and project manifests.").into());}
+                                return Ok(format!("Available tasks: {}",available.join(", ")));
                             }
                             let (command, detail) = tasks::task(&cwd, task)?;
                             let display_command = detail.lines().last().unwrap_or(&detail);
-                            command_in_chat(
-                                &mut self.screen,
-                                &self.history,
-                                label,
+                            self.command_in_chat(
+                                label,turn_provider.connection.id,
                                 op_key,
                                 CommandRequest {
-                                    root: directory,
+                                    failed:&mut command_failed,
+                                    is_shell:false,root: directory,
                                     cwd: &cwd,
                                     process: command,
                                     display_command,
@@ -976,10 +1027,6 @@ impl Agent<'_> {
                                     timeout: 300,
                                     secrets: &secrets,
                                 },
-                                &self.writes,
-                                &mut self.baseline,
-                                &mut self.batch_undo,
-                                &mut self.undo_baseline,
                             )
                         })
                         .map_err(|err| {
@@ -1040,6 +1087,7 @@ impl Agent<'_> {
             } else {
                 result
             };
+            let tool_failed = Some(command_failed || result.is_err());
             let recoverable = result.is_err()
                 && matches!(
                     field(&action, "action"),
@@ -1109,6 +1157,7 @@ impl Agent<'_> {
             self.history.push(Message {
                 role: "user".into(),
                 content: format!("{prefix}\n{content}"),
+                tool_failed,
                 reasoning: None,
                 ..Default::default()
             });
@@ -1173,6 +1222,8 @@ fn request_permissions(screen: &mut ui::Screen, action: &Value) -> Result<String
 }
 
 struct CommandRequest<'a> {
+    failed: &'a mut bool,
+    is_shell: bool,
     root: &'a Path,
     cwd: &'a Path,
     process: std::process::Command,
@@ -1247,135 +1298,278 @@ fn can_launch_after_probe(
     approved && !cancel.load(Ordering::Relaxed) && probe.is_accepted() && probe.key() == expected
 }
 
-#[allow(clippy::too_many_arguments)]
-fn command_in_chat(
-    screen: &mut ui::Screen,
-    history: &[Message],
-    model_label: &str,
-    op_key: events::OpKey,
-    request: CommandRequest<'_>,
-    writes: &writes::Writes,
-    baseline: &mut writes::Baseline,
-    undo: &mut Option<changes::Batch>,
-    undo_baseline: &mut Option<writes::Baseline>,
-) -> Result<String> {
-    crate::platform::require_standard_user()?;
-    let CommandRequest {
-        root,
-        cwd,
-        process,
-        display_command,
-        detail,
-        timeout,
-        secrets,
-    } = request;
-    let masked_detail = output::scrub_text(detail, secrets);
-    let masked_command = output::scrub_text(
-        &display_command
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ; "),
-        secrets,
-    );
-    let relative = cwd.strip_prefix(root.canonicalize()?)?.to_path_buf();
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut probe = events::Probe::new(op_key);
-    let (tx, rx) = mpsc::channel::<(events::OpKey, Result<sandbox::Workspace>)>();
-    let probe_root = root.to_path_buf();
-    let probe_rel = relative.clone();
-    let probe_cmd = clone_command(&process);
-    let probe_cancel = Arc::clone(&cancel);
-    std::thread::spawn(move || {
-        let outcome = sandbox::Workspace::prepare_cancellable(&probe_root, &probe_cancel).and_then(
-            |workspace| {
+impl Agent<'_> {
+    fn poll_live(
+        &mut self,
+        label: &str,
+        connection: u32,
+        cancel: &AtomicBool,
+        wait: u64,
+        redraw: bool,
+        dirty: &mut bool,
+    ) -> Result<()> {
+        match self.screen.streaming_step(
+            &self.history,
+            "",
+            "",
+            label,
+            &self.directory,
+            std::time::Duration::from_millis(wait),
+            redraw,
+        )? {
+            ui::StreamControl::Continue => {}
+            ui::StreamControl::Stop => {
+                cancel.store(true, Ordering::Relaxed);
+            }
+            ui::StreamControl::Command(cmd) => {
+                *dirty = true;
+                if tabs::parse_control(&cmd).is_some() {
+                    self.screen.notice(tr!(
+                        "Дождись завершения инструмента или нажми Esc.",
+                        "Wait for the tool or press Esc."
+                    ));
+                } else if cmd == "/status" {
+                    self.screen.status_panel(label, &self.directory)?;
+                } else if matches!(
+                    catalog::route(
+                        &cmd,
+                        catalog::Scope::for_screen(
+                            self.recovery,
+                            self.planning,
+                            catalog::Source::Streaming
+                        )
+                    ),
+                    Some((
+                        "/theme"
+                            | "/setting"
+                            | "/help"
+                            | "/overview"
+                            | "/header"
+                            | "/status"
+                            | "/tasks"
+                            | "/permissions"
+                            | "/computer",
+                        ""
+                    ))
+                ) || cmd == desktop::STOP_COMMAND
+                    || cmd == desktop::PAUSE_COMMAND
+                {
+                    self.command(&cmd, label, Some(connection))?;
+                } else {
+                    self.screen.defer_command(cmd);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wait_live<T>(
+        &mut self,
+        label: &str,
+        connection: u32,
+        activity: String,
+        key: events::OpKey,
+        cancel: &AtomicBool,
+        rx: Option<mpsc::Receiver<(events::OpKey, events::CommandEvent)>>,
+        worker: std::thread::ScopedJoinHandle<'_, T>,
+    ) -> Result<T> {
+        self.screen.active_tool = Some(activity);
+        self.screen.reset_stream_escape();
+        let pump = (|| -> Result<()> {
+            let mut dirty = true;
+            let mut last = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            loop {
+                let done = worker.is_finished();
+                let mut count = 0;
+                if let Some(rx) = &rx {
+                    for (id, event) in rx.try_iter().take(runtime::EVENT_BATCH_LIMIT) {
+                        count += 1;
+                        if id == key {
+                            self.screen.apply_command_event(id, event);
+                            dirty = true;
+                        }
+                    }
+                }
+                if done && count < runtime::EVENT_BATCH_LIMIT {
+                    break;
+                }
+                let redraw = dirty && last.elapsed() >= std::time::Duration::from_millis(33);
+                if redraw {
+                    dirty = false;
+                    last = std::time::Instant::now();
+                }
+                let wait = if count == runtime::EVENT_BATCH_LIMIT {
+                    0
+                } else {
+                    16
+                };
+                self.poll_live(label, connection, cancel, wait, redraw, &mut dirty)?;
+            }
+            Ok(())
+        })();
+        if pump.is_err() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        self.screen.active_tool = None;
+        self.screen.reset_stream_escape();
+        let result = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped")))?;
+        pump?;
+        self.screen
+            .tool_background(&self.history, label, &self.directory)?;
+        Ok(result)
+    }
+    fn command_in_chat(
+        &mut self,
+        model_label: &str,
+        connection: u32,
+        op_key: events::OpKey,
+        request: CommandRequest<'_>,
+    ) -> Result<String> {
+        crate::platform::require_standard_user()?;
+        let CommandRequest {
+            failed,
+            is_shell,
+            root,
+            cwd,
+            process,
+            display_command,
+            detail,
+            timeout,
+            secrets,
+        } = request;
+        let masked_detail = output::scrub_text(detail, secrets);
+        let masked_command = output::scrub_text(
+            &display_command
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ; "),
+            secrets,
+        );
+        let relative = cwd.strip_prefix(root.canonicalize()?)?.to_path_buf();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut probe = events::Probe::new(op_key);
+        let (tx, rx) = mpsc::channel::<(events::OpKey, Result<sandbox::Workspace>)>();
+        let probe_root = root.to_path_buf();
+        let probe_rel = relative.clone();
+        let probe_cmd = clone_command(&process);
+        let prepare = if is_shell {
+            sandbox::Workspace::prepare_shell
+        } else {
+            sandbox::Workspace::prepare_cancellable
+        };
+        let probe_cancel = Arc::clone(&cancel);
+        std::thread::spawn(move || {
+            let outcome = prepare(&probe_root, &probe_cancel).and_then(|workspace| {
                 workspace.probe_cancellable(&probe_rel, &probe_cmd, &probe_cancel)?;
                 Ok(workspace)
-            },
-        );
-        let _ = tx.send((op_key, outcome));
-    });
-    let Some(sandbox) = screen.wait_for_probe(
-        history,
-        model_label,
-        root,
-        tr!("Проверяю песочницу", "Checking isolation"),
-        &mut probe,
-        &cancel,
-        rx,
-    )?
-    else {
-        return Err(TurnStopped.into());
-    };
-    if cancel.load(Ordering::Relaxed) || !probe.is_accepted() {
-        return Err(TurnStopped.into());
-    }
-    let mode = match &sandbox {
-        Ok(ws) if ws.skipped_large() > 0 => trf!(
-            "Изолировано · временная копия (пропущено крупных файлов: {})",
-            "Isolated · temporary copy (skipped {} large file(s))",
-            ws.skipped_large()
-        ),
-        Ok(_) => tr!(
-            "Изолировано · временная копия проекта",
-            "Isolated · temporary project copy"
-        )
-        .to_owned(),
-        Err(error) => trf!(
-            "Изоляция недоступна. {}\nГраницы: процесс запускается напрямую с правами пользователя (доступ к файлам и сети).\nКоординатор блокирует записи только внутри этого экземпляра KarryCode.\nОднократный запуск с твоими правами.",
-            "Isolation unavailable. {}\nBoundaries: the process runs directly with your user permissions (filesystem and network access).\nWrite coordination applies only inside this KarryCode instance.\nRun once with your permissions.",
-            isolation_reason(error)
-        ),
-    };
-    let danger = permissions::dangerous_command(display_command);
-    let danger_note = danger.map(|reason| {
-        trf!(
-            "⚠ Потенциально опасная команда: {reason}.\nТребуется явное подтверждение.",
-            "⚠ Potentially dangerous command: {reason}.\nExplicit confirmation is required."
-        )
-    });
-    let needs_approval = sandbox.is_err()
-        || screen.permission_mode() == permissions::Mode::Ask
-        || (danger.is_some() && screen.permission_mode() != permissions::Mode::Full);
-    let decision = if needs_approval {
-        let title = if sandbox.is_err() {
-            tr!("Запустить без изоляции?", "Run without isolation?")
-        } else if danger.is_some() {
-            tr!(
-                "Потенциально опасная команда",
-                "Potentially dangerous command"
-            )
-        } else {
-            tr!("Выполнить команду", "Run shell command")
-        };
-        let header = match &danger_note {
-            Some(note) => format!("{note}\n{mode}"),
-            None => mode,
-        };
-        screen.review_in_turn(
-            title,
-            &trf!(
-                "{}\nПапка: {}\nЛимит: {} с\n\n{}",
-                "{}\nFolder: {}\nTimeout: {} s\n\n{}",
-                header,
-                crate::folders::display(cwd),
-                timeout,
-                masked_detail
-            ),
-        )?
-    } else {
-        ui::ReviewOutcome::Confirm
-    };
-    if decision == ui::ReviewOutcome::StopTurn {
-        return Err(TurnStopped.into());
-    }
-    let approved = decision == ui::ReviewOutcome::Confirm;
-    if !can_launch_after_probe(&probe, op_key, &cancel, approved) {
-        if cancel.load(Ordering::Relaxed) {
+            });
+            let _ = tx.send((op_key, outcome));
+        });
+        let started = std::time::Instant::now();
+        let mut dirty = false;
+        self.screen.reset_stream_escape();
+        self.screen.active_tool = Some(tr!("Проверяю песочницу", "Checking isolation").to_owned());
+        let pending = (|| -> Result<_> {
+            let mut shown = false;
+            loop {
+                match rx.try_recv() {
+                    Ok((key, value)) if probe.accept(key) => return Ok(value),
+                    Ok(_) | Err(mpsc::TryRecvError::Disconnected) => return Err(TurnStopped.into()),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+                let visible = probe.visible(started.elapsed().as_millis() as u64);
+                let redraw = std::mem::take(&mut dirty) || (visible && !shown);
+                shown |= visible;
+                self.poll_live(model_label, connection, &cancel, 16, redraw, &mut dirty)?;
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(TurnStopped.into());
+                }
+            }
+        })();
+        self.screen.active_tool = None;
+        self.screen.reset_stream_escape();
+        if pending.is_err() {
+            probe.cancel();
+            cancel.store(true, Ordering::Relaxed);
+        }
+        let sandbox = pending?;
+        let screen = &mut self.screen;
+        let history = &self.history;
+        let writes = &self.writes;
+        screen.tool_background(history, model_label, root)?;
+        if cancel.load(Ordering::Relaxed) || !probe.is_accepted() {
             return Err(TurnStopped.into());
         }
-        return Ok(if !approved && sandbox.is_err() {
+        let mode = match &sandbox {
+            Ok(ws) if ws.skipped_large() > 0 => trf!(
+                "Изолировано · временная копия (пропущено крупных файлов: {})",
+                "Isolated · temporary copy (skipped {} large file(s))",
+                ws.skipped_large()
+            ),
+            Ok(_) => tr!(
+                "Изолировано · временная копия проекта",
+                "Isolated · temporary project copy"
+            )
+            .to_owned(),
+            Err(error) => trf!(
+                "Изоляция недоступна. {}\nГраницы: процесс запускается напрямую с правами пользователя (доступ к файлам и сети).\nКоординатор блокирует записи только внутри этого экземпляра KarryCode.\nОднократный запуск с твоими правами.",
+                "Isolation unavailable. {}\nBoundaries: the process runs directly with your user permissions (filesystem and network access).\nWrite coordination applies only inside this KarryCode instance.\nRun once with your permissions.",
+                isolation_reason(error)
+            ),
+        };
+        let danger = permissions::dangerous_command(display_command);
+        let danger_note = danger.map(|reason| {
+            trf!(
+                "⚠ Потенциально опасная команда: {reason}.\nТребуется явное подтверждение.",
+                "⚠ Potentially dangerous command: {reason}.\nExplicit confirmation is required."
+            )
+        });
+        let needs_approval = sandbox.is_err()
+            || screen.permission_mode() == permissions::Mode::Ask
+            || (danger.is_some() && screen.permission_mode() != permissions::Mode::Full);
+        let decision = if needs_approval {
+            let title = if sandbox.is_err() {
+                tr!("Запустить без изоляции?", "Run without isolation?")
+            } else if danger.is_some() {
+                tr!(
+                    "Потенциально опасная команда",
+                    "Potentially dangerous command"
+                )
+            } else {
+                tr!("Выполнить команду", "Run shell command")
+            };
+            let header = match &danger_note {
+                Some(note) => format!("{note}\n{mode}"),
+                None => mode,
+            };
+            screen.review_in_turn(
+                title,
+                &trf!(
+                    "{}\nПапка: {}\nЛимит: {} с\n\n{}",
+                    "{}\nFolder: {}\nTimeout: {} s\n\n{}",
+                    header,
+                    crate::folders::display(cwd),
+                    timeout,
+                    masked_detail
+                ),
+            )?
+        } else {
+            ui::ReviewOutcome::Confirm
+        };
+        if decision == ui::ReviewOutcome::StopTurn {
+            return Err(TurnStopped.into());
+        }
+        let approved = decision == ui::ReviewOutcome::Confirm;
+        if !can_launch_after_probe(&probe, op_key, &cancel, approved) {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(TurnStopped.into());
+            }
+            return Ok(if !approved && sandbox.is_err() {
             tr!(
                 "Запуск без изоляции отклонён. Для проверки файлов используй встроенные read, search или glob.",
                 "Running without isolation was declined. Use built-in read, search, or glob to inspect project files."
@@ -1384,81 +1578,150 @@ fn command_in_chat(
             tr!("Команда отклонена пользователем.", "Command declined by user.")
         }
         .into());
-    }
-    let container = sandbox.ok();
-    // Direct unisolated processes cannot be confined to `cwd` by the OS, so acquire a Global
-    // exclusive write lease; isolated temporary copies enter the coordinator only when transferring
-    // resulting changes back to the project.
-    let _direct_lease = if container.is_none() {
-        let Some(lease) = screen.wait_for_write_lease(
-            history,
-            model_label,
-            root,
-            writes,
-            writes::Scope::Global,
-            &cancel,
-        )?
-        else {
-            return Err(TurnStopped.into());
-        };
-        if !can_launch_after_probe(&probe, op_key, &cancel, approved) || !cwd.is_dir() {
-            return Err(TurnStopped.into());
         }
-        Some(lease)
-    } else {
-        None
-    };
-    let (ev_tx, ev_rx) = mpsc::channel::<(events::OpKey, events::CommandEvent)>();
-    let sink = tasks::StreamSink {
-        key: op_key,
-        command: masked_command,
-        secrets: secrets.to_vec(),
-        sender: ev_tx,
-    };
-    let mut output = std::thread::scope(|scope| {
-        let sandbox = container.as_ref();
-        let cancel = cancel.as_ref();
-        let relative = relative.as_path();
-        let worker = scope.spawn(move || match sandbox {
-            Some(workspace) => {
-                workspace.execute_streamed(relative, &process, timeout, cancel, sink)
+        let container = sandbox.ok();
+        #[cfg(windows)]
+        let process = {
+            if is_shell && let Some(ws) = &container {
+                tasks::project_shell(display_command, root, &ws.staged_root())?
+            } else {
+                process
             }
-            None => tasks::execute_streamed(process, cwd, timeout, cancel, sink),
-        });
-        screen.wait_for_command((history, model_label, root), op_key, cancel, ev_rx, worker)?
-    })?;
-    // Process tree has been fully terminated and reaped inside `execute_streamed`; release lease now.
-    drop(_direct_lease);
-    if cancel.load(Ordering::Relaxed) {
-        return Err(TurnStopped.into());
-    }
-    if let Some(workspace) = container
-        && output.success
-    {
-        let edits = workspace.changes()?;
-        if !edits.is_empty() {
-            output.text.push('\n');
-            let current = screen.permission_mode();
-            let mut merged_base = baseline.clone();
-            merged_base.merge_missing_from(workspace.baseline());
-            let applied_msg = review_changes(
-                screen,
-                current,
-                &Value::Null,
+        };
+        // Direct unisolated processes cannot be confined to `cwd` by the OS, so acquire a Global
+        // exclusive write lease; isolated temporary copies enter the coordinator only when transferring
+        // resulting changes back to the project.
+        let _direct_lease = if container.is_none() {
+            let Some(lease) = screen.wait_for_write_lease(
+                history,
+                model_label,
                 root,
-                edits,
                 writes,
-                &mut merged_base,
-                undo,
-                undo_baseline,
-            )?;
-            *baseline = merged_base;
-            output.text.push_str(&applied_msg);
+                writes::Scope::Global,
+                &cancel,
+            )?
+            else {
+                return Err(TurnStopped.into());
+            };
+            if !can_launch_after_probe(&probe, op_key, &cancel, approved) || !cwd.is_dir() {
+                return Err(TurnStopped.into());
+            }
+            Some(lease)
+        } else {
+            None
+        };
+        let (ev_tx, ev_rx) = mpsc::channel::<(events::OpKey, events::CommandEvent)>();
+        let sink = tasks::StreamSink {
+            key: op_key,
+            command: masked_command,
+            secrets: secrets.to_vec(),
+            sender: ev_tx,
+        };
+        let mut output = std::thread::scope(|scope| {
+            let sandbox = container.as_ref();
+            let cancel = cancel.as_ref();
+            let relative = relative.as_path();
+            let worker = scope.spawn(move || match sandbox {
+                Some(workspace) => {
+                    workspace.execute_streamed(relative, &process, timeout, cancel, sink)
+                }
+                None => tasks::execute_streamed(process, cwd, timeout, cancel, sink),
+            });
+            self.wait_live(
+                model_label,
+                connection,
+                if is_shell {
+                    format!(
+                        "{} {}",
+                        tr!("Выполняю", "Running"),
+                        if cfg!(windows) { "PowerShell" } else { "Bash" }
+                    )
+                } else {
+                    tr!("Выполняю задачу", "Running task").to_owned()
+                },
+                op_key,
+                cancel,
+                Some(ev_rx),
+                worker,
+            )?
+        })?;
+        let screen = &mut self.screen;
+        let baseline = &mut self.baseline;
+        let writes = &self.writes;
+        let undo = &mut self.batch_undo;
+        let undo_baseline = &mut self.undo_baseline;
+        // Process tree has been fully terminated and reaped inside `execute_streamed`; release lease now.
+        drop(_direct_lease);
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TurnStopped.into());
         }
+        *failed = !output.success;
+        let folder = if relative.as_os_str().is_empty() {
+            ".".to_owned()
+        } else {
+            relative.display().to_string()
+        };
+        let environment = if container.is_some() {
+            tr!("Песочница", "Isolated")
+        } else {
+            tr!("Прямой запуск", "Direct run")
+        };
+        let mut note = trf!(
+            "{environment} · папка {folder} · при каждом запуске папка и окружение задаются заново",
+            "{environment} · cwd {folder} · cwd and environment reset on each call"
+        );
+        if let Some(workspace) = container {
+            if !output.success {
+                let discarded = workspace
+                    .changes()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|change| match change {
+                                changes::Change::Create { path, .. }
+                                | changes::Change::Replace { path, .. } => {
+                                    Some(path.display().to_string())
+                                }
+                                _ => None,
+                            })
+                            .take(12)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                note.push_str(tr!(
+                    "\nКоманда завершилась с ошибкой. Изменения из копии не перенесены.",
+                    "\nCommand failed. Staged changes were not applied."
+                ));
+                if !discarded.is_empty() {
+                    note.push_str(&format!(" {discarded}"));
+                }
+                return Ok(format!("{note}\n{}", output.text));
+            }
+            let edits = workspace.changes()?;
+            if !edits.is_empty() {
+                output.text.push('\n');
+                let current = screen.permission_mode();
+                let mut merged_base = baseline.clone();
+                merged_base.merge_missing_from(workspace.baseline());
+                let applied_msg = review_changes(
+                    screen,
+                    current,
+                    &Value::Null,
+                    root,
+                    edits,
+                    writes,
+                    &mut merged_base,
+                    undo,
+                    undo_baseline,
+                )?;
+                *baseline = merged_base;
+                output.text.push_str(&applied_msg);
+            }
+        }
+        Ok(format!("{note}\n{}", output.text))
     }
-    Ok(output.text)
 }
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn review_changes(
     screen: &mut ui::Screen,
@@ -1474,7 +1737,9 @@ pub(super) fn review_changes(
     let destructive = items.iter().any(|change| {
         matches!(
             change,
-            changes::Change::Delete { .. } | changes::Change::Move { .. }
+            changes::Change::Delete { .. }
+                | changes::Change::Move { .. }
+                | changes::Change::Replace { after: None, .. }
         )
     });
     let mut current_batch = changes::Batch::prepare(directory, items.clone())?;

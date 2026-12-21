@@ -16,7 +16,11 @@ const MWMBL_SEARCH: &str = "https://api.mwmbl.org/api/v2/search/";
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     pub searx: Option<String>,
-    pub brave_key: Option<String>,
+    brave_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    exa_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tavily_key: Option<String>,
     #[serde(default)]
     mwmbl: bool,
 }
@@ -36,6 +40,30 @@ impl Settings {
         }
     }
 
+    pub fn exa(key: String) -> Self {
+        Self {
+            exa_key: Some(key),
+            ..Self::default()
+        }
+    }
+
+    pub fn tavily(key: String) -> Self {
+        Self {
+            tavily_key: Some(key),
+            ..Self::default()
+        }
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        [
+            self.brave_key.as_deref(),
+            self.exa_key.as_deref(),
+            self.tavily_key.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+    }
+
     pub fn builtin() -> Self {
         Self {
             mwmbl: true,
@@ -44,7 +72,7 @@ impl Settings {
     }
 
     pub fn enabled(&self) -> bool {
-        self.searx.is_some() || self.brave_key.is_some() || self.mwmbl
+        self.searx.is_some() || self.keys().next().is_some() || self.mwmbl
     }
 }
 
@@ -52,6 +80,8 @@ impl Settings {
 enum SearchSource {
     Searx,
     Brave,
+    Exa,
+    Tavily,
     Mwmbl,
 }
 
@@ -92,6 +122,28 @@ pub fn search(settings: &Settings, query: &str) -> Result<String> {
                 .set("X-Subscription-Token", key)
                 .call(),
             SearchSource::Brave,
+        )
+    } else if let Some(key) = &settings.exa_key {
+        let body = serde_json::json!({
+            "query": query, "numResults": 8, "contents": {"text": {"maxCharacters": 1000}}
+        });
+        (
+            agent
+                .post("https://api.exa.ai/search")
+                .set("x-api-key", key)
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string()),
+            SearchSource::Exa,
+        )
+    } else if let Some(key) = &settings.tavily_key {
+        let body = serde_json::json!({"query": query, "max_results": 8});
+        (
+            agent
+                .post("https://api.tavily.com/search")
+                .set("Authorization", &format!("Bearer {key}"))
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string()),
+            SearchSource::Tavily,
         )
     } else if settings.mwmbl {
         (
@@ -139,7 +191,9 @@ pub fn search(settings: &Settings, query: &str) -> Result<String> {
 
 fn format_results(value: &Value, source: SearchSource) -> Result<String> {
     let results = match source {
-        SearchSource::Searx | SearchSource::Mwmbl => &value["results"],
+        SearchSource::Searx | SearchSource::Mwmbl | SearchSource::Exa | SearchSource::Tavily => {
+            &value["results"]
+        }
         SearchSource::Brave => &value["grounding"]["generic"],
     };
     let items = results.as_array().context(tr!(
@@ -166,6 +220,8 @@ fn format_results(value: &Value, source: SearchSource) -> Result<String> {
                         .join(" ")
                 })
                 .unwrap_or_default()
+        } else if source == SearchSource::Exa {
+            item["text"].as_str().unwrap_or("").to_owned()
         } else {
             item["content"].as_str().unwrap_or("").to_owned()
         };
@@ -393,6 +449,35 @@ mod tests {
         let result = search(&Settings::builtin(), "Rust programming language")?;
         assert!(result.starts_with("Mwmbl\n\n"));
         assert!(result.contains("rust-lang.org"));
+        Ok(())
+    }
+
+    #[test]
+    fn exa_and_tavily_keep_only_the_selected_key_and_public_results() -> Result<()> {
+        let results = serde_json::json!({"results": [
+            {"url":"https://example.com","title":"Sample","text":"Page text","content":"Excerpt"},
+            {"url":"http://127.0.0.1/","title":"Local"}
+        ]});
+        for (settings, source, snippet) in [
+            (
+                Settings::exa("mock-key".into()),
+                SearchSource::Exa,
+                "Page text",
+            ),
+            (
+                Settings::tavily("mock-key".into()),
+                SearchSource::Tavily,
+                "Excerpt",
+            ),
+        ] {
+            let saved: Settings = serde_json::from_value(serde_json::to_value(settings)?)?;
+            assert!(saved.enabled());
+            assert_eq!(saved.keys().collect::<Vec<_>>(), ["mock-key"]);
+            assert_eq!(
+                format_results(&results, source)?,
+                format!("Sample\nhttps://example.com\n{snippet}")
+            );
+        }
         Ok(())
     }
 

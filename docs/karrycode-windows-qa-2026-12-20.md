@@ -1,5 +1,7 @@
 # KarryCode Windows QA, 20–21 December 2026
 
+The [21 December tools and terminal follow-up](karrycode-tools-qa-2026-12-21.md) covers the later changes to MCP approvals, live commands, PowerShell and file tools.
+
 Windows x64, standard user, Rust 1.100.0 and Node.js 24.20.0. The initial executable reported KarryCode CLI 1.0. The dated preview uses KarryCode CLI 1.0-pre.211201.
 The model fixtures used temporary profiles, synthetic credentials and a server on `127.0.0.1`.
 

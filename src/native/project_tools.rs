@@ -21,7 +21,13 @@ fn utf8_end(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Result<String> {
+fn read_range(
+    root: &Path,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+    auto: bool,
+) -> Result<String> {
     let path = files::safe_path(root, relative)?;
     files::check_not_credentials(&path)?;
     let meta = fs::metadata(&path)?;
@@ -135,7 +141,11 @@ fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Resul
             Err(_) => anyhow::bail!(tr!("Файл не в кодировке UTF-8", "File is not valid UTF-8")),
         };
         let text = &std::str::from_utf8(&combined[..valid_len])?;
-        let mut rest = *text;
+        let mut rest = if line_index == 0 && current_line.is_empty() {
+            text.strip_prefix('\u{feff}').unwrap_or(text)
+        } else {
+            *text
+        };
         while !rest.is_empty() {
             if let Some(nl) = rest.find('\n') {
                 let segment = &rest[..nl];
@@ -216,6 +226,12 @@ fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Resul
         }
     }
 
+    if auto && has_more_lines && !truncated_by_budget {
+        output.push_str(&format!(
+            "\n[More lines · next offset: {}]",
+            offset + collected
+        ));
+    }
     if truncated_by_budget {
         let next_offset = offset + collected.max(1);
         let note = if has_more_lines {
@@ -235,12 +251,17 @@ fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Resul
 
 pub(super) fn read(root: &Path, arguments: &Value) -> Result<String> {
     let path = field(arguments, "path");
-    if arguments.get("offset").is_none() && arguments.get("limit").is_none() {
-        return read_file(root, path);
+    let auto = arguments.get("offset").is_none() && arguments.get("limit").is_none();
+    if auto && fs::metadata(files::safe_path(root, path)?)?.len() <= files::TEXT_ATTACHMENT_LIMIT {
+        let mut text = read_file(root, path)?;
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
+        return Ok(text);
     }
     let offset = arguments["offset"].as_u64().unwrap_or(0).min(100_000) as usize;
     let limit = arguments["limit"].as_u64().unwrap_or(200).clamp(1, 2_000) as usize;
-    read_range(root, path, offset, limit)
+    read_range(root, path, offset, limit, auto)
 }
 
 pub(super) fn read_many(root: &Path, arguments: &Value) -> Result<String> {
@@ -405,8 +426,19 @@ mod tests {
         assert!(many.contains("2: world"));
         assert!(many.contains("Could not read"));
 
-        // 3. Direct read without offset/limit still rejects >64 KiB
-        assert!(read(root.path(), &json!({"path": "huge.log"})).is_err());
+        let page = read(root.path(), &json!({"path":"huge.log"}))?;
+        assert!(page.contains("Truncated") && page.len() <= RESULT_BYTES);
+        let text = format!("\u{feff}{}needle\n", "первая строка\n".repeat(9000));
+        fs::write(root.path().join("big.txt"), text)?;
+        let page = read(root.path(), &json!({"path":"big.txt"}))?;
+        assert!(page.starts_with("1: первая") && page.contains("next offset: 200"));
+        for query in [
+            json!({"query":"needle"}),
+            json!({"query":"nee.le","path":"big.txt","regex":true}),
+        ] {
+            assert!(files::search_project(root.path(), &query)?.contains("big.txt:9001 needle"));
+        }
+        assert!(files::read_file(root.path(), "big.txt").is_err());
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 use super::{
     State,
-    models::{self, Connection, ModelSettings, Protocol},
+    models::{self, Connection, ModelSettings},
     ui::Screen,
 };
 use anyhow::Result;
@@ -19,57 +19,12 @@ impl PendingSetup {
 }
 
 pub(super) fn run(screen: &mut Screen, state: &State) -> Result<Option<PendingSetup>> {
-    let kinds = [
-        "OpenAI".into(),
-        "Anthropic".into(),
-        tr!("Свой провайдер", "Custom provider").into(),
-        tr!(
-            "Локальный сервер · Ollama или совместимый",
-            "Local server · Ollama or compatible"
-        )
-        .into(),
-        tr!("Пропустить настройку", "Skip setup").into(),
-    ];
-    let (name, url, protocol) = match screen.choose(
-        tr!(
-            "1/3 · Первый запуск · Провайдер",
-            "1/3 · First launch · Provider"
-        ),
-        &kinds,
-    )? {
-        Some(0) => (
-            "OpenAI",
-            "https://api.openai.com/v1",
-            Protocol::ChatCompletions,
-        ),
-        Some(1) => (
-            "Anthropic",
-            "https://api.anthropic.com/v1",
-            Protocol::AnthropicMessages,
-        ),
-        Some(2) => (
-            tr!("Свой провайдер", "Custom provider"),
-            "",
-            Protocol::ChatCompletions,
-        ),
-        Some(3) => (
-            tr!("Локальный сервер", "Local server"),
-            "http://127.0.0.1:11434/v1",
-            Protocol::ChatCompletions,
-        ),
-        _ => return Ok(None),
-    };
-    let preset = Connection {
-        id: state.next_connection_id()?,
-        name: name.into(),
-        url: url.into(),
-        protocol,
-        key: String::new(),
-    };
-    let Some(connection) = screen.setup_connection(&preset)? else {
+    let Some(connection) =
+        super::provider_catalog::connect(screen, state.next_connection_id()?, true)?
+    else {
         return Ok(None);
     };
-    let Some(model) = models::setup_model(screen, &connection)? else {
+    let Some(model) = models::setup_model(screen, &connection, true)? else {
         return Ok(None);
     };
     let summary = trf!(
@@ -95,7 +50,7 @@ pub(super) fn run(screen: &mut Screen, state: &State) -> Result<Option<PendingSe
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::native::DialogMode;
+    use crate::native::{DialogMode, models::Protocol};
 
     #[test]
     fn confirmed_local_setup_can_be_saved_and_used_as_the_default_model() -> Result<()> {

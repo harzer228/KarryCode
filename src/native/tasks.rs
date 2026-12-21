@@ -102,10 +102,84 @@ pub(super) fn task(directory: &Path, task: &str) -> Result<(Command, String)> {
     if program == "npm" {
         child = Command::new("cmd.exe");
         child.args(["/d", "/c", "npm.cmd"]);
+        child.env("KARRY_RUNTIMES", "npm");
     }
     child.args(&args);
     child.env("PYTHONIOENCODING", "utf-8");
     Ok((child, detail))
+}
+
+#[cfg(windows)]
+pub(super) fn project_shell(script: &str, root: &Path, stage: &Path) -> Result<Command> {
+    use std::path::{Component, Prefix};
+    let canonical = root.canonicalize()?;
+    let Some(Component::Prefix(p)) = canonical.components().next() else {
+        return Ok(shell(script)?.0);
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = p.kind() else {
+        return Ok(shell(script)?.0);
+    };
+    let mut drive = char::from(letter);
+    let mut mapped = std::borrow::Cow::Borrowed(script);
+    // Windows PowerShell resolves the physical filename a second time when
+    // opening a content writer. Never shadow the volume that holds the stage.
+    if stage
+        .to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with(&format!("{drive}:").to_ascii_uppercase())
+    {
+        drive = if drive.eq_ignore_ascii_case(&'W') {
+            'K'
+        } else {
+            'W'
+        };
+        let raw = canonical.to_string_lossy();
+        let root = raw.trim_start_matches(r"\\?\").trim_end_matches('\\');
+        let pattern = root
+            .split('\\')
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            .join(r"[\\/]");
+        // Rebase literal path arguments only. Quoted output, file contents and
+        // native command arguments must not be changed by project mapping.
+        let re = regex::Regex::new(&format!(
+            r#"(?im)((?:-(?:LiteralPath|Path|Destination)|(?:^|[;|({{]\s*|\s)(?:(?:Get|Set|Add|Clear)-Content|(?:Get|Set|New|Move|Copy|Remove|Rename)-Item|Get-ChildItem|(?:Set|Push)-Location|Test-Path|Resolve-Path|Join-Path|Select-String|cd|ls|dir|gc|cat|gi|gci|rm|del))\s+["']?)({pattern})($|[\\/\s"';,)])"#
+        ))?;
+        mapped = re.replace_all(script, |m: &regex::Captures<'_>| {
+            format!("{}{drive}{}{}", &m[1], &m[2][1..], &m[3])
+        });
+    }
+    let mut cmd = shell(&mapped)?.0;
+    cmd.env("KARRY_DRIVE", drive.to_string());
+    let runtimes = requested_runtimes(script);
+    if !runtimes.is_empty() {
+        cmd.env("KARRY_RUNTIMES", runtimes);
+    }
+    Ok(cmd)
+}
+
+#[cfg(windows)]
+fn requested_runtimes(script: &str) -> String {
+    // Only fixed runtime names cross the boundary. Never derive a host path
+    // from a script, project file, or child environment.
+    let mut names = std::collections::BTreeSet::new();
+    for token in script.split([
+        ' ', '\n', '\r', '\t', '\'', '"', ';', '|', '(', ')', '{', '}', '&',
+    ]) {
+        match token.to_ascii_lowercase().as_str() {
+            "node" | "node.exe" => {
+                names.insert("node");
+            }
+            "npm" | "npm.cmd" => {
+                names.insert("npm");
+            }
+            "python" | "python.exe" | "python3" | "python3.exe" => {
+                names.insert("python");
+            }
+            _ => {}
+        }
+    }
+    names.into_iter().collect::<Vec<_>>().join(" ")
 }
 
 pub(super) fn shell(script: &str) -> Result<(Command, String)> {
@@ -128,16 +202,46 @@ pub(super) fn shell(script: &str) -> Result<(Command, String)> {
         };
         let rewritten = legacy.then(|| legacy_chain(script)).flatten();
         let effective = rewritten.as_deref().unwrap_or(script);
-        let psdrive_fix = "if ((Get-Location).Path -ne [Environment]::CurrentDirectory) { New-PSDrive -Name Work -PSProvider FileSystem -Root ([Environment]::CurrentDirectory) -ErrorAction SilentlyContinue | Out-Null; Set-Location Work:\\ };";
-        let source = if legacy {
-            format!(
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; $ProgressPreference = 'SilentlyContinue'; $PSDefaultParameterValues['Get-Content:Encoding'] = 'UTF8'; {psdrive_fix}\n{effective}"
-            )
+        let psdrive_fix = r#"
+if ($env:KARRY_STAGE -and $env:KARRY_DRIVE -match '^[A-Za-z]$') {
+    # This PSDrive is local to this process. Native programs inherit the staged cwd.
+    # Load built-in cmdlets before a project on the system drive shadows PSHOME.
+    if ($PSVersionTable.PSVersion.Major -ge 7 -and $ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {
+        # AppContainer may hide the physical volume from PowerShell's
+        # providers. Load the two built-in assemblies from the runtime.
+        Import-Module -Assembly ([Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Management')) -ErrorAction Stop
+        Import-Module -Assembly ([Reflection.Assembly]::Load('Microsoft.PowerShell.Commands.Utility')) -ErrorAction Stop
+    } else {
+        Import-Module Microsoft.PowerShell.Utility,Microsoft.PowerShell.Management -ErrorAction Stop
+    }
+    if ($env:KARRY_NPM_CLI) {
+        # PowerShell can misquote batch paths in the AppContainer.
+        function npm { node.exe $env:KARRY_NPM_CLI @args }
+        function npm.cmd { node.exe $env:KARRY_NPM_CLI @args }
+    }
+    $kcBase = $env:KARRY_STAGE
+    $kcDisk = $env:KARRY_DRIVE
+    $kcRel = [Environment]::CurrentDirectory.Substring($kcBase.Length).TrimStart('\')
+    try {
+        New-PSDrive -Name Work -PSProvider FileSystem -Root $kcBase -ErrorAction Stop | Out-Null
+        Set-Location Work:\ -ErrorAction Stop
+        New-PSDrive -Scope Local -Name $kcDisk -PSProvider FileSystem -Root $kcBase -ErrorAction Stop | Out-Null
+        Set-Location -LiteralPath ($kcDisk + ':\' + $kcRel) -ErrorAction Stop
+    } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }
+} elseif ((Get-Location).Path -ne [Environment]::CurrentDirectory) {
+    New-PSDrive -Name Work -PSProvider FileSystem -Root ([Environment]::CurrentDirectory) -ErrorAction SilentlyContinue | Out-Null
+    Set-Location Work:\
+}
+"#;
+        let staged_delete = include_str!("sandbox/staged-delete.ps1");
+        let legacy_setup = if legacy {
+            "$OutputEncoding = [Console]::OutputEncoding; $PSDefaultParameterValues['Get-Content:Encoding'] = 'UTF8';"
         } else {
-            format!(
-                "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $ProgressPreference = 'SilentlyContinue'; {psdrive_fix}\n{effective}"
-            )
+            ""
         };
+        let source = format!(
+            "& {{\nif ($ExecutionContext.SessionState.LanguageMode -eq 'FullLanguage') {{ [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }}; {legacy_setup} $ProgressPreference = 'SilentlyContinue'; {psdrive_fix}\nif ($env:KARRY_STAGE) {{\n{staged_delete}\n}}\n{effective}\n}}"
+        );
         use base64::Engine as _;
         let utf16: Vec<_> = source.encode_utf16().flat_map(u16::to_le_bytes).collect();
         let encoded = base64::engine::general_purpose::STANDARD.encode(utf16);
@@ -344,6 +448,12 @@ impl LiveStreams {
             out_write,
             err_write,
         ))
+    }
+
+    #[cfg(windows)]
+    pub(super) fn allow_oem_output(&mut self) {
+        self.out_scrubber.allow_oem_output();
+        self.err_scrubber.allow_oem_output();
     }
 
     pub(super) fn emit_started(&mut self) {
@@ -646,6 +756,15 @@ fn append_platform_hints(stderr: &mut String, code: Option<u32>) {
             "\nWindows denied access to the program or its dependencies (0xC0000022)."
         ));
     }
+    if cfg!(windows)
+        && stderr.contains("could not open '/dev/null'")
+        && stderr.contains("Permission denied")
+    {
+        stderr.push_str(tr!(
+            "\nGit не смог открыть /dev/null. Для проверки проекта доступны git_status и git_diff.",
+            "\nGit could not open /dev/null. Use git_status and git_diff to inspect the project."
+        ));
+    }
     if cfg!(windows) && stderr.contains("ParserError") && stderr.contains("'&&'") {
         stderr.push_str(tr!(
             "\nДля && используй PowerShell 7. В 5.1 после первой команды проверь $? перед второй.",
@@ -865,6 +984,19 @@ mod tests {
     fn power_shell_keeps_errors_and_discards_progress_records() {
         let xml = "#< CLIXML\n<Objs><S S=\"progress\">Module loading</S><S S=\"Error\">Cyrillic: ошибка_x000D__x000A_</S></Objs>";
         assert_eq!(clixml(xml), "Cyrillic: ошибка\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stage_only_explicit_shell_runtimes() {
+        assert_eq!(
+            requested_runtimes("node.exe app.js | Python -; npm.cmd --version"),
+            "node npm python"
+        );
+        assert_eq!(
+            requested_runtimes(r"Get-Content node_modules\a; .\test-python.exe; rustc -V"),
+            ""
+        );
     }
 
     #[test]

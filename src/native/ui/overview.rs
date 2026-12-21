@@ -11,7 +11,49 @@ use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+// Scroll by grapheme boundaries, and stop as soon as the last cell fits.
+pub(super) fn task_label(title: &str, width: usize, tick: u128) -> String {
+    let mut remaining = title.width();
+    if remaining <= width {
+        return title.to_owned();
+    }
+    let mut offsets = vec![0];
+    for (pos, g) in title.grapheme_indices(true) {
+        remaining = remaining.saturating_sub(g.width());
+        offsets.push(pos + g.len());
+        if remaining <= width {
+            break;
+        }
+    }
+    let end = offsets.len() - 1;
+    let step = ((tick % (end + 20) as u128) as usize)
+        .saturating_sub(9)
+        .min(end);
+    let mut available = width;
+    title[offsets[step]..]
+        .graphemes(true)
+        .take_while(|g| {
+            if g.width() > available {
+                return false;
+            }
+            available -= g.width();
+            true
+        })
+        .collect()
+}
+
+#[test]
+fn task_marquee_holds_both_ends_and_preserves_clusters() {
+    let title = "Яе\u{301}界xy";
+    assert_eq!(task_label(title, 4, 0), "Яе\u{301}界");
+    assert_eq!(task_label(title, 4, 10), "е\u{301}界x");
+    assert_eq!(task_label(title, 4, 15), "界xy");
+    assert_eq!(task_label(title, 4, 22), "Яе\u{301}界");
+    assert_eq!(task_label(title, 6, 16), title);
+}
 
 /// Returns whether the side overview rail is shown for the current user preference and width.
 pub(in crate::native) fn visible(wanted: bool, cols: u16) -> bool {
@@ -226,6 +268,8 @@ pub(in crate::native) fn draw_rail(
     over_limit: bool,
     hovered_id: Option<u64>,
     hits: &mut HitMap,
+    tick: u128,
+    scroll_rows: &mut Vec<(usize, u16, Style)>,
 ) -> io::Result<()> {
     if rail.w < 12 || rail.h < 6 {
         return Ok(());
@@ -392,7 +436,11 @@ pub(in crate::native) fn draw_rail(
                 };
                 let mut row = Line::of(glyph, glyph_style);
                 row.push("  ", surf);
-                row.push(clip(&step.title, inner_w.saturating_sub(3)), title_style);
+                let width = inner_w.saturating_sub(3);
+                if step.title.width() > width {
+                    scroll_rows.push((idx, cursor_y, title_style));
+                }
+                row.push(task_label(&step.title, width, tick), title_style);
                 put_line(
                     out,
                     usize::from(inner_x),

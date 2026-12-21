@@ -7,6 +7,8 @@ import argparse
 import json
 from pathlib import Path
 import re
+import os
+import sys
 import tempfile
 import threading
 import time
@@ -113,6 +115,188 @@ class Regressions(unittest.TestCase):
     def queue(self, prompt):
         self.send(prompt + "\r", "Queue next message")
         self.send("\r", "Queued:.*" + prompt)
+
+    def assert_activity(self, label):
+        frames = set()
+        stop = time.monotonic() + 0.95
+        while time.monotonic() < stop:
+            for row in self.term.lines():
+                if label in row:
+                    frames.update(re.findall("[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", row))
+            time.sleep(0.06)
+        self.assertGreaterEqual(len(frames), 3, self.term.display())
+
+    def test_cloud_and_search_setup_requires_no_network(self):
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("azure\r", "Azure resource name")
+        self.send("demo-resource\r", "New provider")
+        self.assertIn("demo-resource.openai.azure.com/openai/v1", self.term.display())
+        self.send("\x1b", READY_RE)
+        for index, name in [(5, "Exa"), (6, "Tavily")]:
+            self.send("/search\r", "Tavily")
+            self.send("\x1b[B" * index + "\r", name + " API key")
+            self.send("fixture-search-secret")
+            self.assertNotIn("fixture-search-secret", self.term.display())
+            self.send("\r", READY_RE)
+        self.assertFalse(self.srv.requests)
+
+    def test_provider_picker_saves_offline_and_keeps_old_model(self):
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("command code\r", "New provider")
+        self.assertIn("https://api.commandcode.ai/provider/v1", self.term.display())
+        self.send("fixture-only-key")
+        self.assertNotIn("fixture-only-key", self.term.display())
+        self.send("\r", "Save connection only")
+        self.send("\x1b[B\x1b[B\r", "Provider saved")
+        self.restart()
+        self.send("/provider\r", "CommandCode")
+        self.assertNotIn("fixture-only-key", self.term.display())
+        self.send("\x1b", READY_RE)
+        self.assertFalse(self.srv.requests)
+        self.hold("OriginalModel")
+
+    def test_provider_picker_switches_protocol_and_clears_input(self):
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("kimi\r", "New provider")
+        self.assertIn("api.moonshot.ai/v1", self.term.display())
+        self.send("fixture-only-key\x1b[A\x1b[A\x1b[C", "api.moonshot.ai/anthropic/v1")
+        self.send("\r", "Enter a key for this endpoint")
+        self.send("\x1b", READY_RE)
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("ollama\r", "New provider")
+        self.assertIn("127.0.0.1:11434/v1", self.term.display())
+        self.send("\r", "Save connection only")
+        self.send("\x1b[B\x1b[B\r", "Provider saved")
+        self.assertFalse(self.srv.requests)
+
+    def test_local_command_does_not_queue_or_reach_provider(self):
+        self.hold("WaitingFixture")
+        self.assert_activity("Thinking")
+        self.send("/theme\r", "Agent theme")
+        self.send("\x1b", "Thinking")
+        self.send("/settings\r", "Agent settings")
+        self.send("\x1b", "Thinking")
+        self.assertNotIn("Queued:", self.term.display())
+        self.srv.release.set()
+        self.wait("Finished")
+        self.assertEqual(len(self.srv.requests), 1)
+        self.assertNotIn("/theme", str(self.srv.observed_chats[-1]))
+
+    def test_completed_task_scrolls_while_idle(self):
+        title = "FIRST Проверка длинной задачи LAST"
+        self.srv.native_round = [("plan", {
+            "operation": "define",
+            "goal": "Marquee fixture",
+            "steps": [{"title": title, "status": "completed", "evidence": "Verified"}],
+        })]
+        self.srv.scripted_replies = ["native_round", "PlanDone"]
+        self.send("Run plan fixture\r", "PlanDone")
+        seen = set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            rail = "\n".join(line[-26:] for line in self.term.lines())
+            seen.update(mark for mark in ("FIRST", "LAST") if mark in rail)
+            if len(seen) == 2:
+                break
+            time.sleep(0.10)
+        self.assertEqual(seen, {"FIRST", "LAST"}, self.term.display())
+        self.assertEqual(len(self.srv.requests), 2)
+
+    def test_theme_click_during_reply_after_resize(self):
+        for width, height in ((86, 26), (138, 36)):
+            self.term.resize(width, height)
+            self.hold(f"WaitingFixture{width}", f"DoneFixture{width}")
+            self.send("/the")
+            # The first partial results for "/t" can also contain "/theme".
+            # Wait for the final query and its selected row before clicking.
+            self.wait(r"/the(?:▏| )[\s\S]*› /theme")
+            self.click("› /theme")
+            self.wait("Agent theme")
+            self.send("\x1b", "Thinking")
+            self.assertNotIn("Queued:", self.term.display())
+            self.srv.release.set()
+            self.wait(f"DoneFixture{width}")
+            self.assertNotIn("/theme", str(self.srv.observed_chats[-1]))
+        self.assertEqual(len(self.srv.requests), 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell sandbox")
+    def test_silent_command_and_rollback(self):
+        self.srv.native_round = [
+            ("shell", {"command": "Start-Sleep -Seconds 3; Set-Content result.txt good"}),
+            ("shell", {"command": "Set-Content result.txt bad; exit 5"}),
+            ("read", {"path": "result.txt"}),
+        ]
+        self.srv.scripted_replies = ["native_round", "ShellDone"]
+        self.send("Run shell fixture\r", "Running PowerShell")
+        self.assert_activity("Running PowerShell")
+        self.send("/theme\r", "Agent theme")
+        self.send("\x1b")
+        self.term.wait("ShellDone", seconds=25)
+        results = [m["content"] for m in self.srv.observed_chats[-1] if m.get("role") == "tool"]
+        self.assertIn("not applied", results[1])
+        self.assertIn("good", results[2])
+        self.assertEqual((self.workspace / "result.txt").read_text().strip(), "good")
+        self.assertNotIn("Running PowerShell", self.term.display())
+
+    def test_mcp_approval_and_idle_animation(self):
+        home = Path(self.env["USERPROFILE" if os.name == "nt" else "HOME"])
+        self.assertIn(self.workspace.parent, home.parents)
+        folder = home / ".karrycode"
+        folder.mkdir(exist_ok=True)
+        server = folder / "fixture.py"
+        server.write_text(
+            "import json,sys,time\n"
+            "from pathlib import Path\n"
+            "flag=Path(__file__).with_suffix('.waiting')\n"
+            "for line in sys.stdin:\n"
+            "    r=json.loads(line)\n"
+            "    if r.get('method')=='notifications/cancelled':\n"
+            "        flag.with_suffix('.cancelled').write_text(str(r['params']['requestId']))\n"
+            "    if 'id' not in r: continue\n"
+            "    if r['method']=='initialize':\n"
+            "        value={'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'qa','version':'1'}}\n"
+            "    elif r['method']=='tools/list':\n"
+            "        value={'tools':[{'name':'pause','inputSchema':{'type':'object'}}]}\n"
+            "    else:\n"
+            "        if flag.with_suffix('.hold').exists():\n"
+            "            flag.write_text(str(r['id']))\n"
+            "            continue\n"
+            "        time.sleep(1.7)\n"
+            "        value={'content':[{'type':'text','text':'fixture_value'}]}\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':value}),flush=True)\n",
+            encoding="utf-8")
+        (folder / "mcp.json").write_text(json.dumps({"servers": {
+            "fixture": {"command": sys.executable, "args": ["-B", str(server)]}
+        }}), encoding="utf-8")
+        self.restart()
+        self.srv.native_round = [("mcp", {"server": "fixture", "tool": "pause", "arguments": {}})] * 2
+        self.srv.scripted_replies = ["native_round", "McpDone"]
+        self.send("Run MCP fixture\r", "MCP: fixture.pause")
+        self.send("\r")
+        self.assert_activity("fixture.pause")
+        self.wait("McpDone")
+        results = [m["content"] for m in self.srv.observed_chats[-1] if m.get("role") == "tool"]
+        self.assertEqual(sum("fixture_value" in m for m in results), 2)
+
+        # A third call stays silent until the client cancels its request ID.
+        server.with_suffix(".hold").touch()
+        self.srv.native_round = self.srv.native_round[:1]
+        self.srv.scripted_replies = ["native_round"]
+        self.send("Cancel fixture\r")
+        for suffix, action in [(".waiting", "\x1b"), (".cancelled", None)]:
+            flag = server.with_suffix(suffix)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline and not (flag.exists() and flag.stat().st_size):
+                time.sleep(0.05)
+            self.assertTrue(flag.exists(), self.term.display())
+            if action:
+                self.send(action)
+        self.assertEqual(server.with_suffix(".waiting").read_text(),
+                         server.with_suffix(".cancelled").read_text())
 
     def test_new_background(self):
         for name in ["PlusMarker", "SlashMarker"]:

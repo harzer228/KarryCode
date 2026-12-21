@@ -992,13 +992,16 @@ def run_context_case(exe: Path, size: tuple[int, int], case: str) -> dict:
         release.wait(25)
 
     def click_label(term: ScenarioTerminal, pattern: str) -> None:
-        for i, line in enumerate(term.lines()):
+        # ConPTY can deliver the composer and the Overview in separate reads.
+        # Click in the same frame that actually contains the complete label.
+        frame = term.wait(pattern, seconds=4)
+        for i, line in enumerate(frame.split("\n")):
             hit = re.search(pattern, line)
             if hit:
                 coords = f"0;{hit.start()+1};{i+1}"
                 term.write(f"\x1b[<{coords}M\x1b[<{coords}m")
                 return
-        raise AssertionError(f"Missing {pattern}\n{term.display()}")
+        raise AssertionError(f"Missing {pattern}\n{frame}")
 
     def scroll_to_last(term: ScenarioTerminal) -> None:
         if size[1] < 28:

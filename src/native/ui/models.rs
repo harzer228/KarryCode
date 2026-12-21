@@ -266,35 +266,56 @@ impl ModelForm {
 impl Screen {
     pub(in crate::native) fn edit_connection(
         &mut self,
-        id: u32,
-        saved: Option<&Connection>,
+        saved: &Connection,
     ) -> Result<Option<Connection>> {
-        self.connection_form(id, saved, false)
+        self.connection_form(saved, None, false, false)
     }
 
     pub(in crate::native) fn setup_connection(
         &mut self,
-        preset: &Connection,
+        draft: &Connection,
+        preset: &crate::native::provider_catalog::Preset,
+        keyless: bool,
+        onboarding: bool,
     ) -> Result<Option<Connection>> {
-        self.connection_form(preset.id, Some(preset), true)
+        self.connection_form(draft, Some(preset), keyless, onboarding)
     }
 
     fn connection_form(
         &mut self,
-        id: u32,
-        saved: Option<&Connection>,
+        initial: &Connection,
+        preset: Option<&crate::native::provider_catalog::Preset>,
+        mut without_key: bool,
         onboarding: bool,
     ) -> Result<Option<Connection>> {
-        let mut name = Editor::from(saved.map_or("", |provider| provider.name.as_str()));
-        let mut url = Editor::from(saved.map_or("", |provider| provider.url.as_str()));
-        let mut protocol = saved.map_or(Protocol::default(), |provider| provider.protocol);
+        let saved = preset.is_none().then_some(initial);
+        let id = initial.id;
+        let mut name = Editor::from(&initial.name);
+        let mut url = Editor::from(&initial.url);
+        let mut protocol = initial.protocol;
         let mut key = Editor::new();
-        let mut focus = if onboarding {
-            if url.is_empty() { 2 } else { 3 }
-        } else {
+        let mut focus = if saved.is_some() {
             0
+        } else if url.is_empty() {
+            2
+        } else {
+            3
         };
-        let mut without_key = false;
+        let cycle = |url: &mut Editor, protocol: &mut Protocol, back| {
+            let (next, address) = if let Some(provider) = preset {
+                provider.cycle(&initial.url, &url.text(), *protocol, back)
+            } else {
+                (protocol.next(back), url.text())
+            };
+            if next == *protocol {
+                return false;
+            }
+            if url.text() != address {
+                *url = Editor::from(&address);
+            }
+            *protocol = next;
+            true
+        };
         let mut error = None;
         let mut click = PanelClick::default();
         loop {
@@ -342,6 +363,9 @@ impl Screen {
                 ),
             ];
             let (mut lines, cursor) = form_lines(&fields, focus, self.panel_inner_width()?);
+            if let Some(note) = preset.and_then(|p| p.note()) {
+                lines.push(Line::of(format!(" {note}"), Style::dim()));
+            }
             if let Some(message) = &error {
                 lines.push(Line::of(format!(" ! {message}"), Style::fg(render::WARN)));
             }
@@ -386,9 +410,11 @@ impl Screen {
                             Some(PanelTarget::Close) => return Ok(None),
                             Some(PanelTarget::Row(row)) if row < fields.len() => {
                                 if row == 1 && focus == 1 {
-                                    protocol = protocol.next(false);
-                                    key.clear();
-                                    without_key = false;
+                                    if cycle(&mut url, &mut protocol, false) {
+                                        key.clear();
+                                        without_key = false;
+                                        error = None;
+                                    }
                                 } else if row == 4 {
                                     focus = 4;
                                     without_key = !without_key;
@@ -418,9 +444,11 @@ impl Screen {
                             focus = (focus + fields.len() - 1) % fields.len()
                         }
                         KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 1 => {
-                            protocol = protocol.next(event.code == KeyCode::Left);
-                            key.clear();
-                            without_key = false;
+                            if cycle(&mut url, &mut protocol, event.code == KeyCode::Left) {
+                                key.clear();
+                                without_key = false;
+                                error = None;
+                            }
                         }
                         KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 4 => {
                             without_key = !without_key;
@@ -1292,19 +1320,65 @@ impl Screen {
         models: &[&CatalogModel],
         multiple: bool,
     ) -> Result<Option<Vec<usize>>> {
+        let rows = models
+            .iter()
+            .map(|model| {
+                let label = if model.name == model.id {
+                    model.id.clone()
+                } else {
+                    format!("{} · {}", model.id, model.name)
+                };
+                (label, String::new())
+            })
+            .collect::<Vec<_>>();
+        self.searchable_catalog(
+            tr!("Каталог моделей", "Model catalog"),
+            &rows,
+            multiple,
+            tr!("Модели не найдены.", "No matching models."),
+        )
+    }
+
+    pub(in crate::native) fn provider_picker(
+        &mut self,
+        title: &str,
+        rows: &[(String, String)],
+    ) -> Result<Option<usize>> {
+        Ok(self
+            .searchable_catalog(
+                title,
+                rows,
+                false,
+                tr!("Провайдеры не найдены.", "No matching providers."),
+            )?
+            .and_then(|indices| indices.first().copied()))
+    }
+
+    fn searchable_catalog(
+        &mut self,
+        title: &str,
+        rows: &[(String, String)],
+        multiple: bool,
+        empty: &str,
+    ) -> Result<Option<Vec<usize>>> {
         let mut query = Editor::new();
         let mut selected = 0usize;
         let mut scroll = 0;
-        let mut marked_rows = vec![false; models.len()];
+        let mut marked_rows = vec![false; rows.len()];
         let mut click = PanelClick::default();
+        let terms: Vec<_> = rows
+            .iter()
+            .map(|(text, aliases)| format!("{text} {aliases}").to_lowercase())
+            .collect();
         loop {
             let needle = query.text().to_lowercase();
-            let matches: Vec<_> = models
+            let matches: Vec<_> = rows
                 .iter()
                 .enumerate()
-                .filter(|(_, model)| {
-                    let name = format!("{} {}", model.name, model.id).to_lowercase();
-                    needle.split_whitespace().all(|word| name.contains(word))
+                .filter(|(index, _)| {
+                    needle
+                        .split_whitespace()
+                        .all(|word| terms[*index].contains(word))
                 })
                 .collect();
             selected = selected.min(matches.len().saturating_sub(1));
@@ -1327,7 +1401,8 @@ impl Screen {
             let mut lines = vec![heading];
             let visible = self.panel_visible_cap()?.saturating_sub(1).max(1);
             scroll = scroll_to(selected, scroll, matches.len(), visible);
-            for (row, (index, model)) in matches.iter().enumerate().skip(scroll).take(visible) {
+            for (row, (index, (label, _))) in matches.iter().enumerate().skip(scroll).take(visible)
+            {
                 let check = if !multiple {
                     ""
                 } else if marked_rows[*index] {
@@ -1335,21 +1410,13 @@ impl Screen {
                 } else {
                     "[ ] "
                 };
-                let text = if model.name == model.id {
-                    format!("{check}{}", model.id)
-                } else {
-                    format!("{check}{} · {}", model.id, model.name)
-                };
-                lines.push(marked(&text, row == selected));
+                lines.push(marked(&format!("{check}{label}"), row == selected));
             }
             if matches.is_empty() {
-                lines.push(Line::of(
-                    tr!("Модели не найдены.", "No matching models."),
-                    Style::dim(),
-                ));
+                lines.push(Line::of(empty, Style::dim()));
             }
             let panel = self.draw_panel(
-                tr!("Каталог моделей", "Model catalog"),
+                title,
                 if multiple {
                     tr!(
                         "Текст поиск · ↑↓ выбор · Tab отметить · Enter добавить · Esc",

@@ -1,4 +1,4 @@
-use super::super::{Provider, Reasoning, ReasoningApi, models::Protocol, subagents};
+use super::super::{Provider, Reasoning, ReasoningApi, models::Protocol, prompts, subagents};
 use super::request::{RequestPlan, apply_reasoning, constrain_request, output_field};
 use super::stream::{Delta, InterruptedStream, OutputTruncated, Reply, decode_stream_mode};
 use anyhow::{Result, bail, ensure};
@@ -243,14 +243,15 @@ pub(in crate::native) fn request_with_timeout(
         .timeout_read(Duration::from_secs(read_timeout_seconds))
         .timeout_write(Duration::from_secs(15))
         .build();
+    let request = provider.connection.authorize_chat(
+        agent
+            .post(&format!("{}/{}", provider.connection.url, plan.suffix))
+            .set("Content-Type", "application/json"),
+        plan.session_id,
+    )?;
     let send_once = |body: &Value| {
-        provider
-            .connection
-            .authorize(
-                agent
-                    .post(&format!("{}/{}", provider.connection.url, plan.suffix))
-                    .set("Content-Type", "application/json"),
-            )
+        request
+            .clone()
             .send_string(&body.to_string())
             .map_err(Box::new)
     };
@@ -382,11 +383,14 @@ pub(in crate::native) fn probe_provider(provider: &Provider) -> Result<Probe> {
         let limit_field = output_field(provider);
         let limit = limit.min(provider.output_limit());
         payload[limit_field] = json!(limit);
+        let task = format!(
+            "{}\nCompute 21 times 17 and reply with just the number.",
+            prompts::REASONING
+        );
         if provider.responses() {
-            payload["input"] = json!("Compute 21 times 17 and reply with just the number.");
+            payload["input"] = json!(task);
         } else {
-            payload["messages"][0]["content"] =
-                json!("Compute 21 times 17 and reply with just the number.");
+            payload["messages"][0]["content"] = json!(task);
         }
     }
     apply_reasoning(provider, &mut payload)?;
@@ -455,13 +459,38 @@ mod tests {
     };
 
     fn exercise_server(responses: &[Option<&str>]) -> Result<Reply> {
+        exercise_payload(responses, false)
+    }
+
+    #[test]
+    fn screenshot_reaches_loopback_as_one_image_block() -> Result<()> {
+        let response = "data: {\"choices\":[{\"delta\":{\"content\":\"seen\"},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(exercise_payload(&[Some(response)], true)?.content, "seen");
+        Ok(())
+    }
+
+    fn exercise_payload(responses: &[Option<&str>], screenshot: bool) -> Result<Reply> {
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         let mut provider =
             crate::native::provider_tests::provider("local", "private-test-value", 32000);
         provider.connection.url = format!("http://{}/v1", listener.local_addr()?);
         listener.set_nonblocking(true)?;
+        let mut payload = json!({"max_tokens":1234,"messages":[]});
+        if screenshot {
+            provider.vision = true;
+            provider.connection.protocol = Protocol::ChatCompletions;
+            super::super::request::attach_image(
+                &provider,
+                &mut payload,
+                &crate::native::Visual {
+                    mime: "image/jpeg".into(),
+                    data: "/9j/2Q==".into(),
+                },
+            );
+        }
         let plan = RequestPlan {
-            body: json!({"max_tokens":1234}),
+            session_id: None,
+            body: payload,
             input_tokens: 10,
             suffix: "chat/completions",
         };
@@ -491,7 +520,12 @@ mod tests {
                     }
                     let mut body = vec![0; size];
                     reader.read_exact(&mut body)?;
-                    assert_eq!(serde_json::from_slice::<Value>(&body)?["max_tokens"], 1234);
+                    let payload=serde_json::from_slice::<Value>(&body)?;
+                    assert_eq!(payload["max_tokens"],1234);
+                    if screenshot {
+                        assert_eq!(payload["messages"][0]["content"][0]["image_url"]["url"],"data:image/jpeg;base64,/9j/2Q==");
+                        assert_eq!(payload.to_string().matches("/9j/2Q==").count(),1);
+                    }
                     if let Some(response) = response {
                         write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len())?;
                     }

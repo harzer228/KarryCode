@@ -743,6 +743,12 @@ pub struct Screen {
     last_summary_key: Option<super::events::OpKey>,
     queued: Option<Draft>,
     submit_queued: bool,
+    deferred: Option<String>,
+    pub(super) active_tool: Option<String>,
+    task_epoch: Instant,
+    task_tick: u128,
+    task_rows: Vec<(usize, u16, Style)>,
+    activity_row: Option<(usize, usize, usize)>,
     submitted: Vec<Draft>,
     nav: Option<usize>,
     selected: usize,
@@ -823,6 +829,7 @@ pub(in crate::native) struct TabUiState {
     pub saved_draft: Option<Draft>,
     pub queued: Option<Draft>,
     pub submit_queued: bool,
+    deferred: Option<String>,
     submitted: Vec<Draft>,
     nav: Option<usize>,
     selected: usize,
@@ -864,6 +871,7 @@ impl TabUiState {
             saved_draft: None,
             queued: None,
             submit_queued: false,
+            deferred: None,
             submitted: Vec::new(),
             nav: None,
             selected: 0,
@@ -960,6 +968,7 @@ impl Screen {
             last_summary_key: None,
             queued: None,
             submit_queued: false,
+            deferred: None,
             submitted: Vec::new(),
             nav: None,
             selected: 0,
@@ -1010,6 +1019,11 @@ impl Screen {
             frame_out: Vec::new(),
             last_model: String::new(),
             last_streaming: false,
+            active_tool: None,
+            task_epoch: Instant::now(),
+            task_tick: 0,
+            task_rows: Vec::new(),
+            activity_row: None,
             header_rect: None,
             permission_mode: Default::default(),
             default_permission_mode: Default::default(),
@@ -1126,6 +1140,7 @@ impl Screen {
             saved_draft: self.saved_draft.take(),
             queued: self.queued.take(),
             submit_queued: std::mem::take(&mut self.submit_queued),
+            deferred: self.deferred.take(),
             submitted: std::mem::take(&mut self.submitted),
             nav: self.nav.take(),
             selected: std::mem::take(&mut self.selected),
@@ -1156,6 +1171,8 @@ impl Screen {
         self.saved_draft = ui.saved_draft;
         self.queued = ui.queued;
         self.submit_queued = ui.submit_queued;
+        self.deferred = ui.deferred;
+        self.task_epoch = Instant::now();
         self.submitted = ui.submitted;
         self.nav = ui.nav;
         self.selected = ui.selected;
@@ -1783,6 +1800,7 @@ impl Screen {
         self.submitted_draft = None;
         self.saved_draft = None;
         self.queued = None;
+        self.deferred = None;
         self.submit_queued = false;
         self.submitted.clear();
         self.nav = None;
@@ -1845,10 +1863,20 @@ impl Screen {
             .overview
             .files_scroll
             .min(files.len().saturating_sub(1));
+        let steps = plan.step_summaries();
+        if self
+            .overview
+            .steps
+            .iter()
+            .map(|s| &s.title)
+            .ne(steps.iter().map(|s| &s.title))
+        {
+            self.task_epoch = Instant::now();
+        }
         self.overview = overview::OverviewData {
             project,
             goal: plan.goal().to_owned(),
-            steps: plan.step_summaries(),
+            steps,
             changes: self.change_log.entries(),
             files,
             files_scroll,
@@ -1985,6 +2013,9 @@ impl Screen {
             return Ok(headless.input(history));
         }
         self.diagnose = diagnose;
+        if let Some(command) = self.deferred.take() {
+            return Ok(Some(command));
+        }
         if std::mem::take(&mut self.submit_queued)
             && let Some(queued) = self.queued.take()
         {
@@ -2027,6 +2058,9 @@ impl Screen {
             #[cfg(windows)]
             if wt_paste::enabled() && !event::poll(Duration::from_millis(12))? {
                 redraw |= self.check_image_chord();
+                continue;
+            }
+            if !self.task_rows.is_empty() && !event::poll(Duration::from_millis(75))? {
                 continue;
             }
             let event = read_terminal_event()?;
@@ -2650,7 +2684,9 @@ impl Screen {
                     if key.kind == KeyEventKind::Release {
                         self.escape.held = false;
                     }
-                    if key.kind == KeyEventKind::Press && self.escape.press(Instant::now(), release)
+                    if key.kind == KeyEventKind::Press
+                        && (self.active_tool.is_some()
+                            || self.escape.press(Instant::now(), release))
                     {
                         return Ok(StreamControl::Stop);
                     }
@@ -5698,7 +5734,44 @@ impl Screen {
         Ok(())
     }
 
+    fn animate_tasks(&mut self) -> Result<()> {
+        let Some(rail) = self.layout.rail else {
+            return Ok(());
+        };
+        let tick = self.task_epoch.elapsed().as_millis() / 150;
+        if self.task_rows.is_empty()
+            || tick == self.task_tick
+            || self.status.is_some()
+            || self.panel_frame.is_some()
+        {
+            return Ok(());
+        }
+        self.task_tick = tick;
+        let width = usize::from(rail.w).saturating_sub(7);
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        for &(idx, y, style) in &self.task_rows {
+            if let Some(step) = self.overview.steps.get(idx) {
+                let mut row = Line::of(overview::task_label(&step.title, width, tick), style);
+                row.pad_to(width, style);
+                put_line(
+                    &mut self.frame_out,
+                    usize::from(rail.x) + 6,
+                    usize::from(y),
+                    &row,
+                    width,
+                )?;
+            }
+        }
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(())
+    }
+
     fn animate_tabs(&mut self, history: &[Message]) -> Result<()> {
+        self.animate_tasks()?;
         if self.layout.tabs.h == 0
             || self.status.is_some()
             || self.panel_frame.is_some()
@@ -5786,6 +5859,9 @@ impl Screen {
         self.last_model = model.to_owned();
         let streaming = pending.is_some();
         self.last_streaming = streaming;
+        self.task_rows.clear();
+        self.activity_row = None;
+        self.task_tick = self.task_epoch.elapsed().as_millis() / 150;
         self.frame_out.clear();
 
         queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
@@ -5863,6 +5939,9 @@ impl Screen {
             )
         };
         let frame_changed = self.layout != frame;
+        if self.layout.rail != frame.rail {
+            self.task_epoch = Instant::now();
+        }
         self.layout = frame;
         self.hits.begin_frame(frame_changed);
 
@@ -6068,10 +6147,15 @@ impl Screen {
             } else {
                 self.pending_cache = None;
             }
+            let waiting = streaming
+                && self.turn.is_some()
+                && self.pending_cache.is_none()
+                && self.pending_questions.is_none();
+            let activity = waiting.then(|| self.activity_line(hist_w));
             let pending_lines: &[Line] = self
                 .pending_cache
                 .as_ref()
-                .map_or(&[], |pc| pc.lines.as_slice());
+                .map_or(activity.as_slice(), |pc| pc.lines.as_slice());
             let cached_len = self.cache.as_ref().map_or(0, |cache| cache.rows.len());
             let total = cached_len + pending_lines.len();
             let max_scroll = total.saturating_sub(hist_h);
@@ -6099,6 +6183,9 @@ impl Screen {
                 }
             } else {
                 self.scroll_anchor = None;
+            }
+            if waiting && (start..start + hist_h).contains(&cached_len) {
+                self.activity_row = Some((hist_x, hist_y + cached_len - start, hist_w));
             }
             if let Some(cache) = &self.cache {
                 let viewport = Viewport {
@@ -6277,6 +6364,8 @@ impl Screen {
                 live_ctx_over,
                 self.hovered_id,
                 &mut self.hits,
+                self.task_tick,
+                &mut self.task_rows,
             )?;
         }
 
@@ -6961,6 +7050,21 @@ impl Screen {
         self.escape = EscapeGate::default();
     }
 
+    fn activity_line(&self, width: usize) -> Line {
+        let phase = self.spinner_phase();
+        let mut row = Line::of(
+            render::SPIN[phase as usize % render::SPIN.len()],
+            Style::brand().bold(),
+        );
+        let label = self
+            .active_tool
+            .as_deref()
+            .unwrap_or(tr!("Думаю", "Thinking"));
+        row.push(format!("  {label}…"), Style::brand());
+        row.push(format!("  {}", render::dur(phase / 10)), Style::dim());
+        row.truncate(width)
+    }
+
     fn spinner_line(&self, width: usize) -> Line {
         let Some(turn) = &self.turn else {
             return Line::of(tr!("  Думаю…", "  Thinking…"), Style::brand());
@@ -6968,11 +7072,23 @@ impl Screen {
         let phase = self.spinner_phase();
         let frame = render::SPIN[phase as usize % render::SPIN.len()];
         let elapsed = render::dur(phase / 10);
-        let stage = if turn.writing {
+        let stage = if self.active_tool.is_some() {
+            tr!("Работаю", "Working")
+        } else if turn.writing {
             tr!("Пишу", "Writing")
         } else {
             tr!("Думаю", "Thinking")
         };
+        if self.active_tool.is_some() {
+            return Line::of(
+                trf!(
+                    "  {frame} {stage}… {elapsed} · Esc — прервать",
+                    "  {frame} {stage}… {elapsed} · Esc to stop"
+                ),
+                Style::brand(),
+            )
+            .truncate(width);
+        }
         if width < 58 {
             let mut line = Line::new();
             line.push("  ", Style::plain());
@@ -7453,6 +7569,28 @@ pub enum McpAction {
 }
 
 impl Screen {
+    pub(super) fn defer_command(&mut self, input: String) {
+        if super::catalog::parse(&input).is_none() {
+            self.notice(tr!(
+                "Неизвестная команда. /help — справка.",
+                "Unknown command. See /help."
+            ));
+        } else if self.deferred.is_some() {
+            self.draft.prepend_queued(Draft::from_text(&input));
+            self.notice(tr!(
+                "Уже есть отложенная команда. Новая осталась в поле ввода.",
+                "A command is pending. The new one stays in the editor."
+            ));
+        } else {
+            self.notice(&trf!(
+                "После ответа откроется {}",
+                "After reply: {}",
+                input.split_whitespace().next().unwrap_or_default()
+            ));
+            self.deferred = Some(input);
+        }
+    }
+
     /// Do not overwrite an explicitly confirmed message with a deferred command.
     pub fn stage_input(&mut self, input: String) -> bool {
         if self.queued.is_some() {
@@ -7463,8 +7601,11 @@ impl Screen {
             ));
             return false;
         }
-        self.queued = Some(Draft::from_text(&input));
-        self.submit_queued = true;
+        if self.deferred.is_some() {
+            self.draft.prepend_queued(Draft::from_text(&input));
+            return false;
+        }
+        self.deferred = Some(input);
         true
     }
 
@@ -7697,254 +7838,6 @@ impl Screen {
         self.draw(history, None, model, directory)
     }
 
-    /// Waits for a scoped isolation probe without covering the screen with a modal.
-    /// Shows a single status line above the composer after 300 ms while keeping typing,
-    /// pasting, scrolling, F6 permissions, and Esc cancellation active.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn wait_for_probe<T: Send + 'static>(
-        &mut self,
-        history: &[Message],
-        model: &str,
-        directory: &Path,
-        label: &str,
-        probe: &mut super::events::Probe,
-        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-        receiver: std::sync::mpsc::Receiver<(super::events::OpKey, T)>,
-    ) -> Result<Option<T>> {
-        if self.headless.is_some() {
-            return match receiver.recv() {
-                Ok((key, value)) => Ok(probe.accept(key).then_some(value)),
-                Err(_) => Ok(None),
-            };
-        }
-        let started = Instant::now();
-        let mut shown = false;
-        let status_text = trf!(
-            "{} · F6 — разрешения · Esc — отменить",
-            "{} · F6 permissions · Esc to cancel",
-            label
-        );
-        loop {
-            match receiver.try_recv() {
-                Ok((key, value)) => {
-                    self.probe_status = None;
-                    if shown {
-                        self.draw(history, None, model, directory)?;
-                    }
-                    return Ok(probe.accept(key).then_some(value));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.probe_status = None;
-                    if shown {
-                        self.draw(history, None, model, directory)?;
-                    }
-                    return Ok(None);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-
-            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            if !shown && probe.visible(elapsed_ms) {
-                shown = true;
-                self.probe_status = Some(status_text.clone());
-                self.draw(history, None, model, directory)?;
-            }
-
-            self.animate_tabs(history)?;
-            if !event::poll(Duration::from_millis(20))? {
-                #[cfg(windows)]
-                if self.check_image_chord() {
-                    self.draw(history, None, model, directory)?;
-                }
-                continue;
-            }
-            let ev = read_terminal_event()?;
-            if ignored_event(&ev) {
-                continue;
-            }
-            let mut redraw = false;
-            match ev {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    let key = normalize_key(key);
-                    match key.code {
-                        KeyCode::Esc => {
-                            probe.cancel();
-                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                            self.probe_status = None;
-                            self.draw(history, None, model, directory)?;
-                            return Ok(None);
-                        }
-                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            if !self.copy_selection() {
-                                probe.cancel();
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                self.probe_status = None;
-                                self.draw(history, None, model, directory)?;
-                                return Ok(None);
-                            }
-                            redraw = true;
-                        }
-                        KeyCode::F(4) => {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('s' | 'S' | 'ы' | 'Ы')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::F(6) => {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::F(2) => {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::Char('d' | 'D' | 'в' | 'В')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::F(3) => {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e' | 'E' | 'у' | 'У')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('r' | 'R' | 'к' | 'К')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_reasoning();
-                            redraw = true;
-                        }
-                        _ if newline_key(key) => {
-                            self.draft.insert("\n");
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        KeyCode::F(7) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        _ if is_composer_paste_key(key) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll = self.scroll.saturating_add(5);
-                            redraw = true;
-                        }
-                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll = self.scroll.saturating_sub(5);
-                            redraw = true;
-                        }
-                        KeyCode::PageUp => {
-                            self.scroll = self.scroll.saturating_add(10);
-                            redraw = true;
-                        }
-                        KeyCode::PageDown => {
-                            self.scroll = self.scroll.saturating_sub(10);
-                            redraw = true;
-                        }
-                        KeyCode::Left => {
-                            self.draft.left();
-                            redraw = true;
-                        }
-                        KeyCode::Right => {
-                            self.draft.right();
-                            redraw = true;
-                        }
-                        KeyCode::Home => {
-                            self.draft.home();
-                            redraw = true;
-                        }
-                        KeyCode::End => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Backspace => {
-                            self.draft.backspace();
-                            redraw = true;
-                        }
-                        KeyCode::Delete => {
-                            self.draft.delete();
-                            redraw = true;
-                        }
-                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.select_all();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_start();
-                            redraw = true;
-                        }
-                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_word();
-                            redraw = true;
-                        }
-                        KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
-                            let mut buf = [0u8; 4];
-                            self.draft.insert(ch.encode_utf8(&mut buf));
-                            redraw = true;
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Paste(text) => {
-                    self.selection = None;
-                    self.handle_composer_paste(&text);
-                    redraw = true;
-                }
-                Event::Mouse(mouse) => {
-                    if matches!(mouse.kind, MouseEventKind::Moved) {
-                        if self.update_hover(mouse.column, mouse.row) {
-                            redraw = true;
-                        }
-                    } else {
-                        let _ = self.chat_mouse(mouse, 0);
-                        redraw = true;
-                    }
-                }
-                Event::Resize(_, _) => {
-                    self.hits.invalidate();
-                    self.selection = None;
-                    redraw = true;
-                }
-                _ => {}
-            }
-            if redraw {
-                self.draw(history, None, model, directory)?;
-            }
-        }
-    }
-
     pub(super) fn apply_command_event(
         &mut self,
         key: super::events::OpKey,
@@ -7963,294 +7856,6 @@ impl Screen {
             }
         }
         self.commands_version = self.commands_version.wrapping_add(1);
-    }
-
-    pub(super) fn wait_for_command<T>(
-        &mut self,
-        context: (&[Message], &str, &Path),
-        op_key: super::events::OpKey,
-        cancel: &std::sync::atomic::AtomicBool,
-        rx: std::sync::mpsc::Receiver<(super::events::OpKey, super::events::CommandEvent)>,
-        worker: std::thread::ScopedJoinHandle<'_, T>,
-    ) -> Result<T> {
-        let (history, model, directory) = context;
-        let mut cancelling = false;
-        if self.headless.is_some() {
-            while !worker.is_finished() {
-                while let Ok((key, ev)) = rx.try_recv() {
-                    if key == op_key {
-                        self.apply_command_event(key, ev);
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            while let Ok((key, ev)) = rx.try_recv() {
-                if key == op_key {
-                    self.apply_command_event(key, ev);
-                }
-            }
-            return worker.join().map_err(|_| {
-                anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped"))
-            });
-        }
-
-        let mut redraw = true;
-        let mut last_draw = Instant::now()
-            .checked_sub(Duration::from_millis(100))
-            .unwrap_or_else(Instant::now);
-        loop {
-            let mut drained = 0usize;
-            while drained < super::runtime::EVENT_BATCH_LIMIT {
-                match rx.try_recv() {
-                    Ok((key, ev)) => {
-                        drained += 1;
-                        if key == op_key {
-                            self.apply_command_event(key, ev);
-                            redraw = true;
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                }
-            }
-            let hit_limit = drained == super::runtime::EVENT_BATCH_LIMIT;
-            if worker.is_finished() && !hit_limit {
-                break;
-            }
-            if redraw && (!hit_limit || last_draw.elapsed() >= Duration::from_millis(33)) {
-                self.draw(history, None, model, directory)?;
-                last_draw = Instant::now();
-                redraw = false;
-            }
-            let wait = if hit_limit {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(16)
-            };
-            self.animate_tabs(history)?;
-            if !event::poll(wait)? {
-                #[cfg(windows)]
-                {
-                    redraw |= self.check_image_chord();
-                }
-                continue;
-            }
-            let ev = read_terminal_event()?;
-            if ignored_event(&ev) {
-                continue;
-            }
-            match ev {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    let key = normalize_key(key);
-                    match key.code {
-                        KeyCode::Esc => {
-                            if self.history_focus.take().is_some() {
-                                redraw = true;
-                                continue;
-                            }
-                            if !cancelling {
-                                cancelling = true;
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                self.notice(tr!("Останавливаю команду…", "Stopping command…"));
-                                redraw = true;
-                            }
-                        }
-                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            if !self.copy_selection() && !cancelling {
-                                cancelling = true;
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                self.notice(tr!("Останавливаю команду…", "Stopping command…"));
-                            }
-                            redraw = true;
-                        }
-                        KeyCode::F(4) => {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('s' | 'S' | 'ы' | 'Ы')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::F(6) => {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::F(2) => {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::Char('d' | 'D' | 'в' | 'В')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::F(3) => {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e' | 'E' | 'у' | 'У')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('r' | 'R' | 'к' | 'К')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_reasoning();
-                            redraw = true;
-                        }
-                        KeyCode::Tab => {
-                            self.cycle_history_focus(false);
-                            redraw = true;
-                        }
-                        KeyCode::BackTab => {
-                            self.cycle_history_focus(true);
-                            redraw = true;
-                        }
-                        KeyCode::Enter if self.history_focus.is_some() => {
-                            if let Some(target) = self.history_focus.clone() {
-                                self.apply_history_target(target);
-                            }
-                            redraw = true;
-                        }
-                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_add(5);
-                            redraw = true;
-                        }
-                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_sub(5);
-                            redraw = true;
-                        }
-                        KeyCode::PageUp => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_add(10);
-                            redraw = true;
-                        }
-                        KeyCode::PageDown => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_sub(10);
-                            redraw = true;
-                        }
-                        _ if newline_key(key) => {
-                            self.draft.insert("\n");
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        KeyCode::F(7) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        _ if is_composer_paste_key(key) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        KeyCode::Left => {
-                            self.draft.left();
-                            redraw = true;
-                        }
-                        KeyCode::Right => {
-                            self.draft.right();
-                            redraw = true;
-                        }
-                        KeyCode::Home => {
-                            self.draft.home();
-                            redraw = true;
-                        }
-                        KeyCode::End => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Backspace => {
-                            self.draft.backspace();
-                            redraw = true;
-                        }
-                        KeyCode::Delete => {
-                            self.draft.delete();
-                            redraw = true;
-                        }
-                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.select_all();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_start();
-                            redraw = true;
-                        }
-                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_word();
-                            redraw = true;
-                        }
-                        KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
-                            let mut buf = [0u8; 4];
-                            self.draft.insert(ch.encode_utf8(&mut buf));
-                            redraw = true;
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Paste(text) => {
-                    self.selection = None;
-                    self.handle_composer_paste(&text);
-                    redraw = true;
-                }
-                Event::Mouse(mouse) => {
-                    if matches!(mouse.kind, MouseEventKind::Moved) {
-                        if self.update_hover(mouse.column, mouse.row) {
-                            redraw = true;
-                        }
-                    } else {
-                        if let Some(target) = self.chat_mouse(mouse, 0) {
-                            let _ = self.handle_hit(target, directory, model)?;
-                        }
-                        redraw = true;
-                    }
-                }
-                Event::Resize(_, _) => {
-                    self.hits.invalidate();
-                    self.selection = None;
-                    redraw = true;
-                }
-                _ => {}
-            }
-        }
-        while let Ok((key, ev)) = rx.try_recv() {
-            if key == op_key {
-                self.apply_command_event(key, ev);
-            }
-        }
-        if cancelling {
-            self.notice.clear();
-        }
-        self.draw(history, None, model, directory)?;
-        worker
-            .join()
-            .map_err(|_| anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped")))
     }
 
     pub fn wait_for_tool<T>(
@@ -11275,6 +10880,7 @@ mod tests {
             last_summary_key: None,
             queued: None,
             submit_queued: false,
+            deferred: None,
             submitted: Vec::new(),
             nav: None,
             selected: 0,
@@ -11325,6 +10931,11 @@ mod tests {
             frame_out: Vec::new(),
             last_model: String::new(),
             last_streaming: false,
+            active_tool: None,
+            task_epoch: Instant::now(),
+            task_tick: 0,
+            task_rows: Vec::new(),
+            activity_row: None,
             header_rect: None,
             permission_mode: crate::native::permissions::Mode::Ask,
             default_permission_mode: crate::native::permissions::Mode::Auto,
@@ -11347,6 +10958,16 @@ mod tests {
             panel_hover: None,
             headless: None,
         }
+    }
+
+    #[test]
+    fn deferred_command_is_separate_from_message() {
+        let mut screen = test_screen();
+        screen.queued = Some(Draft::from_text("confirmed"));
+        screen.defer_command("/plugins".into());
+        assert_eq!(screen.deferred.as_deref(), Some("/plugins"));
+        assert_eq!(screen.queued.as_ref().unwrap().plain(), "confirmed");
+        assert!(!screen.submit_queued);
     }
 
     #[test]

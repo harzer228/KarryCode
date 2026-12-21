@@ -241,9 +241,9 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"path":text}), &["path"]),
         ),
         "preview" => (
-            "Start or stop the local web preview.",
+            "Start or stop the local web preview. Optional entry is a project-relative HTML or SVG path. Defaults to index.html.",
             object(
-                json!({"operation":{"type":"string","enum":["start","stop"]}}),
+                json!({"operation":{"type":"string","enum":["start","stop"]},"entry":text}),
                 &[],
             ),
         ),
@@ -256,23 +256,29 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             "Show the git diff.",
             object(json!({"staged":{"type":"boolean"}}), &[]),
         ),
-        "plan" => (
-            "Define a task plan (operation='define', goal, steps) or update step status (operation='update', id+status or steps array). Always call update to mark steps in_progress/completed so the UI updates.",
-            object(
-                json!({
-                    "operation":{"type":"string","enum":["define","update"]},
-                    "goal":text,
-                    "constraints":{"type":"array","maxItems":12,"items":text},
-                    "steps":{"type":"array","maxItems":24,"items":object(json!({
-                        "id":text,"title":text,"acceptance":text,"status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},"evidence":text
-                    }), &[])},
-                    "id":text,
-                    "status":{"type":"string","enum":["pending","in_progress","completed","blocked"]},
-                    "evidence":text
-                }),
-                &["operation"],
-            ),
-        ),
+        "plan" => {
+            let mut fields = json!({
+                "operation":{"type":"string","enum":["define"]},
+                "goal":text,
+                "constraints":{"type":"array","maxItems":12,"items":text}
+            });
+            let mut step = json!({"id":text,"title":text,"acceptance":text});
+            let description = if mode.planning {
+                "Draft or revise the complete plan with operation='define', a goal, constraints and ordered steps. Give each step a title and an acceptance check. All steps stay pending until execution."
+            } else {
+                let status =
+                    json!({"type":"string","enum":["pending","in_progress","completed","blocked"]});
+                fields["operation"]["enum"] = json!(["define", "update"]);
+                fields["id"] = text.clone();
+                fields["status"] = status.clone();
+                fields["evidence"] = text.clone();
+                step["status"] = status;
+                step["evidence"] = text;
+                "Define a plan with a goal and steps. For an existing plan use operation='update' with id and status or a steps array. Mark work in_progress when it starts. Include evidence for completed or blocked steps."
+            };
+            fields["steps"] = json!({"type":"array","maxItems":24,"items":object(step, &[])});
+            (description, object(fields, &["operation"]))
+        }
         "apply_patch" => (
             "Apply a batch of single-file unified diffs to existing project files. Conflicting hunks stop the batch.",
             object(
@@ -413,7 +419,7 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             ),
         ),
         "shell" => (
-            "Run a shell command in the project.",
+            "Run a command in a fresh shell. path is relative to project root. cwd and environment reset on each call. By default isolated: use relative paths for native programs. Only successful staged edits can transfer.",
             object(
                 json!({
                     "command":text,
@@ -701,6 +707,31 @@ mod tests {
                             .is_some()
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn plan_tool_only_offers_progress_updates_during_execution() {
+        for planning in [true, false] {
+            let mode = RequestMode {
+                planning,
+                ..Default::default()
+            };
+            let (_, schema) = definition("plan", mode);
+            let fields = &schema["properties"];
+            let operations = &fields["operation"]["enum"];
+            if planning {
+                assert_eq!(operations, &json!(["define"]));
+            } else {
+                assert_eq!(operations, &json!(["define", "update"]));
+            }
+            for key in ["status", "evidence"] {
+                assert_eq!(fields.get(key).is_some(), !planning);
+                assert_eq!(
+                    fields["steps"]["items"]["properties"].get(key).is_some(),
+                    !planning
+                );
             }
         }
     }

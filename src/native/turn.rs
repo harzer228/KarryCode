@@ -458,6 +458,16 @@ impl Agent<'_> {
                                     catalog::Source::Streaming,
                                 ),
                             ) {
+                                Some((
+                                    "/theme" | "/setting" | "/overview" | "/header" | "/tasks",
+                                    "",
+                                )) => {
+                                    self.command(
+                                        &command,
+                                        label,
+                                        Some(turn_provider.connection.id),
+                                    )?;
+                                }
                                 Some(("/status", "")) => {
                                     self.screen.status_panel(label, directory)?
                                 }
@@ -601,12 +611,7 @@ impl Agent<'_> {
                                     }
                                 }
                                 _ => {
-                                    if self.screen.stage_input(command) {
-                                        self.screen.notice(tr!(
-                                            "Команда откроется после ответа.",
-                                            "The command will open after the reply."
-                                        ));
-                                    }
+                                    self.screen.defer_command(command);
                                 }
                             }
                         }

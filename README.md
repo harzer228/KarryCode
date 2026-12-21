@@ -23,29 +23,29 @@
 The demo shows a PowerShell install, `/cd`, model selection, and a local site preview. It uses a test model and compresses waiting time. [Play with sound](https://harzer228.github.io/KarryCode/demo/) · [Смотреть на русском](https://harzer228.github.io/KarryCode/demo/ru.html)
 (Video is current as of KarryCode 1.3-beta.)
 
-## Install the 1.0-pre.211201 preview
+## Install the 1.0-pre.221201 preview
 
 **Windows x64** (Windows PowerShell 5.1 or PowerShell 7)
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.211201/install.ps1))) -Version v1.0-pre.211201
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.ps1))) -Version v1.0-pre.221201
 karrycode
 ```
 
 **Linux x64** (Ubuntu or Arch)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.211201/install.sh | sh -s -- --version v1.0-pre.211201
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.sh | sh -s -- --version v1.0-pre.221201
 ~/.local/bin/karrycode
 ```
 
 **Cargo** (build from a GitHub release tag with Rust 1.100.0)
 
 ```sh
-cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.211201 --locked
+cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.221201 --locked
 ```
 
-The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.211201)
+The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.221201)
 
 ## Development build
 
@@ -56,6 +56,16 @@ From a checkout of `main`, build with `cargo build --locked`. The executable is 
 1. Run `karrycode` from a project folder or pass its path as the first argument. Use `/cd` to switch folders in the same conversation.
 2. Choose a provider and a default model in the setup wizard. If the catalog is unavailable, enter the model ID and press `F5` to fill missing settings. You can also configure them later in `/provider` and `/model`.
 3. Ask for a change, review the proposed actions, and open the preview link for a static web project.
+
+### Connect a provider
+
+On first launch or in `/provider` → **Add provider**, type a name, alias or host to filter the 52 built-in connections for 44 providers. Try `Kimi`, `GLM` or `Command Code`. Check the URL and protocol, then enter your key. Use **Custom provider** for a different endpoint. Switching the URL or protocol clears the key field. You can save the connection alone or add a model from its catalog or by ID.
+
+- Ollama, LM Studio, vLLM and llama.cpp start in **No key** mode. Type a key if your server requires one.
+- For Claude on CommandCode, choose **Anthropic Messages** before entering the key. Use separate connections for different protocols.
+- Use the deployment name as the model ID for Azure OpenAI. For Modal, paste the deployment URL with or without `/v1`. For AWS Bedrock, use the region, a Bedrock API key and a manual model ID. Vertex AI uses a project ID, region and manually renewed OAuth token.
+
+Configure search separately in `/search`. Choose Mwmbl, SearXNG, Brave Search, Exa or Tavily.
 
 | Command | What it does |
 | --- | --- |
@@ -86,6 +96,22 @@ The interactive TUI uses a unified two-column workspace: conversation feed and c
 - **Conflict safety and process boundaries:** Edits check read-time file identity and SHA-256 versions before writing and present a three-way conflict review (`Compare`, `Refresh edit`, `Cancel`) rather than silently overwriting — even in `Full Access`. Write coordination and direct-process leases apply within a single KarryCode instance; external editors and separate KarryCode processes are not locked by the coordinator.
 - **Legacy command aliases:** Previous slash names (such as `/providers`, `/models`, `/settings`, `/mode`, `/browser`, `/tools`) continue to work alongside the unified command catalog.
 
+### Working during a turn
+
+The chat shows a temporary activity line while the model is thinking or a command or MCP tool is running. It never enters the transcript. Long task names scroll automatically in Overview. Open `/theme`, `/settings`, `/help`, `/status` or `/overview` while waiting. A command that needs an idle session waits separately from your queued message.
+
+In `/settings`, MCP approval follows the permission mode by default. `Ask` prompts every time, `Approve for me` remembers each approved server and tool within this chat, and `Full Access` allows calls to connected servers. **Trust all automatically** skips call prompts in every chat, even in `Ask`. Enable it only if you trust every connected server to receive arguments and run code as your user. Project server startup and forwarding images still require separate approval.
+
+### Shell and file tools
+
+`Full Access` keeps command isolation. Each shell starts with a fresh environment. Set `path` relative to the project. PowerShell cmdlets work on an isolated copy. If the project shares a volume with the copy, the prompt can show a temporary drive such as `W:`. KarryCode translates literal project paths for common cmdlets. Prefer relative paths in variables, native programs and .NET calls. An MCP server may use a different shell, including Bash on Windows.
+
+On Windows, call installed runtimes by name. When the installation layout is supported, KarryCode stages Node.js, its bundled npm CLI and the Python interpreter with its standard library in private scratch space. AppContainer can still restrict programs, network access and system devices. Use `git_status` and `git_diff` to inspect the repository.
+
+Successful staged text edits go through the normal conflict and approval checks. A failed isolated command discards its changes. Check the tool result for the exit status and affected paths. A direct run requires explicit approval and can change host files immediately.
+
+`read` pages through large files with zero-based `offset`. `search` scans text independently of the 64 KiB attachment limit. `apply_changes` can use intermediate files within one batch. `preview` accepts a project-relative HTML or SVG `entry` and serves assets from its folder. The default is `index.html`.
+
 ### Context and model tools
 
 If interactive startup fails, KarryCode retries once in recovery mode when it can open the profile. You can also run `karrycode --safe` directly. It opens a temporary Chat only session with the saved default model and built-in UI. It skips TOML overrides, project instructions, extensions and MCP startup. The recovery session leaves saved chat history and snapshots untouched. If the profile cannot be unlocked or the terminal cannot draw the UI, a plain console displays the error and the profile path.
@@ -95,6 +121,10 @@ If interactive startup fails, KarryCode retries once in recovery mode when it ca
 The work plan stores a goal, constraints, acceptance criteria and step status separately from the conversation. It survives `/compact` and `/sessions`. `/cd` marks project steps for another check. `read_many` reads several files or ranges, `apply_patch` reviews a batch of unified diffs under the usual permission rules, and `read_tool_result` pages through a recent large result.
 
 To give the agent standing preferences for project work, add a UTF-8 `agent-instructions.md` of up to 16 KiB alongside `models.toml`. KarryCode includes this text in project-work requests to the selected provider.
+
+KarryCode writes its built-in instructions in English and asks the model to reason privately in English only. The CLI cannot enforce the language of a model's internal reasoning. Replies, questions and visible plans use your language unless you request another. Internal summaries record that preference so it survives `/compact`.
+
+`/init` generates new `AGENTS.md` files in English. KarryCode leaves existing files, custom instructions, user messages and quoted code in their original language.
 
 ### Model configuration
 
@@ -217,7 +247,7 @@ On Windows, run:
 On Linux, run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.211201/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.sh | sh -s -- --uninstall
 ```
 
 Uninstalling keeps the encrypted profile for a later install.

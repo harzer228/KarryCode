@@ -42,6 +42,7 @@ mod project;
 mod project_tools;
 mod prompts;
 mod provider;
+mod provider_catalog;
 mod questions;
 mod runtime;
 mod sandbox;
@@ -286,6 +287,8 @@ struct Message {
     user_parts: Vec<draft::PreparedPart>,
     #[serde(skip)]
     op_key: Option<events::OpKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_failed: Option<bool>,
 }
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -729,6 +732,7 @@ mod tests {
         let (path, content) = init_document(project.path())?.expect("document");
         assert_eq!(path, project.path().join("AGENTS.md"));
         assert!(content.contains("# AGENTS.md"));
+        assert!(content.contains("## Working guidelines"));
         assert!(content.contains("cargo test --locked --workspace"));
         assert!(content.contains("`src/`"));
         fs::write(&path, &content)?;

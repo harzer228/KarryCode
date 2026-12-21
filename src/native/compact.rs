@@ -1,6 +1,6 @@
 use super::{
     InputLimitExceeded, Message, OutputSpaceExceeded, Provider, RequestPlan, WireCalls,
-    apply_reasoning, chat_error, constrain_request, parse_action, ui,
+    apply_reasoning, chat_error, constrain_request, parse_action, prompts, ui,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
@@ -27,8 +27,6 @@ const MAX_TAIL_TOKENS: u32 = 64_000;
 const ENTRY_BYTES: usize = 12 * 1024;
 const REQUEST_BYTES: usize = 16 * 1024;
 pub(super) const HISTORY_BYTES: usize = 512 * 1024;
-
-const INSTRUCTIONS: &str = super::prompts::COMPACTION;
 
 const SUMMARY_HEADER: &str = "Summary of the earlier part of this conversation. KarryCode replaced the older messages with this summary to free context. Continue the work from here.";
 
@@ -251,7 +249,7 @@ fn part_bytes(provider: &Provider) -> Result<usize> {
     let cap = provider
         .input_limit()
         .min(provider.context_limit().saturating_sub(reply));
-    let reserved = tokens(INSTRUCTIONS.len()) + (2 * SUMMARY_TOKENS).min(cap / 4) + 512;
+    let reserved = tokens(prompts::compaction().len()) + (2 * SUMMARY_TOKENS).min(cap / 4) + 512;
     // A quarter of the room absorbs JSON escaping and the estimate's error.
     let room = (u64::from(cap) * 3 / 4) as u32;
     let room = room.saturating_sub(reserved);
@@ -278,25 +276,27 @@ pub(super) fn summary_request(
     }
     text.push_str(&format!("<conversation>\n{part}\n</conversation>"));
     let user = json!({"role":"user","content":text});
+    let instructions = prompts::compaction();
     let (suffix, mut body) = if provider.responses() {
         (
             "responses",
-            json!({"model":provider.model,"instructions":INSTRUCTIONS,"input":[user],"stream":true,"store":false}),
+            json!({"model":provider.model,"instructions":instructions,"input":[user],"stream":true,"store":false}),
         )
     } else if provider.anthropic() {
         (
             "messages",
-            json!({"model":provider.model,"system":INSTRUCTIONS,"messages":[user],"stream":true}),
+            json!({"model":provider.model,"system":instructions,"messages":[user],"stream":true}),
         )
     } else {
         (
             "chat/completions",
-            json!({"model":provider.model,"messages":[{"role":"system","content":INSTRUCTIONS},user],"stream":true}),
+            json!({"model":provider.model,"messages":[{"role":"system","content":instructions},user],"stream":true}),
         )
     };
     apply_reasoning(provider, &mut body)?;
     let input_tokens = constrain_request(provider, &mut body)?;
     Ok(RequestPlan {
+        session_id: None,
         suffix,
         body,
         input_tokens,
@@ -1054,7 +1054,10 @@ mod tests {
                         )
                     }
                 };
-                assert!(system.as_str().unwrap().contains("unresolved failures"));
+                let system = system.as_str().unwrap();
+                assert!(system.contains(prompts::REASONING));
+                assert!(system.contains("in English for the next turn"));
+                assert!(system.contains("unresolved failures"));
                 let conversation = conversation.as_str().unwrap().to_owned();
                 assert!(conversation.contains("<conversation>"));
                 assert!(!conversation.contains("why a"));

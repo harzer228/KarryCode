@@ -427,10 +427,11 @@ impl Runtime {
         &mut self,
         key: OpKey,
         provider: Provider,
-        plan: RequestPlan,
+        mut plan: RequestPlan,
         pool_batch: Arc<PoolBatch>,
         tx: mpsc::Sender<Envelope>,
     ) -> Arc<AtomicBool> {
+        plan.session_id = Some(key.session);
         if !self.try_begin(key) {
             self.start(key);
         }

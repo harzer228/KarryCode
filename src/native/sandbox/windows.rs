@@ -205,36 +205,145 @@ fn quote(arg: &OsStr, line: &mut Vec<u16>) {
     line.push(b'"' as u16);
 }
 
-fn env_block(work: &Path, scratch: &Path, isolated_extension: bool) -> Vec<u16> {
-    let mut env = Vec::new();
-    for (key, value) in [
-        (
-            "LOCALAPPDATA",
-            if isolated_extension {
-                work.as_os_str().to_owned()
-            } else {
-                std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| {
-                    crate::platform::home()
-                        .join("AppData/Local")
-                        .into_os_string()
-                })
-            },
-        ),
-        (
-            "PATH",
-            if isolated_extension {
-                system_root().join("System32").into_os_string()
-            } else {
-                std::env::var_os("PATH").unwrap_or_default()
-            },
-        ),
+// Programs installed outside the project can be unreadable by the
+// AppContainer token. Make private, per-invocation copies of the requested
+// runtime only. No project dependencies, global npm modules or host ACLs.
+fn shell_runtimes(
+    scratch: &Path,
+    requested: &OsStr,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<Vec<PathBuf>> {
+    let names = requested.to_string_lossy();
+    let wants = |name| names.split_ascii_whitespace().any(|n| n == name);
+    let mut paths = Vec::new();
+    let regular =
+        |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !crate::safe_files::is_link(&m));
+    if (wants("node") || wants("npm"))
+        && let Ok(exe) = executable(&Command::new("node"))
+        && let Some(base) = exe.parent()
+        && regular(base)
+        && regular(&exe)
+        && std::fs::metadata(&exe)?.len() <= 256 * 1024 * 1024
+    {
+        let target = scratch.join("node");
+        std::fs::create_dir(&target)?;
+        std::io::copy(
+            &mut File::open(&exe)?,
+            &mut File::create_new(target.join("node.exe"))?,
+        )?;
+        let npm = base.join("node_modules/npm");
+        if wants("npm")
+            && regular(&base.join("node_modules"))
+            && regular(&npm)
+            && npm.join("bin/npm-cli.js").is_file()
+        {
+            copy_runtime(&npm, &target.join("npm"), cancel, deadline, false)?;
+            std::fs::write(
+                target.join("npm.cmd"),
+                "@\"%~dp0node.exe\" \"%~dp0npm\\bin\\npm-cli.js\" %*\r\n",
+            )?;
+        }
+        paths.push(target);
+    }
+    if wants("python")
+        && let Ok(exe) = executable(&Command::new("python"))
+        && let Some(base) = exe.parent()
+        && regular(base)
+        && regular(&exe)
+        && can_stage_runtime(&exe)
+    {
+        let target = scratch.join("python");
+        copy_runtime(base, &target, cancel, deadline, true)?;
+        if !target.join("python3.exe").exists() {
+            std::fs::hard_link(target.join("python.exe"), target.join("python3.exe"))?;
+        }
+        paths.push(target);
+    }
+    ensure!(
+        !cancel.load(Ordering::Relaxed) && Instant::now() < deadline,
+        tr!(
+            "Подготовка среды прервана",
+            "Runtime preparation interrupted"
+        )
+    );
+    Ok(paths)
+}
+
+fn shell_path(runtime_dirs: &[PathBuf]) -> OsString {
+    let system = system_root();
+    let mut paths = vec![
+        system.join("System32"),
+        system.clone(),
+        system.join("System32/WindowsPowerShell/v1.0"),
+    ];
+    paths.extend_from_slice(runtime_dirs);
+    for path in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
+        if path.is_absolute()
+            && path.is_dir()
+            && !paths.contains(&path)
+            && !path.as_os_str().to_string_lossy().contains(';')
+        {
+            paths.push(path);
+        }
+    }
+    std::env::join_paths(paths).unwrap_or_else(|_| system.join("System32").into_os_string())
+}
+
+fn env_block(
+    work: &Path,
+    scratch: &Path,
+    isolated_extension: bool,
+    drive: Option<&OsStr>,
+    runtime_dirs: &[PathBuf],
+) -> Vec<u16> {
+    let mut vars = vec![
+        ("POWERSHELL_TELEMETRY_OPTOUT", OsString::from("1")),
         ("PYTHONIOENCODING", OsString::from("utf-8")),
         ("SystemRoot", system_root().into_os_string()),
         ("TEMP", scratch.as_os_str().to_owned()),
         ("TMP", scratch.as_os_str().to_owned()),
         ("USERPROFILE", work.as_os_str().to_owned()),
         ("WINDIR", system_root().into_os_string()),
-    ] {
+    ];
+    if isolated_extension {
+        vars.push(("LOCALAPPDATA", work.as_os_str().to_owned()));
+        vars.push(("PATH", system_root().join("System32").into_os_string()));
+    } else {
+        vars.push((
+            "LOCALAPPDATA",
+            std::env::var_os("LOCALAPPDATA").unwrap_or_else(|| {
+                crate::platform::home()
+                    .join("AppData/Local")
+                    .into_os_string()
+            }),
+        ));
+        vars.push((
+            "ComSpec",
+            system_root().join("System32/cmd.exe").into_os_string(),
+        ));
+        vars.push(("PATH", shell_path(runtime_dirs)));
+        vars.push(("PATHEXT", OsString::from(".COM;.EXE;.BAT;.CMD")));
+        if let Some(letter) = drive {
+            vars.push(("KARRY_DRIVE", letter.to_owned()));
+            vars.push(("KARRY_STAGE", work.as_os_str().to_owned()));
+        }
+        if let Some(node) = runtime_dirs.iter().find(|dir| dir.ends_with("node")) {
+            // Node's realpath walk tries to list the volume root, which
+            // AppContainer denies. Staged runtime trees contain no symlinks.
+            vars.push((
+                "NODE_OPTIONS",
+                OsString::from("--preserve-symlinks --preserve-symlinks-main"),
+            ));
+            let cli = node.join("npm/bin/npm-cli.js");
+            if cli.is_file() {
+                vars.push(("KARRY_NPM_CLI", cli.into_os_string()));
+            }
+        }
+    }
+    vars.sort_unstable_by_key(|(name, _)| name.to_ascii_uppercase());
+    let mut env = Vec::new();
+    for (key, value) in vars {
         let mut entry = OsString::from(format!("{key}="));
         entry.push(value);
         env.extend(wide(&entry));
@@ -311,7 +420,17 @@ pub(super) fn probe_cancellable(
         relative,
         &runtime.join(exe.file_name().unwrap()),
         cancel,
-        left.min(5),
+        // The first .NET startup from the staged installation can be slow.
+        left.min(
+            if exe
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("pwsh.exe"))
+            {
+                20
+            } else {
+                5
+            },
+        ),
         extension,
         shared_profile,
     )
@@ -356,6 +475,12 @@ fn copy_runtime(
     minimal_python: bool,
 ) -> Result<()> {
     let mut directories = vec![(source.to_owned(), target.to_owned())];
+    // PowerShell 7 x64 ships the .NET runtime and can exceed 256 MiB.
+    let max_mib = if source.join("pwsh.runtimeconfig.json").is_file() {
+        320
+    } else {
+        256
+    };
     let mut total = 0u64;
     let mut count = 0;
     while let Some((folder, target)) = directories.pop() {
@@ -393,7 +518,7 @@ fn copy_runtime(
             } else if meta.is_file() {
                 total = total.saturating_add(meta.len());
                 ensure!(
-                    total <= 256 * 1024 * 1024,
+                    total <= max_mib * 1024 * 1024,
                     "Runtime installation is too large to stage"
                 );
                 // Give the copies the staging directory's permissions.
@@ -578,10 +703,34 @@ fn execute_inner(
         quote(arg, &mut line);
     }
     line.push(0);
-    let mut env = env_block(&work, &temp.join("tmp"), isolated_extension);
+    let drive = command
+        .get_envs()
+        .find_map(|(key, value)| if key == "KARRY_DRIVE" { value } else { None });
+    let scratch = temp.join("tmp");
+    let mut runtime_dirs = Vec::new();
+    if !isolated_extension
+        && let Some(names) = command
+            .get_envs()
+            .find_map(|(k, v)| if k == "KARRY_RUNTIMES" { v } else { None })
+    {
+        runtime_dirs = shell_runtimes(
+            &scratch,
+            names,
+            cancel,
+            Instant::now() + Duration::from_secs(60),
+        )?;
+    }
+    let mut env = env_block(&work, &scratch, isolated_extension, drive, &runtime_dirs);
     let (mut live, out, err) = match sink {
         Some(sink) => {
-            let (streams, out_write, err_write) = tasks::LiveStreams::create(sink)?;
+            let (mut streams, out_write, err_write) = tasks::LiveStreams::create(sink)?;
+            if drive.is_some()
+                && exe
+                    .file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("powershell.exe"))
+            {
+                streams.allow_oem_output();
+            }
             (Some(streams), out_write, err_write)
         }
         None => (None, tempfile::tempfile()?, tempfile::tempfile()?),

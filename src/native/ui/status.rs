@@ -171,6 +171,8 @@ impl Screen {
 
     pub(super) fn refresh_wait_line(&mut self) -> Result<()> {
         if !self.last_streaming
+            || self.status.is_some()
+            || self.panel_frame.is_some()
             || self.turn.is_none()
             || self.picker.open
             || matches!(self.pending_questions, Some((_, false)))
@@ -188,6 +190,12 @@ impl Screen {
         self.hints.phase = phase;
         self.frame_out.clear();
         queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        if let Some((x, y, width)) = self.activity_row
+            && self.selection.is_none()
+        {
+            let line = self.activity_line(width);
+            put_line(&mut self.frame_out, x, y, &line, width)?;
+        }
         let start = self.frame_out.len();
         self.hits.remove_row(self.layout.hints.y);
         self.draw_hints(true)?;

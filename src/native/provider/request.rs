@@ -8,6 +8,7 @@ use serde_json::{Value, json};
 
 #[derive(Debug)]
 pub(in crate::native) struct RequestPlan {
+    pub(in crate::native) session_id: Option<u128>,
     pub(in crate::native) suffix: &'static str,
     pub(in crate::native) body: Value,
     pub(in crate::native) input_tokens: u32,
@@ -437,6 +438,7 @@ pub(in crate::native) fn prepare_work_request_with_extensions(
     replay_tools(provider, &mut body, history, wire)?;
     let input_tokens = constrain_request(provider, &mut body)?;
     Ok(RequestPlan {
+        session_id: None,
         suffix,
         body,
         input_tokens,

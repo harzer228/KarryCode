@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.0-pre.221201
+
+- Added a searchable provider picker at first launch and in `/provider` with 52 connection presets, cloud setup prompts and optional model selection. Added Exa and Tavily to `/search`.
+- Added configurable MCP call approvals, cancellable MCP waits and immediate access to local menus during a turn.
+- Added a transient chat activity indicator and automatic scrolling for long Overview tasks. Collapsed command errors show the reason and keep full commands in Details.
+- Fixed Windows shell environment and staged project paths. Failed isolated commands report discarded changes. Isolated shells can stage Node.js and Python and decode legacy PowerShell output.
+- Added paged large-file reads, streaming search, ordered batch edits, clearer edit errors and HTML or SVG preview entry points.
+- Expanded English instructions for chat, coding, planning, diagnosis, Creator, subagents and headless tasks. The model is asked to reason only in English and use the user's preferred language for replies, questions and visible plans.
+- Updated compaction to request an English summary that records the reply language. Updated built-in skill guidance and the English `AGENTS.md` template for `/init`.
+- Fixed conflicting instructions in `/plan`. The model can draft and revise a plan there. Step status and evidence fields become available during execution.
+
 ## 1.0-pre.211201
 
 - Press Ctrl+F8 to stop Windows control from any app. F8 still works inside the terminal.

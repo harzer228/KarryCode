@@ -1431,7 +1431,7 @@ dependencies = [
 
 [[package]]
 name = "karrycode"
-version = "1.0.0-pre.211201"
+version = "1.0.0-pre.221201"
 dependencies = [
  "age",
  "anyhow",

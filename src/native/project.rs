@@ -72,14 +72,9 @@ pub fn search(
             .map_or_else(|| line.contains(pattern), |regex| regex.is_match(line))
     };
     let mut output = Vec::new();
+    let mut budget = SEARCH_BUDGET;
     if filter.is_some() && directory.is_file() {
-        let content = super::files::read_file(root, folder)?;
-        match_lines(
-            &mut output,
-            &folder.replace('\\', "/"),
-            &content,
-            &line_matches,
-        );
+        scan_text(root, folder, &line_matches, &mut output, &mut budget)?;
         return Ok(search_output(output));
     }
     let root = root.canonicalize()?;
@@ -88,7 +83,7 @@ pub fn search(
     'walk: while let Some(dir) = dirs.pop() {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
-            if visited == 2000 || output.len() >= 50 {
+            if visited == 2000 || output.len() >= 50 || budget == 0 {
                 output.push("[search truncated]".into());
                 break 'walk;
             }
@@ -99,7 +94,7 @@ pub fn search(
                 || name.starts_with('.')
                 || matches!(
                     name.as_ref(),
-                    "node_modules" | "target" | "dist" | "profile" | "auth.json"
+                    "node_modules" | "target" | "dist" | "vendor" | "profile" | "auth.json"
                 )
             {
                 continue;
@@ -127,9 +122,7 @@ pub fn search(
                 if !matching(glob) {
                     continue;
                 }
-                if let Ok(content) = super::files::read_file(&root, &rel) {
-                    match_lines(&mut output, &portable, &content, &line_matches);
-                }
+                let _ = scan_text(&root, &rel, &line_matches, &mut output, &mut budget);
             } else if matching(pattern) {
                 output.push(portable);
             }
@@ -138,27 +131,56 @@ pub fn search(
     Ok(search_output(output))
 }
 
-fn match_lines(
-    output: &mut Vec<String>,
-    path: &str,
-    content: &str,
+const SEARCH_BUDGET: u64 = 128 * 1024 * 1024;
+
+fn scan_text(
+    root: &Path,
+    rel: &str,
     matches: &impl Fn(&str) -> bool,
-) {
-    let remaining = 50usize.saturating_sub(output.len());
-    output.extend(
-        content
-            .lines()
-            .enumerate()
-            .filter(|(_, line)| matches(line))
-            .take(remaining)
-            .map(|(line, content)| {
-                format!(
-                    "{path}:{} {}",
-                    line + 1,
-                    content.chars().take(240).collect::<String>()
-                )
-            }),
-    );
+    output: &mut Vec<String>,
+    budget: &mut u64,
+) -> Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    let path = super::files::safe_path(root, rel)?;
+    super::files::check_not_credentials(&path)?;
+    let mut file = BufReader::new(fs::File::open(path)?);
+    let mut line = String::new();
+    let mut found = Vec::new();
+    let mut number = 0;
+    let portable = rel.replace('\\', "/");
+    loop {
+        line.clear();
+        let limit = (*budget).min(1024 * 1024);
+        let n = file.by_ref().take(limit).read_line(&mut line)? as u64;
+        *budget -= n;
+        if n == 0 {
+            break;
+        }
+        if n == limit && !line.ends_with('\n') && !file.fill_buf()?.is_empty() {
+            found.push(format!("{portable} [search truncated]"));
+            break;
+        }
+        ensure!(
+            !line.contains('\0'),
+            "{}",
+            tr!("Двоичный файл", "Binary file")
+        );
+        number += 1;
+        let text = line
+            .trim_end_matches(['\n', '\r'])
+            .trim_start_matches('\u{feff}');
+        if matches(text) {
+            found.push(format!(
+                "{portable}:{number} {}",
+                text.chars().take(240).collect::<String>()
+            ));
+            if output.len() + found.len() >= 50 {
+                break;
+            }
+        }
+    }
+    output.extend(found);
+    Ok(())
 }
 
 fn search_output(output: Vec<String>) -> String {

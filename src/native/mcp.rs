@@ -134,6 +134,7 @@ struct Running {
 /// Owns the configured servers for one agent session.
 #[derive(Default)]
 pub struct Hub {
+    grants: std::collections::BTreeSet<(u128, String, String)>,
     configs: Vec<ServerConfig>,
     approved: Vec<ServerConfig>,
     running: BTreeMap<String, Running>,
@@ -146,6 +147,7 @@ impl Hub {
     /// Project entries remain pending until explicitly approved.
     pub fn load(directory: &Path) -> Self {
         let mut hub = Self {
+            grants: Default::default(),
             configs: Vec::new(),
             approved: Vec::new(),
             running: BTreeMap::new(),
@@ -172,6 +174,7 @@ impl Hub {
 
     fn start(&mut self, directory: &Path) {
         self.running.clear();
+        self.grants.clear();
         self.statuses.clear();
         for (index, config) in self.configs.iter().enumerate() {
             let pending = self.pending(index).map(|_| index);
@@ -259,11 +262,31 @@ impl Hub {
             .collect()
     }
 
+    pub(super) fn needs_confirmation(
+        &self,
+        trust: bool,
+        mode: super::permissions::Mode,
+        key: &(u128, String, String),
+    ) -> bool {
+        use super::permissions::Mode;
+        !trust
+            && match mode {
+                Mode::Ask => true,
+                Mode::Auto => !self.grants.contains(key),
+                Mode::Full => false,
+            }
+    }
+
+    pub(super) fn grant(&mut self, key: (u128, String, String)) {
+        self.grants.insert(key);
+    }
+
     pub fn call(
         &mut self,
         server: &str,
         tool: &str,
         arguments: &Value,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(String, Option<super::provider::Visual>)> {
         let running = self.running.get_mut(server).with_context(|| {
             trf!(
@@ -281,7 +304,7 @@ impl Hub {
                 tool
             )
         );
-        running.client.call_tool(tool, arguments)
+        running.client.call_tool(tool, arguments, cancel)
     }
 
     pub fn summary(&self) -> String {
@@ -1143,6 +1166,25 @@ impl Client {
     }
 
     fn request(&mut self, method: &str, params: Value, timeout: u64) -> Result<Value> {
+        self.request_until(
+            method,
+            params,
+            timeout,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    }
+
+    fn request_until(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: u64,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<Value> {
+        use std::sync::atomic::Ordering;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(super::actions::TurnStopped.into());
+        }
         self.next_id += 1;
         let id = self.next_id;
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))?;
@@ -1160,7 +1202,17 @@ impl Client {
                     )
                 );
             }
-            match self.messages.recv_timeout(remaining) {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = self.notify(
+                    "notifications/cancelled",
+                    json!({"requestId":id,"reason":"User cancelled"}),
+                );
+                return Err(super::actions::TurnStopped.into());
+            }
+            match self
+                .messages
+                .recv_timeout(remaining.min(Duration::from_millis(50)))
+            {
                 Ok(message) => {
                     if message.get("method").is_some() && message.get("id").is_some() {
                         let _ = self.send(&json!({
@@ -1182,17 +1234,7 @@ impl Client {
                     }
                     return Ok(message.get("result").cloned().unwrap_or(Value::Null));
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    bail!(
-                        "{}",
-                        trf!(
-                            "MCP не ответил на {} за {} с",
-                            "MCP did not answer {} in {} s",
-                            method,
-                            timeout
-                        )
-                    );
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let log = self.stderr();
                     bail!(
@@ -1247,11 +1289,13 @@ impl Client {
         &mut self,
         name: &str,
         arguments: &Value,
+        cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<(String, Option<super::provider::Visual>)> {
-        let result = self.request(
+        let result = self.request_until(
             "tools/call",
             json!({"name": name, "arguments": arguments}),
             self.tool_timeout,
+            cancel,
         )?;
         let is_error = result["isError"].as_bool().unwrap_or(false);
         let mut text = content_text(&result);
@@ -1318,6 +1362,11 @@ struct ProcessTree(
     Child,
     #[cfg(windows)] windows_sys::Win32::Foundation::HANDLE,
 );
+
+// SAFETY: the job handle is owned exclusively by ProcessTree. It has no thread
+// affinity and is closed only by Drop after the scoped worker returns.
+#[cfg(windows)]
+unsafe impl Send for ProcessTree {}
 
 impl ProcessTree {
     fn spawn(mut command: Command) -> Result<Self> {
@@ -1407,6 +1456,7 @@ mod tests {
             pending,
         };
         let hub = Hub {
+            grants: Default::default(),
             configs: Vec::new(),
             approved: Vec::new(),
             running: BTreeMap::new(),
@@ -1474,6 +1524,7 @@ mod tests {
             .find(|config| config.project_path.is_some())
             .unwrap();
         let mut hub = Hub {
+            grants: Default::default(),
             configs: vec![config.clone()],
             approved: Vec::new(),
             running: BTreeMap::new(),
@@ -1618,4 +1669,19 @@ args = ['C:\Program Files\a b\x.exe', "two"]
         assert!(!text.contains("\"x\""));
         assert!(text.contains("<скрыто>"));
     }
+}
+
+#[test]
+fn mcp_consent_is_per_tool_and_chat() {
+    use super::permissions::Mode::*;
+    let mut hub = Hub::default();
+    let key = (42, "demo".to_owned(), "exec".to_owned());
+    assert!(hub.needs_confirmation(false, Auto, &key));
+    hub.grant(key.clone());
+    assert!(!hub.needs_confirmation(false, Auto, &key));
+    assert!(hub.needs_confirmation(false, Ask, &key));
+    assert!(hub.needs_confirmation(false, Auto, &(43, key.1.clone(), key.2.clone())));
+    assert!(hub.needs_confirmation(false, Auto, &(42, key.1.clone(), "other".to_owned())));
+    assert!(!hub.needs_confirmation(false, Full, &key));
+    assert!(!hub.needs_confirmation(true, Ask, &key));
 }
