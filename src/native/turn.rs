@@ -121,17 +121,71 @@ impl Agent<'_> {
         let mut stream_retries = resumed.as_ref().map_or(0, |bg| bg.stream_retries);
         let mut compacted_step = None;
         let mut succeeded = false;
+        self.plugins.active = !turn_provider.chat_only
+            && !mode.headless
+            && !mode.worker
+            && !mode.diagnose
+            && !mode.planning
+            && !self.recovery
+            && !self.state.settings.plugins.is_empty();
+        let server_tools = if self.plugins.active {
+            let init = self
+                .plugins
+                .prepare(
+                    self.root,
+                    directory,
+                    &self.state.settings.plugins,
+                    self.session_id,
+                    &mut self.screen,
+                )
+                .and_then(|tools| {
+                    if resumed.is_none()
+                        && let Some(prompt) = self.history.last()
+                        && prompt.role == "user"
+                        && !prompt.content.starts_with("Tool result")
+                    {
+                        self.plugins
+                            .hook("prompt", json!({"text":prompt.content}))?;
+                    }
+                    Ok(tools)
+                });
+            match init {
+                Ok(tools) => tools,
+                Err(error) => {
+                    chat_error(&mut self.history, "OpenCode", error);
+                    return Ok(TurnOutcome::Finished {
+                        settings_changed,
+                        succeeded: false,
+                    });
+                }
+            }
+        } else {
+            Vec::new()
+        };
         while step < MAX_TOOL_ROUNDS {
             let provider = turn_provider.clone();
-            let installed_tools = if provider.chat_only || self.state.settings.extensions.is_empty()
+            let mut installed_tools = if provider.chat_only
+                || self.state.settings.extensions.is_empty()
             {
                 Vec::new()
             } else {
                 extensions::Registry::load(self.root, directory, &self.state.settings.extensions)
                     .tools(mode)
             };
+            if let Some(duplicate) = server_tools
+                .iter()
+                .find(|t| installed_tools.iter().any(|native| native.name == t.name))
+            {
+                chat_error(
+                    &mut self.history,
+                    "OpenCode",
+                    anyhow::anyhow!("Duplicate tool name: {}", duplicate.name),
+                );
+                break;
+            }
+            installed_tools.extend(server_tools.iter().cloned());
             let progress = resumed.as_mut().and_then(|bg| bg.progress.take());
-            let extra = turn_context(
+            let mut extra = turn_context(
                 &self.skills,
                 &self.hub,
                 directory,
@@ -140,6 +194,15 @@ impl Agent<'_> {
                 mode,
                 &preferences,
             );
+            if self.plugins.active {
+                match self.plugins.hook("context", json!({})) {
+                    Ok(text) => extra.push_str(&text),
+                    Err(error) => {
+                        chat_error(&mut self.history, "OpenCode", error);
+                        break;
+                    }
+                }
+            }
             let (
                 input_tokens,
                 op_key,
@@ -179,6 +242,7 @@ impl Agent<'_> {
                         &mut self.history,
                         &mut self.wire,
                         compact::Trigger::Auto,
+                        &mut self.plugins,
                         |messages, wire| {
                             input_estimate(&prepare_work_request_with_extensions(
                                 &provider,
@@ -330,6 +394,30 @@ impl Agent<'_> {
                         {
                             switch_to = tabs::parse_control(&command);
                             break;
+                        }
+                        #[cfg(windows)]
+                        ui::StreamControl::Command(command)
+                            if command == desktop::PAUSE_COMMAND
+                                || (!self.recovery && command == "/computer") =>
+                        {
+                            if command == desktop::PAUSE_COMMAND {
+                                self.desktop_access.pause();
+                                self.screen.notice(tr!(
+                                    "Пауза. Возобновить через /computer.",
+                                    "Paused. Resume via /computer."
+                                ));
+                            } else if !self
+                                .desktop_access
+                                .menu(&mut self.screen, self.state.settings.desktop)?
+                            {
+                                needs_draw = true;
+                                continue;
+                            }
+                            self.desktop = None;
+                            self.desktop_owner = None;
+                            self.screen.desktop_active(false);
+                            self.images.clear();
+                            needs_draw = true;
                         }
                         #[cfg(windows)]
                         ui::StreamControl::Command(command) if command == desktop::STOP_COMMAND => {
@@ -685,6 +773,12 @@ impl Agent<'_> {
                         if !answer.raw_reasoning.is_empty() {
                             self.wire.insert(entry, answer);
                         }
+                        if let Err(error) = self
+                            .plugins
+                            .hook("event", json!({"type":"session.step.ended"}))
+                        {
+                            chat_error(&mut self.history, "OpenCode", error);
+                        }
                         succeeded = true;
                         break;
                     }
@@ -747,6 +841,13 @@ impl Agent<'_> {
                     "Шаг остановлен. /tasks — прогресс, /continue — продолжить.",
                     "Step stopped. Use /tasks for progress or /continue to resume."
                 ));
+                break;
+            }
+            if let Err(error) = self
+                .plugins
+                .hook("event", json!({"type":"session.step.ended"}))
+            {
+                chat_error(&mut self.history, "OpenCode", error);
                 break;
             }
             step += 1;

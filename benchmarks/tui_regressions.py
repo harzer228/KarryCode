@@ -35,8 +35,9 @@ class DelayedHandler(ScenarioHandler):
         srv = self.server
         if srv.block:
             srv.block = False
+            release = srv.release
             srv.received.set()
-            if not srv.release.wait(30):
+            if not release.wait(30):
                 self.send_error(504)
                 return
             if srv.client_exited:
@@ -122,7 +123,7 @@ class Regressions(unittest.TestCase):
             self.hold(name, "Reply to " + name)
             self.send("\x1b1")
             self.srv.release.set()
-            self.wait("✓ " + name)
+            self.wait(name + r" +✓ ×")
         self.restart()
         screen = self.send("/sessions\r", "Conversations")
         for marker in ["PlusMarker", "SlashMarker"]:
@@ -164,12 +165,29 @@ class Regressions(unittest.TestCase):
     def test_two_tabs_finish_in_reverse(self):
         self.new()
         self.hold("SlowSession", "SlowDone")
+        slow = self.srv.release
         self.new()
+        self.srv.release = threading.Event()
+        self.addCleanup(self.srv.release.set)
+        self.hold("FastSession", "FastDone")
         self.srv.scripted_replies = ["FastDone", "SlowDone"]
-        self.send("FastSession\r", "FastDone")
-        self.send("\x1b1")
+        frames = set()
+        positions = set()
+        for _ in range(12):
+            line = self.term.display().splitlines()[0]
+            marks = re.findall(r"([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) ×", line)
+            self.assertEqual(len(marks), 2, line)
+            positions.add(tuple(i for i, char in enumerate(line) if char == "×"))
+            frames.add(tuple(marks))
+            time.sleep(0.08)
+        self.assertEqual(len(positions), 1)
+        for column in zip(*frames):
+            self.assertGreaterEqual(len(set(column)), 3)
         self.srv.release.set()
-        self.wait("✓ SlowSession")
+        self.wait("FastDone")
+        self.send("\x1b1")
+        slow.set()
+        self.wait(r"SlowSession +✓ ×")
         self.restart()
         self.send("/sessions\r", "Conversations")
         for marker in ["SlowSession", "FastSession"]:
@@ -263,6 +281,28 @@ class Regressions(unittest.TestCase):
         self.assertIn("HoldDraft", self.term.display())
         self.assertEqual(len(self.srv.requests), 3)
 
+    def test_plain_greeting_has_no_tools_and_next_task_has_them(self):
+        self.srv.scripted_replies = ["GreetingDone", "TaskDone"]
+        self.send("Дарова!\r", "GreetingDone")
+        self.assertFalse(self.srv.requests[-1]["tools"])
+        self.send("Inspect the project\r", "TaskDone")
+        self.assertTrue(self.srv.requests[-1]["tools"])
+
+    def test_bad_path_and_directory_return_model_hints(self):
+        self.srv.native_round = [
+            ("read", {"path": "../outside.txt"}),
+            ("read", {"path": "."}),
+            ("read", {"path": ".", "offset": 0}),
+        ]
+        self.srv.scripted_replies = ["native_round", "ReadRecovered"]
+        screen = self.send("Check paths\r", "ReadRecovered")
+        results = [m["content"] for m in self.srv.observed_chats[-1] if m.get("role") == "tool"]
+        self.assertIn("relative project path", results[0])
+        self.assertIn("list", results[1])
+        self.assertIn("change approach", results[2])
+        self.assertNotIn("change approach", screen)
+        self.assertNotIn("change approach", self.send("\x1b[12~", "ReadRecovered"))
+
     def test_read(self):
         self.check_read(json.dumps({"action": "read", "path": "sample.txt"}))
 
@@ -283,10 +323,10 @@ class Regressions(unittest.TestCase):
         self.srv.scripted_replies.append("MixedDone")
         self.send("\x1b1")
         self.srv.release.set()
-        self.wait(r"\? Mixed")
+        self.wait(r"Mixed +\? ×")
         self.assertEqual(len(self.srv.requests), 1)
         self.send("\x1b2", "Which format")
-        self.send("\x1b1", r"\? Mixed")
+        self.send("\x1b1", r"Mixed +\? ×")
         self.send("\x1b2", "Which format")
         self.send("\r")
         self.send("\r", "MixedDone")
@@ -302,7 +342,7 @@ class Regressions(unittest.TestCase):
         self.send("\x1b1")
         self.send("DraftToKeep", "DraftToKeep")
         self.srv.release.set()
-        self.wait("✓ ReadFile")
+        self.wait(r"ReadFile +✓ ×")
         self.assertIn("DraftToKeep", self.wait("DraftToKeep"))
         self.assertEqual(len(self.srv.requests), 2)
         self.assertIn("alpha", self.srv.observed_chats[-1][-1]["content"])

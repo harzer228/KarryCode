@@ -1,4 +1,8 @@
+pub(super) const PAUSE_COMMAND: &str = "/__desktop_pause";
 pub(super) const STOP_COMMAND: &str = "/__desktop_stop";
+
+#[cfg(windows)]
+mod indicator;
 
 #[cfg(windows)]
 mod windows {
@@ -26,7 +30,6 @@ mod windows {
                 CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop,
                 UOI_NAME,
             },
-            SystemServices::{SS_CENTER, SS_CENTERIMAGE},
             Threading::{
                 OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
                 QueryFullProcessImageNameW,
@@ -45,6 +48,8 @@ mod windows {
     #[derive(Default)]
     pub struct Access {
         approved: bool,
+        browser: bool,
+        desktop: bool,
         denied: bool,
         stopped: bool,
         indicator: Option<Indicator>,
@@ -65,25 +70,146 @@ mod windows {
         }
 
         pub fn end_turn(&mut self) {
-            if let Some(indicator) = self.indicator.take() {
-                self.stopped |= indicator.stop.load(Ordering::Acquire);
+            if let Some(indicator) = self.indicator.take()
+                && indicator.stop.load(Ordering::Acquire)
+            {
+                self.stopped = true;
+                self.approved = false;
+                self.browser = false;
+                self.desktop = false;
             }
         }
 
         pub fn stop(&mut self) {
             self.stopped = true;
             self.approved = false;
+            self.browser = false;
+            self.desktop = false;
             self.end_turn();
         }
 
         pub fn reset_chat(&mut self) {
             self.end_turn();
             self.approved = false;
+            self.browser = false;
+            self.desktop = false;
             self.denied = false;
         }
 
         pub fn resume(&mut self) {
             *self = Self::default();
+        }
+
+        pub fn pause(&mut self) {
+            self.end_turn();
+            self.stopped = true;
+        }
+
+        pub fn unpause(&mut self) {
+            self.stopped = false;
+            self.denied = false;
+        }
+
+        pub fn browsers(&self) -> bool {
+            self.browser && !self.paused()
+        }
+
+        pub fn menu(
+            &mut self,
+            screen: &mut super::super::ui::Screen,
+            enabled: bool,
+        ) -> Result<bool> {
+            if self.paused() {
+                self.end_turn();
+            }
+            let yes = tr!("да", "yes");
+            let no = tr!("нет", "no");
+            let state = if !enabled {
+                tr!("Выкл. · /setting", "Off · /setting")
+            } else if self.paused() {
+                tr!("Пауза", "Paused")
+            } else {
+                tr!("Включено", "On")
+            };
+            let apps = if self.approved {
+                yes
+            } else if !self.needs_consent(screen.permission_mode()) {
+                "Full Access"
+            } else {
+                no
+            };
+            let options = [
+                if self.paused() {
+                    tr!("Возобновить", "Resume")
+                } else {
+                    tr!("Приостановить", "Pause")
+                }
+                .into(),
+                tr!("Остановить и отозвать доступ", "Stop and revoke access").into(),
+                trf!("Приложения · {apps}", "Applications · {apps}"),
+                trf!(
+                    "Личные браузеры · {}",
+                    "Personal browsers · {}",
+                    if self.browser { yes } else { no }
+                ),
+                trf!(
+                    "Весь рабочий стол · {}",
+                    "Entire desktop · {}",
+                    if self.desktop { yes } else { no }
+                ),
+            ];
+            match screen.choose(&format!("Computer Use · {state}"), &options)? {
+                Some(0) if self.paused() => self.unpause(),
+                Some(0) => self.pause(),
+                Some(1) => self.stop(),
+                Some(2) => self.approved = false,
+                Some(3) => self.browser = false,
+                Some(4) => self.desktop = false,
+                _ => return Ok(false),
+            }
+            self.end_turn();
+            Ok(true)
+        }
+
+        pub fn expanded(
+            &mut self,
+            screen: &mut super::super::ui::Screen,
+            browser: bool,
+            purpose: &str,
+        ) -> Result<()> {
+            let approved = if browser {
+                &mut self.browser
+            } else {
+                &mut self.desktop
+            };
+            if *approved {
+                return Ok(());
+            }
+            let reason = purpose.trim();
+            ensure!(
+                !reason.is_empty()
+                    && reason.chars().count() <= 300
+                    && !reason.chars().any(char::is_control),
+                "{}",
+                tr!(
+                    "Укажи цель доступа в reason (до 300 символов).",
+                    "Supply a reason for access (up to 300 characters)."
+                )
+            );
+            let title = if browser {
+                tr!(
+                    "Личные браузеры · доступ для чата",
+                    "Personal browsers · allow for chat"
+                )
+            } else {
+                tr!(
+                    "Весь рабочий стол · доступ для чата",
+                    "Entire desktop · allow for chat"
+                )
+            };
+            *approved = screen.review(title, reason)?;
+            ensure!(*approved, "{}", tr!("Доступ отклонён.", "Access denied."));
+            Ok(())
         }
 
         pub fn authorize(
@@ -102,17 +228,17 @@ mod windows {
             ensure!(
                 !self.paused(),
                 tr!(
-                    "Управление остановлено. Возобновить его можно в /setting.",
-                    "Desktop control is paused. Resume it in /setting."
+                    "Управление остановлено. Возобновить его можно в /computer.",
+                    "Desktop control is paused. Resume it in /computer."
                 )
             );
             unlocked_desktop()?;
             if self.needs_consent(mode) {
                 self.approved = screen.review(
-                    tr!("Разрешить доступ к рабочему столу?", "Allow desktop control?"),
+                    tr!("Разрешить доступ к приложениям?", "Allow application control?"),
                     tr!(
-                        "На текущий чат. Модель может получить названия окон, элементы интерфейса и снимки, затем выполнить ввод. Остановить можно клавишами Ctrl+Alt+Shift+F12.",
-                        "For this conversation. The model can receive window titles, controls and screenshots, then send input. Press Ctrl+Alt+Shift+F12 to stop."
+                        "На текущий чат. Модель может получить названия окон, элементы интерфейса и снимки, затем выполнить ввод. Остановить можно клавишами Ctrl+F8.",
+                        "For this conversation. The model can receive window titles, controls and screenshots, then send input. Press Ctrl+F8 to stop."
                     ),
                 )?;
                 self.denied = !self.approved;
@@ -135,6 +261,8 @@ mod windows {
     struct Indicator {
         stop: Arc<AtomicBool>,
         worker: Option<thread::JoinHandle<()>>,
+        #[cfg(test)]
+        handle: usize,
     }
 
     impl Indicator {
@@ -143,10 +271,15 @@ mod windows {
             let stop_requested = Arc::clone(&stop);
             let (send, receive) = mpsc::sync_channel(1);
             let worker = thread::spawn(move || {
+                let _dpi = DpiContext::physical_pixels();
+                let Some(area) = super::indicator::work_area() else {
+                    let _ = send.send(0);
+                    return;
+                };
                 let class: Vec<_> = "STATIC".encode_utf16().chain([0]).collect();
                 let title: Vec<_> = tr!(
-                    "KarryCode управляет ПК   •   Ctrl+Alt+Shift+F12 — стоп",
-                    "KarryCode desktop control   •   Ctrl+Alt+Shift+F12 to stop"
+                    "KarryCode управляет ПК   •   Ctrl+F8 — стоп",
+                    "KarryCode desktop control   •   Ctrl+F8 to stop"
                 )
                 .encode_utf16()
                 .chain([0])
@@ -160,11 +293,11 @@ mod windows {
                             | WS_EX_LAYERED,
                         class.as_ptr(),
                         title.as_ptr(),
-                        WS_POPUP | WS_BORDER | SS_CENTER | SS_CENTERIMAGE,
-                        12,
-                        12,
-                        490,
-                        30,
+                        WS_POPUP,
+                        area.left,
+                        area.top,
+                        1,
+                        1,
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         std::ptr::null_mut(),
@@ -172,30 +305,32 @@ mod windows {
                     )
                 };
                 if hwnd.is_null() {
-                    let _ = send.send(false);
+                    let _ = send.send(0);
                     return;
                 }
-                let registered = unsafe {
-                    SetLayeredWindowAttributes(hwnd, 0, 240, LWA_ALPHA) != 0
-                        && RegisterHotKey(
-                            hwnd,
-                            1,
-                            MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-                            u32::from(VK_F12),
-                        ) != 0
+                let Some(mut panel) = super::indicator::Panel::new(hwnd, area) else {
+                    unsafe {
+                        DestroyWindow(hwnd);
+                    }
+                    let _ = send.send(0);
+                    return;
                 };
+                let registered = panel.present(hwnd)
+                    && unsafe {
+                        RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_NOREPEAT, u32::from(VK_F8)) != 0
+                    };
                 if registered {
                     unsafe {
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                     }
-                    let _ = send.send(true);
+                    let _ = send.send(hwnd as usize);
                     let mut message = MSG::default();
                     while !stop_requested.load(Ordering::Acquire) {
                         while unsafe {
                             PeekMessageW(&mut message, std::ptr::null_mut(), 0, 0, PM_REMOVE)
                         } != 0
                         {
-                            if matches!(message.message, WM_HOTKEY | WM_QUIT) {
+                            if matches!(message.message, WM_HOTKEY | WM_CLOSE | WM_QUIT) {
                                 stop_requested.store(true, Ordering::Release);
                                 break;
                             }
@@ -204,24 +339,33 @@ mod windows {
                                 DispatchMessageW(&message);
                             }
                         }
+                        if !stop_requested.load(Ordering::Acquire) && !panel.present(hwnd) {
+                            stop_requested.store(true, Ordering::Release);
+                            break;
+                        }
                         thread::sleep(Duration::from_millis(15));
                     }
                     unsafe {
                         UnregisterHotKey(hwnd, 1);
                     }
                 } else {
-                    let _ = send.send(false);
+                    let _ = send.send(0);
                 }
                 unsafe {
                     DestroyWindow(hwnd);
                 }
             });
+            let handle = receive
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_default();
             let indicator = Self {
                 stop,
                 worker: Some(worker),
+                #[cfg(test)]
+                handle,
             };
             ensure!(
-                receive.recv_timeout(Duration::from_secs(2)) == Ok(true),
+                handle != 0,
                 tr!(
                     "Не удалось показать индикатор или зарегистрировать клавишу остановки.",
                     "Could not show the indicator or register the emergency stop shortcut."
@@ -320,6 +464,21 @@ mod windows {
             format!("{:x}-{}", self.handle, self.pid)
         }
 
+        pub fn private_browser(&self) -> bool {
+            let mut class = [0u16; 128];
+            let n = unsafe {
+                GetClassNameW(self.handle as HWND, class.as_mut_ptr(), class.len() as i32)
+            };
+            let class = String::from_utf16_lossy(&class[..n.max(0) as usize]);
+            browser_process(&self.process)
+                || class.starts_with("MozillaWindowClass")
+                || class.starts_with("Chrome_WidgetWin")
+                    && !matches!(
+                        self.process.to_ascii_lowercase().as_str(),
+                        "code.exe" | "slack.exe" | "discord.exe" | "teams.exe"
+                    )
+        }
+
         pub fn describe(&self) -> String {
             let title: String = self.title.chars().filter(|ch| !ch.is_control()).collect();
             format!(
@@ -329,6 +488,208 @@ mod windows {
                 self.pid
             )
         }
+    }
+
+    fn browser_process(process: &str) -> bool {
+        matches!(
+            process.to_ascii_lowercase().as_str(),
+            "" | "chrome.exe"
+                | "chromium.exe"
+                | "msedge.exe"
+                | "brave.exe"
+                | "firefox.exe"
+                | "opera.exe"
+                | "opera_gx.exe"
+                | "browser.exe"
+                | "vivaldi.exe"
+                | "iexplore.exe"
+                | "waterfox.exe"
+                | "librewolf.exe"
+                | "zen.exe"
+                | "arc.exe"
+                | "tor.exe"
+                | "floorp.exe"
+                | "msedgewebview2.exe"
+        )
+    }
+
+    fn observation_worker(script: &str, image: bool, stop: &AtomicBool) -> Result<String> {
+        running(stop)?;
+        let limit = if image { 4 * 1024 * 1024 } else { 512 * 1024 };
+        let executable = std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .context(tr!(
+                "Папка Windows недоступна",
+                "Windows directory is unavailable"
+            ))?
+            .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        use std::os::windows::process::CommandExt;
+        let mut command = Command::new(executable);
+        command
+            .creation_flags(0x08000000)
+            .args(["-NoProfile", "-NonInteractive", "-Command", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut process = crate::native::tasks::ProcessTree::spawn(command)?;
+        let output = process
+            .child_mut()
+            .stdout
+            .take()
+            .context(tr!("Нет вывода наблюдения", "Missing observation output"))?;
+        let reader = thread::spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            output.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            running(stop)?;
+            if let Some(status) = process.child_mut().try_wait()? {
+                break status;
+            }
+            ensure!(
+                Instant::now() < deadline,
+                tr!(
+                    "Время ожидания наблюдения истекло",
+                    "Window observation timed out"
+                )
+            );
+            thread::sleep(Duration::from_millis(35));
+        };
+        ensure!(
+            status.success(),
+            tr!(
+                "Не удалось прочитать выбранное окно",
+                "Could not read the selected window"
+            )
+        );
+        let bytes = reader.join().map_err(|_| {
+            anyhow::anyhow!(tr!(
+                "Наблюдение за окном остановлено",
+                "Window observation stopped"
+            ))
+        })??;
+        let text = String::from_utf8_lossy(&bytes);
+        ensure!(
+            text.len() <= limit && !text.trim().is_empty(),
+            tr!(
+                "Наблюдение пустое или слишком большое",
+                "Window observation is empty or too large"
+            )
+        );
+
+        running(stop)?;
+        Ok(text.trim().to_owned())
+    }
+
+    fn monitor_rects() -> Vec<[i32; 4]> {
+        use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+        unsafe extern "system" fn collect_monitor(
+            _: HMONITOR,
+            _: HDC,
+            rect: *mut RECT,
+            user: LPARAM,
+        ) -> i32 {
+            let r = unsafe { &*rect };
+            unsafe { &mut *(user as *mut Vec<[i32; 4]>) }.push([r.left, r.top, r.right, r.bottom]);
+            1
+        }
+        let mut monitors = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                Some(collect_monitor),
+                std::ptr::from_mut(&mut monitors) as LPARAM,
+            );
+        }
+        monitors
+    }
+
+    pub fn overview(
+        browsers: bool,
+        vision: bool,
+        stop: &AtomicBool,
+    ) -> Result<(String, Option<String>)> {
+        let _dpi = DpiContext::physical_pixels();
+        let bounds = unsafe {
+            [
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN),
+            ]
+        };
+        compose_overview(list(), bounds, browsers, vision, stop)
+    }
+
+    // Only the handles of approved windows reach PrintWindow. Never capture the
+    // raw desktop and try to obscure browser pixels after the fact.
+    fn compose_overview(
+        candidates: Vec<Window>,
+        bounds: [i32; 4],
+        browsers: bool,
+        vision: bool,
+        stop: &AtomicBool,
+    ) -> Result<(String, Option<String>)> {
+        running(stop)?;
+        let [left, top, width, height] = bounds;
+        ensure!(width > 0 && height > 0, "Invalid virtual screen bounds");
+        let foreground = unsafe { GetForegroundWindow() } as usize;
+        let mut windows = Vec::new();
+        let mut layers = Vec::new();
+        for window in candidates {
+            let mut r = RECT::default();
+            let hwnd = window.handle as HWND;
+            if unsafe { IsIconic(hwnd) } != 0
+                || unsafe { GetWindowRect(hwnd, &mut r) } == 0
+                || r.right <= left
+                || r.bottom <= top
+                || r.left >= left.saturating_add(width)
+                || r.top >= top.saturating_add(height)
+            {
+                continue;
+            }
+            let hidden = !browsers && window.private_browser();
+            let (handle, pid) = if hidden {
+                (0, 0)
+            } else {
+                if Session::new(window.clone()).hwnd().is_err() {
+                    continue;
+                }
+                windows.push(serde_json::json!({
+                    "window": window.describe(), "rect": [r.left,r.top,r.right,r.bottom],
+                    "focused": foreground == window.handle
+                }));
+                (window.handle, window.pid)
+            };
+            // Only numeric fields enter the child process. Zero denotes a mask.
+            layers.push(format!(
+                "@({handle},{pid},{},{},{},{})",
+                r.left, r.top, r.right, r.bottom
+            ));
+        }
+        let text = serde_json::json!({
+            "virtual_screen_xywh": bounds, "monitors_ltrb": monitor_rects(), "windows": windows
+        })
+        .to_string();
+        let image = if vision {
+            layers.reverse();
+            let layers = layers
+                .into_iter()
+                .map(|layer| format!(",{layer}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            let script = format!(
+                "$ErrorActionPreference='Stop'; $layers=@({layers}); $originX={left}; $originY={top}; $width={width}; $height={height}; {SNAP_API} {OVERVIEW}"
+            );
+            Some(observation_worker(&script, true, stop)?)
+        } else {
+            None
+        };
+        running(stop)?;
+        Ok((text, image))
     }
 
     pub fn find(id: &str) -> Option<Window> {
@@ -452,19 +813,30 @@ mod windows {
                 observed: None,
             }
         }
-        fn hwnd(&self) -> Result<(HWND, RECT)> {
+        fn verified_handle(&self) -> Result<HWND> {
             let hwnd = self.window.handle as HWND;
             let mut current_pid = 0;
-            let mut rect = RECT::default();
             unsafe {
                 GetWindowThreadProcessId(hwnd, &mut current_pid);
             }
             ensure!(
                 current_pid == self.window.pid
                     && regular_process(current_pid)
-                    && unsafe { IsWindowVisible(hwnd) } != 0
-                    && unsafe { IsIconic(hwnd) } == 0
-                    && unsafe { GetWindowRect(hwnd, &mut rect) } != 0,
+                    && process_name(current_pid).eq_ignore_ascii_case(&self.window.process)
+                    && unsafe { IsWindowVisible(hwnd) } != 0,
+                "{}",
+                tr!(
+                    "Окно закрыто или сменился процесс.",
+                    "Window closed or process changed."
+                )
+            );
+            Ok(hwnd)
+        }
+        fn hwnd(&self) -> Result<(HWND, RECT)> {
+            let hwnd = self.verified_handle()?;
+            let mut rect = RECT::default();
+            ensure!(
+                unsafe { IsIconic(hwnd) } == 0 && unsafe { GetWindowRect(hwnd, &mut rect) } != 0,
                 tr!(
                     "Выбранное окно больше не видно",
                     "Selected window is no longer visible"
@@ -472,6 +844,45 @@ mod windows {
             );
             Ok((hwnd, rect))
         }
+        pub fn focus(&mut self, stop: &AtomicBool) -> Result<()> {
+            running(stop)?;
+            let hwnd = self.verified_handle()?;
+            self.observed = None;
+            if unsafe { IsIconic(hwnd) } != 0 {
+                unsafe {
+                    ShowWindowAsync(hwnd, SW_RESTORE);
+                }
+                let deadline = Instant::now() + Duration::from_secs(1);
+                while unsafe { IsIconic(hwnd) } != 0 && Instant::now() < deadline {
+                    running(stop)?;
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+            self.hwnd()?;
+            running(stop)?;
+            if unsafe { GetForegroundWindow() } != hwnd {
+                unsafe {
+                    SetForegroundWindow(hwnd);
+                }
+                // A different input queue can process activation asynchronously.
+                let deadline = Instant::now() + Duration::from_millis(450);
+                while unsafe { GetForegroundWindow() } != hwnd && Instant::now() < deadline {
+                    running(stop)?;
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+            running(stop)?;
+            ensure!(
+                unsafe { GetForegroundWindow() } == hwnd && self.hwnd()?.0 == hwnd,
+                "{}",
+                tr!(
+                    "Windows не передала фокус. Выбери окно и повтори наблюдение.",
+                    "Windows refused focus. Select the window and observe again."
+                )
+            );
+            Ok(())
+        }
+
         pub fn observe(
             &mut self,
             screenshot: bool,
@@ -480,85 +891,37 @@ mod windows {
             running(stop)?;
             let _dpi = DpiContext::physical_pixels();
             self.observed = None;
-            let (_, rect) = self.hwnd()?;
-            let foreground = unsafe { GetForegroundWindow() } as usize;
-            let expression = if screenshot { CAPTURE } else { UIA };
+            let expression = if screenshot {
+                format!("$expectedPid={}; {SNAP_API} {CAPTURE}", self.window.pid)
+            } else {
+                UIA.to_owned()
+            };
             let script = format!(
                 "$h=[IntPtr]::new([int64]{}); $ErrorActionPreference='Stop'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; {expression}",
                 self.window.handle
             );
-            let executable = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .context(tr!(
-                    "Папка Windows недоступна",
-                    "Windows directory is unavailable"
-                ))?
-                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-            use std::os::windows::process::CommandExt;
-            let mut command = Command::new(executable);
-            command
-                .creation_flags(0x08000000)
-                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut process = crate::native::tasks::ProcessTree::spawn(command)?;
-            let output = process
-                .child_mut()
-                .stdout
-                .take()
-                .context(tr!("Нет вывода наблюдения", "Missing observation output"))?;
-            let reader = thread::spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut bytes = Vec::new();
-                output.take(512 * 1024 + 1).read_to_end(&mut bytes)?;
-                Ok(bytes)
-            });
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let status = loop {
+            let mut retried = false;
+            let (rect, foreground, text) = loop {
+                let (_, rect) = self.hwnd()?;
+                let foreground = unsafe { GetForegroundWindow() } as usize;
+                let text = observation_worker(&script, screenshot, stop)?;
+                let (_, current_rect) = self.hwnd()?;
                 running(stop)?;
-                if let Some(status) = process.child_mut().try_wait()? {
-                    break status;
+                if same_rect(rect, current_rect)
+                    && foreground == unsafe { GetForegroundWindow() } as usize
+                {
+                    break (rect, foreground, text);
                 }
                 ensure!(
-                    Instant::now() < deadline,
+                    !retried,
+                    "{}",
                     tr!(
-                        "Время ожидания наблюдения истекло",
-                        "Window observation timed out"
+                        "Окно или фокус изменились. Повтори наблюдение.",
+                        "The window or focus changed. Observe again."
                     )
                 );
-                thread::sleep(Duration::from_millis(35));
+                retried = true;
             };
-            ensure!(
-                status.success(),
-                tr!(
-                    "Не удалось прочитать выбранное окно",
-                    "Could not read the selected window"
-                )
-            );
-            let bytes = reader.join().map_err(|_| {
-                anyhow::anyhow!(tr!(
-                    "Наблюдение за окном остановлено",
-                    "Window observation stopped"
-                ))
-            })??;
-            let text = String::from_utf8_lossy(&bytes);
-            ensure!(
-                text.len() <= 512 * 1024 && !text.trim().is_empty(),
-                tr!(
-                    "Наблюдение пустое или слишком большое",
-                    "Window observation is empty or too large"
-                )
-            );
-            let (_, current_rect) = self.hwnd()?;
-            ensure!(
-                same_rect(rect, current_rect)
-                    && foreground == unsafe { GetForegroundWindow() } as usize,
-                tr!(
-                    "Окно или фокус изменились. Повтори наблюдение.",
-                    "The window or focus changed. Observe again."
-                )
-            );
-            running(stop)?;
             let tree = if screenshot {
                 Vec::new()
             } else {
@@ -573,9 +936,10 @@ mod windows {
                 tree,
             });
             let caption = trf!(
-                "Окно: {} · наблюдение {id}",
-                "Window: {} · observation {id}",
-                self.window.describe()
+                "Окно: {} · наблюдение {id} · фокус: {}",
+                "Window: {} · observation {id} · focused: {}",
+                self.window.describe(),
+                foreground == self.window.handle
             );
             if screenshot {
                 Ok((
@@ -606,33 +970,39 @@ mod windows {
             ))?;
             let focused = unsafe { GetForegroundWindow() } as usize;
             ensure!(
-                args["observation"].as_u64() == Some(observation.id)
-                    && args["window"]
-                        .as_str()
-                        .is_none_or(|id| id == self.window.id())
-                    && observation.captured.elapsed() <= Duration::from_secs(90)
-                    && same_rect(observation.rect, rect)
-                    && focused == observation.foreground,
-                tr!(
-                    "Наблюдение устарело. Прочитай окно заново.",
-                    "The observation is stale. Observe the window again."
-                )
+                args["window"]
+                    .as_str()
+                    .is_some_and(|id| id == self.window.id()),
+                "{}",
+                tr!("Указано другое окно.", "Window ID mismatch.")
             );
-            if focused != hwnd as usize {
-                unsafe {
-                    SetForegroundWindow(hwnd);
-                }
+            if args["observation"].as_u64() != Some(observation.id)
+                || observation.captured.elapsed() > Duration::from_secs(90)
+                || !same_rect(observation.rect, rect)
+                || focused != observation.foreground
+            {
+                // A stale request must never be replayed. Return fresh coordinates
+                // for a separate decision even if the target has moved.
+                let (fresh, _) = self.observe(false, stop)?;
+                bail!(
+                    "{}",
+                    trf!(
+                        "Наблюдение устарело. Ввод отменён. Проверь новое состояние.\n{fresh}",
+                        "Stale observation. Input canceled. Review the refreshed state.\n{fresh}"
+                    )
+                );
             }
             ensure!(
-                unsafe { GetForegroundWindow() } == hwnd,
+                focused == hwnd as usize,
+                "{}",
                 tr!(
-                    "Windows не разрешила переключить фокус. Открой окно и повтори наблюдение.",
-                    "Windows did not allow focusing the target. Bring the window forward and observe again."
+                    "Сначала переключи фокус через computer_observe с operation=focus, затем проверь новое наблюдение.",
+                    "Use computer_observe with operation=focus first, then verify the new observation."
                 )
             );
             let action = args["operation"].as_str().unwrap_or("");
             let events = match action {
-                "click" | "scroll" | "drag" => {
+                "click" | "double_click" | "right_click" | "scroll" | "drag" => {
                     let coords = if let Some(element) = args["element"].as_u64() {
                         let node = observation
                             .tree
@@ -663,6 +1033,18 @@ mod windows {
                     let start = checked_point(hwnd, rect, coords)?;
                     let mut events = vec![absolute_mouse(start)];
                     match action {
+                        "double_click" => {
+                            for _ in 0..2 {
+                                events.extend([
+                                    mouse(MOUSEEVENTF_LEFTDOWN, 0),
+                                    mouse(MOUSEEVENTF_LEFTUP, 0),
+                                ]);
+                            }
+                        }
+                        "right_click" => events.extend([
+                            mouse(MOUSEEVENTF_RIGHTDOWN, 0),
+                            mouse(MOUSEEVENTF_RIGHTUP, 0),
+                        ]),
                         "click" => events
                             .extend([mouse(MOUSEEVENTF_LEFTDOWN, 0), mouse(MOUSEEVENTF_LEFTUP, 0)]),
                         "drag" => {
@@ -724,6 +1106,12 @@ mod windows {
                             "Down" => VK_DOWN,
                             "Left" => VK_LEFT,
                             "Right" => VK_RIGHT,
+                            "Home" => VK_HOME,
+                            "End" => VK_END,
+                            "Backspace" => VK_BACK,
+                            "Delete" => VK_DELETE,
+                            "PageUp" => VK_PRIOR,
+                            "PageDown" => VK_NEXT,
                             "Space" => VK_SPACE,
                             one if one.len() == 1 && one.as_bytes()[0].is_ascii_alphanumeric() => {
                                 u16::from(one.as_bytes()[0].to_ascii_uppercase())
@@ -749,8 +1137,12 @@ mod windows {
                 )),
             };
             ensure!(
-                unsafe { GetForegroundWindow() } == hwnd,
-                "Selected window is no longer active"
+                unsafe { GetForegroundWindow() } == hwnd && same_rect(rect, self.hwnd()?.1),
+                "{}",
+                tr!(
+                    "Окно переместилось или потеряло фокус.",
+                    "Selected window moved or lost focus"
+                )
             );
             running(stop)?;
             unlocked_desktop()?;
@@ -768,7 +1160,11 @@ mod windows {
                     .filter(|event| unsafe {
                         match event.r#type {
                             INPUT_KEYBOARD => event.Anonymous.ki.dwFlags & KEYEVENTF_KEYUP != 0,
-                            INPUT_MOUSE => event.Anonymous.mi.dwFlags & MOUSEEVENTF_LEFTUP != 0,
+                            INPUT_MOUSE => {
+                                event.Anonymous.mi.dwFlags
+                                    & (MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTUP)
+                                    != 0
+                            }
                             _ => false,
                         }
                     })
@@ -897,15 +1293,51 @@ $queue.Enqueue($element); while($queue.Count -gt 0 -and $count -lt 80) {
   while($child -and $queue.Count -lt 120) { $queue.Enqueue($child); $child=$walker.GetNextSibling($child) }
 }
 ConvertTo-Json -Compress -InputObject @($items.ToArray())"#;
-    const CAPTURE: &str = r#"Add-Type -AssemblyName System.Drawing;
+    const SNAP_API: &str = r#"Add-Type -AssemblyName System.Drawing;
 Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices;
 public static class Snap {
 [StructLayout(LayoutKind.Sequential)] public struct R { public int Left, Top, Right, Bottom; }
 [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
 [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
 [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
+[DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+public static bool Owned(IntPtr h, uint expected) {
+    uint pid;
+    return GetWindowThreadProcessId(h, out pid) != 0 && pid == expected;
+}
 }';
-$null=[Snap]::SetThreadDpiAwarenessContext([IntPtr]::new(-4));
+$null=[Snap]::SetThreadDpiAwarenessContext([IntPtr]::new(-4));"#;
+
+    const OVERVIEW: &str = r#"
+$scale=[Math]::Min(1.0, [Math]::Min(1920.0/$width, 1080.0/$height))
+$canvas=[Drawing.Bitmap]::new([int][Math]::Ceiling($width*$scale), [int][Math]::Ceiling($height*$scale))
+$view=[Drawing.Graphics]::FromImage($canvas)
+$view.Clear([Drawing.Color]::FromArgb(26,32,42))
+foreach ($layer in $layers) {
+    $h=[IntPtr]::new([int64]$layer[0]); $expected=[uint32]$layer[1]
+    $x=$layer[2]; $y=$layer[3]; $w=$layer[4]-$x; $t=$layer[5]-$y
+    if ($w -lt 1 -or $t -lt 1) { continue }
+    $rect=[Drawing.Rectangle]::new([int](($x-$originX)*$scale), [int](($y-$originY)*$scale), [int][Math]::Ceiling($w*$scale), [int][Math]::Ceiling($t*$scale))
+    $view.FillRectangle([Drawing.Brushes]::DimGray,$rect)
+    if ($expected -eq 0 -or ([long]$w*$t) -gt 16777216 -or -not [Snap]::Owned($h,$expected)) { continue }
+    $r=New-Object 'Snap+R'
+    if (-not [Snap]::GetWindowRect($h,[ref]$r) -or $r.Left -ne $x -or $r.Top -ne $y -or $r.Right -ne $layer[4] -or $r.Bottom -ne $layer[5]) { continue }
+    $frame=[Drawing.Bitmap]::new($w,$t)
+    try {
+        $g=[Drawing.Graphics]::FromImage($frame)
+        $dc=$g.GetHdc()
+        try { $ok=[Snap]::PrintWindow($h,$dc,2) } finally { $g.ReleaseHdc($dc); $g.Dispose() }
+        if ($ok -and [Snap]::Owned($h,$expected)) { $view.DrawImage($frame,$rect) }
+    } finally { $frame.Dispose() }
+}
+$view.Dispose()
+$stream=New-Object IO.MemoryStream
+$canvas.Save($stream,[Drawing.Imaging.ImageFormat]::Jpeg)
+[Convert]::ToBase64String($stream.ToArray())
+$stream.Dispose(); $canvas.Dispose()"#;
+
+    const CAPTURE: &str = r#"
+if (-not [Snap]::Owned($h,$expectedPid)) { throw 'Window changed' };
 $r=New-Object 'Snap+R'; if (-not [Snap]::GetWindowRect($h,[ref]$r)) { throw 'Window closed' };
 $w=$r.Right-$r.Left; $height=$r.Bottom-$r.Top;
 if ($w -lt 1 -or $height -lt 1 -or $w -gt 4000 -or $height -gt 2400) { throw 'Window too large' };
@@ -916,6 +1348,27 @@ $stream=New-Object IO.MemoryStream; $bitmap.Save($stream,[Drawing.Imaging.ImageF
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn browser_consent_is_separate_and_revocable() {
+            assert!(browser_process("CHROME.EXE"));
+            assert!(browser_process("browser.exe"));
+            assert!(!browser_process("notepad.exe"));
+            let mut access = Access {
+                approved: true,
+                desktop: true,
+                ..Default::default()
+            };
+            assert!(!access.browsers());
+            access.browser = true;
+            access.pause();
+            assert!(!access.browsers());
+            access.unpause();
+            assert!(access.browsers());
+            access.stop();
+            access.unpause();
+            assert!(!access.browsers() && !access.desktop && !access.approved);
+        }
 
         #[test]
         fn desktop_consent_applies_to_one_chat_and_stop_needs_user_resume() {
@@ -933,6 +1386,249 @@ $stream=New-Object IO.MemoryStream; $bitmap.Save($stream,[Drawing.Imaging.ImageF
             assert!(access.paused());
             access.resume();
             assert!(!access.paused());
+        }
+
+        #[test]
+        #[ignore = "uses input only in two disposable test windows on an interactive desktop"]
+        fn controls_two_synthetic_windows() -> Result<()> {
+            let _dpi = DpiContext::physical_pixels();
+            let (send, receive) = mpsc::channel();
+            let fixture = thread::spawn(move || {
+                let _dpi = DpiContext::physical_pixels();
+                let mut handles = [0usize; 2];
+                for (i, slot) in handles.iter_mut().enumerate() {
+                    let title = format!("KarryCode fixture {i}\0")
+                        .encode_utf16()
+                        .collect::<Vec<_>>();
+                    let hwnd = unsafe {
+                        CreateWindowExW(
+                            WS_EX_TOPMOST,
+                            windows_sys::w!("EDIT"),
+                            title.as_ptr(),
+                            WS_OVERLAPPEDWINDOW | ES_MULTILINE as u32,
+                            60 + i as i32 * 390,
+                            90,
+                            360,
+                            180,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null(),
+                        )
+                    };
+                    if hwnd.is_null() {
+                        return;
+                    }
+                    *slot = hwnd as usize;
+                    unsafe {
+                        ShowWindow(hwnd, SW_SHOW);
+                    }
+                }
+                if send.send(handles).is_err() {
+                    return;
+                }
+                let mut message = MSG::default();
+                while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
+                    unsafe {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                    if handles.iter().all(|h| unsafe { IsWindow(*h as HWND) } == 0) {
+                        break;
+                    }
+                }
+            });
+            let handles = receive.recv_timeout(Duration::from_secs(3))?;
+            let mut cursor = POINT::default();
+            let restore_cursor = unsafe { GetCursorPos(&mut cursor) } != 0;
+            let result = (|| -> Result<()> {
+                use base64::Engine;
+                let [a, b] = [0, 1].map(|i| Window {
+                    handle: handles[i],
+                    pid: std::process::id(),
+                    process: process_name(std::process::id()),
+                    title: format!("KarryCode fixture {i}"),
+                });
+                let indicator = Indicator::start()?;
+                let stop = &indicator.stop;
+                let mut editor = Session::new(a.clone());
+                let mut other = Session::new(b.clone());
+                // Simulate selecting the fixture before asking it to switch windows.
+                // Never send a click to a different process or an obscured target.
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    let (hwnd, rect) = other.hwnd()?;
+                    if checked_point(hwnd, rect, (60, 80)).is_ok() {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(40));
+                }
+                if !handles.contains(&(unsafe { GetForegroundWindow() } as usize)) {
+                    let (hwnd, rect) = other.hwnd()?;
+                    let target =
+                        checked_point(hwnd, rect, (60, 80)).context("Select second test window")?;
+                    let select = [
+                        absolute_mouse(target),
+                        mouse(MOUSEEVENTF_LEFTDOWN, 0),
+                        mouse(MOUSEEVENTF_LEFTUP, 0),
+                    ];
+                    ensure!(
+                        unsafe { SendInput(3, select.as_ptr(), size_of::<INPUT>() as i32) } == 3,
+                        "Could not select fixture"
+                    );
+                    thread::sleep(Duration::from_millis(120));
+                }
+                editor.focus(stop).context("Activate first test window")?;
+                let (before, _) = editor
+                    .observe(false, stop)
+                    .context("Inspect first fixture")?;
+                ensure!(before.contains("fixture 0"), "Missing first fixture");
+                let old = editor.observed.as_ref().unwrap().id;
+                other.focus(stop)?;
+                let stale = serde_json::json!({"window":a.id(),"operation":"type","text":"STALE","observation":old});
+                ensure!(
+                    editor.input(&stale, stop).is_err(),
+                    "Focus change did not invalidate input"
+                );
+                let mut hidden = b.clone();
+                hidden.process = "chrome.exe".into();
+                let (metadata, image) =
+                    compose_overview(vec![a.clone(), hidden], [0, 0, 850, 320], false, true, stop)?;
+                ensure!(
+                    metadata.contains("fixture 0") && !metadata.contains("fixture 1"),
+                    "A protected title leaked"
+                );
+                let jpeg = base64::engine::general_purpose::STANDARD
+                    .decode(image.context("Missing composite")?)?;
+                let rgb = image::load_from_memory(&jpeg)?.to_rgb8();
+                ensure!(rgb.dimensions() == (850, 320), "Wrong desktop image size");
+                ensure!(
+                    rgb.get_pixel(680, 205)
+                        .0
+                        .iter()
+                        .all(|v| (100..=110).contains(v)),
+                    "Protected area is not masked"
+                );
+                ensure!(
+                    rgb.get_pixel(240, 205)
+                        .0
+                        .iter()
+                        .any(|v| !(100..=110).contains(v)),
+                    "Approved area was not drawn"
+                );
+                editor.focus(stop)?;
+                editor
+                    .observe(false, stop)
+                    .context("Before moving fixture")?;
+                let old = editor.observed.as_ref().unwrap().id;
+                ensure!(
+                    unsafe {
+                        SetWindowPos(
+                            handles[0] as HWND,
+                            std::ptr::null_mut(),
+                            65,
+                            95,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER,
+                        )
+                    } != 0,
+                    "Failed moving fixture"
+                );
+                ensure!(editor.input(&serde_json::json!({"observation":old,"window":a.id(),"operation":"type","text":"STALE"}),stop).is_err(),"Moved window accepted stale input");
+                let perform = |session: &mut Session, mut args: Value| -> Result<()> {
+                    session
+                        .observe(false, stop)
+                        .with_context(|| format!("Observe for {}", args["operation"]))?;
+                    args["observation"] = serde_json::json!(session.observed.as_ref().unwrap().id);
+                    args["window"] = serde_json::json!(session.window.id());
+                    session
+                        .input(&args, stop)
+                        .with_context(|| format!("Fixture input {}", args["operation"]))?;
+                    thread::sleep(Duration::from_millis(100));
+                    Ok(())
+                };
+                perform(
+                    &mut editor,
+                    serde_json::json!({"operation":"key","key":"Ctrl+A"}),
+                )?;
+                perform(
+                    &mut editor,
+                    serde_json::json!({"operation":"type","text":"Проверка 123"}),
+                )?;
+                let mut text = [0u16; 64];
+                let n = unsafe { GetWindowTextW(handles[0] as HWND, text.as_mut_ptr(), 64) };
+                ensure!(
+                    String::from_utf16_lossy(&text[..n as usize]).contains("Проверка 123"),
+                    "Text did not reach the active edit control (length {n})"
+                );
+                perform(
+                    &mut editor,
+                    serde_json::json!({"operation":"double_click","x":34,"y":44}),
+                )?;
+                other.focus(stop)?;
+                perform(
+                    &mut other,
+                    serde_json::json!({"operation":"right_click","x":34,"y":47}),
+                )?;
+                unsafe {
+                    PostMessageW(handles[1] as HWND, WM_CANCELMODE, 0, 0);
+                }
+                thread::sleep(Duration::from_millis(100));
+                ensure!(
+                    handles.contains(&(unsafe { GetForegroundWindow() } as usize)),
+                    "Test lost foreground"
+                );
+                let keys = [VK_CONTROL, VK_F8];
+                ensure!(
+                    keys.iter()
+                        .all(|k| unsafe { GetAsyncKeyState(i32::from(*k)) } >= 0),
+                    "Physical key is busy"
+                );
+                let chord = keys
+                    .iter()
+                    .map(|k| keyboard(*k, 0, 0))
+                    .chain(keys.iter().rev().map(|k| keyboard(*k, 0, KEYEVENTF_KEYUP)))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    unsafe {
+                        SendInput(
+                            chord.len() as u32,
+                            chord.as_ptr(),
+                            size_of::<INPUT>() as i32,
+                        )
+                    } == chord.len() as u32,
+                    "Could not send emergency chord"
+                );
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                ensure!(
+                    stop.load(Ordering::Acquire),
+                    "The registered emergency chord did not stop input"
+                );
+                ensure!(
+                    other.observe(false, stop).is_err(),
+                    "Queued observation survived stop"
+                );
+                Ok(())
+            })();
+            for handle in handles {
+                unsafe {
+                    PostMessageW(handle as HWND, WM_CANCELMODE, 0, 0);
+                    PostMessageW(handle as HWND, WM_CLOSE, 0, 0);
+                }
+            }
+            if restore_cursor {
+                unsafe {
+                    SetCursorPos(cursor.x, cursor.y);
+                }
+            }
+            fixture
+                .join()
+                .map_err(|_| anyhow::anyhow!("Synthetic windows failed"))?;
+            result
         }
 
         #[test]
@@ -983,13 +1679,71 @@ $stream=New-Object IO.MemoryStream; $bitmap.Save($stream,[Drawing.Imaging.ImageF
                 handle,
                 pid: std::process::id(),
                 title: "KarryCode window smoke test".into(),
-                process: "karrycode.exe".into(),
+                process: process_name(std::process::id()),
             });
             let result = (|| -> Result<()> {
+                let before = unsafe { GetForegroundWindow() };
+                let mut access = Access {
+                    approved: true,
+                    browser: true,
+                    desktop: true,
+                    indicator: Some(Indicator::start()?),
+                    ..Access::default()
+                };
+                let indicator = access.indicator.as_ref().unwrap();
+                let hwnd = indicator.handle as HWND;
+                let flags = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
+                assert_eq!(
+                    flags & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE),
+                    WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
+                );
+                assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+                assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+                if !before.is_null() && unsafe { IsWindow(before) } != 0 {
+                    assert_eq!(unsafe { GetForegroundWindow() }, before);
+                }
+                // Windows must reserve the displayed chord until the indicator exits.
+                let free = unsafe {
+                    RegisterHotKey(std::ptr::null_mut(), 73, MOD_CONTROL, u32::from(VK_F8)) != 0
+                };
+                if free {
+                    unsafe {
+                        UnregisterHotKey(std::ptr::null_mut(), 73);
+                    }
+                }
+                assert!(!free, "Ctrl+F8 was not reserved by the indicator");
+                let stop = Arc::clone(&indicator.stop);
+                ensure!(
+                    unsafe { PostMessageW(indicator.handle as HWND, WM_HOTKEY, 1, 0) } != 0,
+                    "Could not signal the test indicator"
+                );
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !access.paused() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                ensure!(access.paused(), "Stop was not observed");
+                access.end_turn();
+                unsafe {
+                    assert_ne!(
+                        RegisterHotKey(std::ptr::null_mut(), 73, MOD_CONTROL, u32::from(VK_F8)),
+                        0
+                    );
+                    UnregisterHotKey(std::ptr::null_mut(), 73);
+                }
+                assert!(!access.approved && !access.browser && !access.desktop);
+                assert!(session.observe(false, &stop).is_err());
                 let (text, _) = session.observe(false, &AtomicBool::new(false))?;
                 assert!(text.contains("KarryCode window smoke test"));
                 let stale = serde_json::json!({"window": session.window.id(), "observation": 0, "operation":"key", "key":"Enter"});
+                let previous_id = session.observed.as_ref().unwrap().id;
                 assert!(session.input(&stale, &AtomicBool::new(false)).is_err());
+                ensure!(
+                    session
+                        .observed
+                        .as_ref()
+                        .is_some_and(|o| o.id != previous_id),
+                    "Missing refreshed observation"
+                );
                 let (_, image) = session.observe(true, &AtomicBool::new(false))?;
                 ensure!(
                     image.is_some_and(|image| image.starts_with("/9j/")),

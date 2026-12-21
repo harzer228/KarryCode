@@ -331,6 +331,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn directory_reads_suggest_list_in_both_read_modes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("folder"))?;
+        for args in [
+            json!({"path":"folder"}),
+            json!({"path":"folder", "offset":0}),
+        ] {
+            let error = read(root.path(), &args).unwrap_err().to_string();
+            assert!(error.contains("list"), "{error}");
+        }
+        assert!(read(root.path(), &json!({"path":"../folder"})).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn preserves_unicode_across_cached_result_pages() -> Result<()> {
         let data = "ёж".repeat(4_000);
         let id = model_config::hash(data.as_bytes());

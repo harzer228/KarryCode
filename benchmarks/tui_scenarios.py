@@ -296,7 +296,7 @@ class ScenarioHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length)) if length else {}
         path = urlsplit(self.path).path
         srv: ScenarioServer = self.server  # type: ignore[assignment]
-        srv.requests.append({"path": path, "model": body.get("model"), "stream": body.get("stream")})
+        srv.requests.append({"tools":bool(body.get("tools")), "path": path, "model": body.get("model"), "stream": body.get("stream")})
         if srv.scripted_usage:
             payload = json.dumps(body.get("messages", []), ensure_ascii=False)
             dialog = [m for m in body.get("messages", []) if m.get("role") != "system"]
@@ -524,9 +524,15 @@ def run_picker_case(exe: Path, size: tuple[int, int]) -> dict:
                 time.sleep(0.12)
                 term.write("я")
                 # Large ConPTY frames can arrive in several chunks under load.
-                term.wait("я(?:▏)?проверка", seconds=4)
-                after_lines = term.lines()
-                draft_after = extract_composer_draft(after_lines)
+                deadline = time.monotonic() + 4
+                while True:
+                    after_lines = term.lines()
+                    draft_after = extract_composer_draft(after_lines)
+                    if draft_after == "япроверка":
+                        break
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f"Draft after picker: {draft_after!r}\n" + "\n".join(after_lines))
+                    time.sleep(0.03)
                 history_after = [ln[:hist_cols] for ln in after_lines[1:4]]
                 history_shift = 0 if history_before == history_after else 1
 

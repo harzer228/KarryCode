@@ -202,14 +202,14 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
     let integer = json!({"type":"integer"});
     let (description, mut schema) = match name {
         "read" => (
-            "Read a project file (up to 64 KiB directly; pass 0-based offset and limit to read line ranges of larger UTF-8 files).",
+            "Read a project file. path must be relative to the selected project root, e.g. src/main.rs; avoid absolute paths and parent components (..). For directories use list. Up to 64 KiB directly; use 0-based offset and limit for line ranges of larger UTF-8 files.",
             object(
                 json!({"path":text,"offset":integer,"limit":integer}),
                 &["path"],
             ),
         ),
         "read_many" => (
-            "Read up to 12 UTF-8 project files or bounded line ranges (works on large files with offset and limit). Offset is zero based.",
+            "Read up to 12 UTF-8 project files or bounded line ranges. Each path must be relative to the selected project root, without ..; use list for directories. Offset is zero based.",
             object(
                 json!({"files":{"type":"array","maxItems":12,"items":object(json!({
                 "path":text,"offset":integer,"limit":integer
@@ -222,22 +222,22 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"id":text,"offset":integer,"limit":integer}), &["id"]),
         ),
         "list" => (
-            "List a project folder (default: project root).",
+            "List a project folder. Use a path relative to the selected project root, without ..; omit path or use . for the root.",
             object(json!({"path":text}), &[]),
         ),
         "search" => (
-            "Search text in project files. path: file or folder; pattern: glob filter; regex: query is a regex.",
+            "Search text in project files. path is a file or folder relative to the selected project root, without ..; omit it for the root. pattern: glob filter; regex: query is a regex.",
             object(
                 json!({"query":text,"path":text,"pattern":text,"regex":{"type":"boolean"}}),
                 &["query"],
             ),
         ),
         "glob" => (
-            "Find project files by glob, e.g. **/*.rs.",
+            "Find project files by glob, e.g. **/*.rs. path is a folder relative to the selected project root, without ..; omit it for the root.",
             object(json!({"pattern":text,"path":text}), &["pattern"]),
         ),
         "stat" => (
-            "Show file or folder type and size.",
+            "Show file or folder type and size. path must be relative to the selected project root, without ..; use . for the root.",
             object(json!({"path":text}), &["path"]),
         ),
         "preview" => (
@@ -349,29 +349,29 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             ),
         ),
         "computer_list" => (
-            "List desktop windows and their IDs.",
-            object(json!({}), &[]),
+            "List application windows and IDs. To include personal browsers set browsers=true and give a short reason for separate consent.",
+            object(json!({"browsers":{"type":"boolean"},"reason":text}), &[]),
         ),
         "computer_observe" => (
-            "Observe a desktop window as a tree or screenshot before computer_input.",
+            "Read a window tree or screenshot, or focus it and return a tree. desktop shows monitor bounds and permitted windows (window=desktop). Include a reason for desktop or personal browser access. Focus the target before input.",
             object(
                 json!({
                     "window":string("ID from computer_list"),
-                    "operation":{"type":"string","enum":["tree","screenshot"]}
+                    "operation":{"type":"string","enum":["tree","screenshot","focus","desktop"]},"reason":text
                 }),
                 &["window", "operation"],
             ),
         ),
         "computer_input" => (
-            "Send input to the observed window by element index from the tree or window-relative x/y. Observe again after input.",
+            "Send input to the focused, freshly observed window by element index from the tree or window-relative x/y. Verify the returned tree before proceeding. Use Ctrl+S or Shift+Tab for shortcuts.",
             object(
                 json!({
                     "observation":{"type":"integer","description":"ID from computer_observe"},
-                    "operation":{"type":"string","enum":["click","scroll","drag","type","key"]},
+                    "operation":{"type":"string","enum":["click","double_click","right_click","scroll","drag","type","key"]},
                     "window":text,"element":integer,"x":integer,"y":integer,"end_x":integer,"end_y":integer,
                     "delta":integer,"text":text,"key":text
                 }),
-                &["observation", "operation"],
+                &["window", "observation", "operation"],
             ),
         ),
         "edit" => (
@@ -549,6 +549,65 @@ pub(super) fn replay(name: &str, arguments: &str) -> (String, Value) {
     (name, input)
 }
 
+/// A before-hook may rewrite arguments. Check the provider-facing shape again
+/// before resolving the project root and asking for any execution permissions.
+pub(super) fn validate_rewrite(
+    original: &Value,
+    action: &Value,
+    mode: RequestMode,
+    offered: &[super::extensions::Tool],
+) -> anyhow::Result<()> {
+    if original == action {
+        return Ok(());
+    }
+    let invalid = || {
+        anyhow::anyhow!(
+            "{}",
+            tr!(
+                "Плагин вернул недопустимые аргументы инструмента.",
+                "The plugin returned invalid tool arguments."
+            )
+        )
+    };
+    let name = action["action"].as_str().ok_or_else(invalid)?;
+    if original["action"] != name {
+        return Err(invalid());
+    }
+    if super::extensions::tool_name(name) {
+        let tool = offered
+            .iter()
+            .find(|t| t.name == name)
+            .ok_or_else(invalid)?;
+        return super::extensions::validate_input(&tool.schema, &action["input"])
+            .map_err(|_| invalid());
+    }
+    if !actions(mode).contains(&name) {
+        return Err(invalid());
+    }
+    let mut args = action.clone();
+    let obj = args.as_object_mut().ok_or_else(invalid)?;
+    obj.remove("action");
+    if name == "edit" {
+        let Some(Value::Object(edit)) = obj.remove("edit") else {
+            return Err(invalid());
+        };
+        for (k, v) in edit {
+            if obj.insert(k, v).is_some() {
+                return Err(invalid());
+            }
+        }
+    }
+    // The MCP server owns its nested argument schema. The wrapper must still
+    // have an object here and match the advertised server/tool fields.
+    if name == "mcp"
+        && let Some(Value::Object(value)) = obj.get_mut("arguments")
+    {
+        value.clear();
+    }
+    let (_, schema) = definition(tool_name(name), mode);
+    super::extensions::validate_input(&schema, &args).map_err(|_| invalid())
+}
+
 /// Error for a call whose tool name is not one of KarryCode's tools.
 pub(super) fn unknown(action: &Value) -> Option<anyhow::Error> {
     let name = action["action"].as_str().unwrap_or_default();
@@ -564,6 +623,25 @@ pub(super) fn unknown(action: &Value) -> Option<anyhow::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_rewrites_must_match_the_offered_tool() {
+        let mode = RequestMode::default();
+        let original = json!({"action":"read","path":"one"});
+        let check = |action| validate_rewrite(&original, &action, mode, &[]);
+        assert!(check(json!({"action":"read","path":"two","offset":0})).is_ok());
+        assert!(check(json!({"action":"read","path":true})).is_err());
+        assert!(check(json!({"action":"read","path":"x","hidden":true})).is_err());
+        assert!(check(json!({"action":"list","path":"two"})).is_err());
+        assert!(check(json!({"action":"read","limit":1})).is_err());
+        let edit =
+            json!({"action":"edit","edit":{"path":"a","before":"A","after":"B","reason":"test"}});
+        let mut modified = edit.clone();
+        modified["edit"]["after"] = json!("C");
+        assert!(validate_rewrite(&edit, &modified, mode, &[]).is_ok());
+        modified["after"] = json!("D");
+        assert!(validate_rewrite(&edit, &modified, mode, &[]).is_err());
+    }
 
     #[test]
     fn custom_tool_arguments_cannot_override_dispatch_and_round_trip_on_the_wire() {

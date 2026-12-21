@@ -370,8 +370,8 @@ pub(in crate::native) fn read_excerpt(
 pub(super) fn read_file(root: &Path, relative: &str) -> Result<String> {
     match inspect(root, relative)? {
         Kind::Directory => anyhow::bail!(tr!(
-            "Это папка, а не файл. Открой её в списке, чтобы выбрать файл внутри.",
-            "This path is a directory, not a file. Open it to choose a file inside."
+            "Это папка, а не файл. Используй list для просмотра содержимого.",
+            "This path is a directory, not a file. Use list to inspect it."
         )),
         Kind::Large(size) => anyhow::bail!(
             "{}",

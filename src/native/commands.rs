@@ -20,6 +20,19 @@ impl Agent<'_> {
         let preferences = self.preferences();
         let mut implementation = None;
         #[cfg(windows)]
+        if command == desktop::PAUSE_COMMAND {
+            self.desktop_access.pause();
+            self.desktop = None;
+            self.desktop_owner = None;
+            self.images.clear();
+            self.screen.desktop_active(false);
+            self.screen.notice(tr!(
+                "Пауза. Возобновить через /computer.",
+                "Paused. Resume via /computer."
+            ));
+            return Ok(Flow::Next);
+        }
+        #[cfg(windows)]
         if command == desktop::STOP_COMMAND {
             self.desktop = None;
             self.desktop_access.stop();
@@ -48,6 +61,24 @@ impl Agent<'_> {
             ("", "")
         };
         match (cmd_key, cmd_arg) {
+            ("/computer", _) => {
+                #[cfg(windows)]
+                if self
+                    .desktop_access
+                    .menu(&mut self.screen, self.state.settings.desktop)?
+                {
+                    self.desktop = None;
+                    self.desktop_owner = None;
+                    self.images.clear();
+                    self.screen.desktop_active(false);
+                }
+                #[cfg(not(windows))]
+                self.screen.notice(tr!(
+                    "Управление доступно в Windows.",
+                    "Computer Use requires Windows."
+                ));
+                return Ok(Flow::Next);
+            }
             ("/setting", _) => {
                 #[cfg(windows)]
                 let paused = self.desktop_access.paused();
@@ -113,15 +144,31 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            ("/extensions", _) => {
-                match extensions::menu(
-                    &mut self.screen,
-                    self.root,
-                    directory,
-                    &mut self.state.settings.extensions,
-                    &self.registry,
-                ) {
+            ("/plugins" | "/extensions", _) => {
+                let change = if cmd_key == "/plugins" {
+                    plugins::menu(
+                        &mut self.screen,
+                        self.root,
+                        directory,
+                        &mut self.state.settings,
+                    )
+                } else {
+                    extensions::menu(
+                        &mut self.screen,
+                        self.root,
+                        directory,
+                        &mut self.state.settings.extensions,
+                        &self.registry,
+                    )
+                };
+                match change {
                     Ok(true) => {
+                        self.plugins
+                            .retain_approved(&self.state.settings.plugins, directory);
+                        for tab in self.tab_states.values_mut() {
+                            tab.plugins
+                                .retain_approved(&self.state.settings.plugins, &tab.directory);
+                        }
                         save(self.profile.work.path(), &self.state)?;
                         self.profile.save_background()?;
                         self.registry = extensions::Registry::load(
@@ -797,6 +844,7 @@ impl Agent<'_> {
                     &mut self.history,
                     &mut self.wire,
                     compact::Trigger::Manual,
+                    &mut self.plugins,
                     |messages, wire| {
                         input_estimate(&prepare_work_request(
                             &provider, messages, mode, &extra, wire,
@@ -862,6 +910,14 @@ impl Agent<'_> {
                         list.push(format!("• {} — {}", tool.name, tool.description));
                     }
                     sections.push(list.join("\n"));
+                }
+                if !self.planning && !self.diagnose && !self.recovery {
+                    let tools = plugins::tool_summaries(&self.state.settings.plugins, directory)
+                        .map(|(name, desc)| format!("• {name} — {desc}"))
+                        .collect::<Vec<_>>();
+                    if !tools.is_empty() {
+                        sections.push(format!("OpenCode\n{}", tools.join("\n")));
+                    }
                 }
                 for error in &self.registry.errors {
                     sections.push(format!("! {error}"));
@@ -1103,6 +1159,14 @@ impl Agent<'_> {
             }
             *self.workspace = next.clone();
         }
+        #[cfg(windows)]
+        {
+            self.desktop_access.reset_chat();
+            self.desktop = None;
+            self.desktop_owner = None;
+            self.screen.desktop_active(false);
+        }
+        self.plugins = Default::default();
         self.directory = next;
         self.plan.recheck();
         self.results = project_tools::Results::default();

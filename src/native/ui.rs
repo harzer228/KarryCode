@@ -614,6 +614,34 @@ impl EscapeGate {
     }
 }
 
+fn tab_mark(conflict: bool, asking: bool, busy: bool, done: bool, phase: u64) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    if conflict {
+        "!"
+    } else if asking {
+        "?"
+    } else if busy {
+        FRAMES[(phase % 10) as usize]
+    } else if done {
+        "✓"
+    } else {
+        " "
+    }
+}
+
+#[test]
+fn tab_indicators_keep_one_column_and_prioritize_decisions() {
+    for tick in 0..10 {
+        let mark = tab_mark(false, false, true, false, tick);
+        assert_eq!(mark.width(), 1);
+        assert_ne!(mark, tab_mark(false, false, true, false, tick + 1));
+        assert_eq!(tab_mark(false, true, true, false, tick), "?");
+        assert_eq!(tab_mark(true, true, true, false, tick), "!");
+    }
+    assert_eq!(tab_mark(false, false, false, true, 0), "✓");
+    assert_eq!(tab_mark(false, false, false, false, 0), " ");
+}
+
 fn newline_key(key: KeyEvent) -> bool {
     key.code == KeyCode::Enter
         && key
@@ -775,6 +803,9 @@ pub struct Screen {
     temporary: bool,
     approval_card: bool,
     tab_bar: Vec<super::tabs::TabBarItem>,
+    pub(super) resume_bg_poll: bool,
+    tab_clock: Instant,
+    tab_phase: u64,
     tab_bar_has_closed: bool,
     tab_bar_scroll: usize,
     tab_bar_last_active: usize,
@@ -989,6 +1020,9 @@ impl Screen {
             temporary: false,
             approval_card: false,
             tab_bar: Vec::new(),
+            resume_bg_poll: false,
+            tab_clock: Instant::now(),
+            tab_phase: 0,
             tab_bar_has_closed: false,
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
@@ -1065,6 +1099,9 @@ impl Screen {
         if active != self.tab_bar_last_active || items.len() != self.tab_bar.len() {
             self.tab_bar_manual_scroll = false;
             self.tab_bar_last_active = active;
+        }
+        if !self.tab_bar.iter().any(|t| t.busy) && items.iter().any(|t| t.busy) {
+            self.tab_clock = Instant::now();
         }
         self.tab_bar = items;
         self.tab_bar_has_closed = has_closed;
@@ -1287,7 +1324,7 @@ impl Screen {
             if !event::poll(Duration::from_millis(25))? {
                 continue;
             }
-            let ev = event::read()?;
+            let ev = read_terminal_event()?;
             if ignored_event(&ev) {
                 continue;
             }
@@ -1963,19 +2000,36 @@ impl Screen {
                 return Ok(Some(String::new()));
             }
         }
-        self.draw(history, None, model, directory)?;
+        if !self.resume_bg_poll {
+            self.draw(history, None, model, directory)?;
+        }
+        self.resume_bg_poll = false;
         let mut redraw = false;
+        let poll_started = Instant::now();
         loop {
+            self.animate_tabs(history)?;
             if redraw && !event::poll(Duration::ZERO)? {
                 self.draw(history, None, model, directory)?;
                 redraw = false;
             }
-            if self.has_background_turns && !event::poll(Duration::from_millis(50))? {
+            if self.has_background_turns && !event::poll(Duration::from_millis(16))? {
+                #[cfg(windows)]
+                {
+                    redraw |= self.check_image_chord();
+                }
+                if redraw || poll_started.elapsed() < Duration::from_millis(48) {
+                    continue;
+                }
                 return Ok(Some(super::tabs::encode_control(
                     super::tabs::TabCommand::PollBg,
                 )));
             }
-            let event = event::read()?;
+            #[cfg(windows)]
+            if wt_paste::enabled() && !event::poll(Duration::from_millis(12))? {
+                redraw |= self.check_image_chord();
+                continue;
+            }
+            let event = read_terminal_event()?;
             if self.status.is_some() {
                 redraw |= self.handle_status_event(event);
                 continue;
@@ -2437,15 +2491,20 @@ impl Screen {
             return Ok(StreamControl::Continue);
         }
         if !redraw {
+            self.animate_tabs(history)?;
             self.refresh_wait_line()?;
         }
         let mut pending_draw = redraw;
+        #[cfg(windows)]
+        if !event::poll(Duration::ZERO)? {
+            pending_draw |= self.check_image_chord();
+        }
         if pending_draw && !event::poll(Duration::ZERO)? {
             self.draw(history, Some((output, reasoning)), model, directory)?;
             pending_draw = false;
         }
         if event::poll(poll_timeout)? {
-            let ev = event::read()?;
+            let ev = read_terminal_event()?;
             // Must process Esc Release BEFORE `ignored_event(&ev)`, otherwise
             // `self.escape.held` stays stuck at `true` on Windows forever!
             if let Event::Key(key) = &ev
@@ -2887,6 +2946,10 @@ impl Screen {
 
     fn handle_composer_paste(&mut self, text: &str) {
         #[cfg(windows)]
+        if wt_paste::duplicate(true) {
+            return;
+        }
+        #[cfg(windows)]
         if text.is_empty() {
             self.paste_clipboard();
             return;
@@ -2899,8 +2962,31 @@ impl Screen {
 
     #[cfg(windows)]
     fn paste_clipboard(&mut self) {
+        if wt_paste::duplicate(false) {
+            return;
+        }
+        self.read_clipboard(false);
+    }
+
+    #[cfg(windows)]
+    fn check_image_chord(&mut self) -> bool {
+        if self.picker.open
+            || self.status.is_some()
+            || matches!(self.pending_questions, Some((_, false)))
+            || !matches!(self.focus, input::Focus::Editor)
+            || !wt_paste::pressed()
+        {
+            return false;
+        }
+        self.read_clipboard(true);
+        true
+    }
+
+    #[cfg(windows)]
+    fn read_clipboard(&mut self, image_only: bool) {
         match selection::paste_image() {
             Ok(Some((label, decoded))) => {
+                wt_paste::attached(image_only);
                 self.draft.insert_part(Part::Image(super::draft::ImagePart {
                     label,
                     path: None,
@@ -2918,6 +3004,7 @@ impl Screen {
                 self.notice(&error.to_string());
                 return;
             }
+            Ok(None) if image_only => return,
             Ok(None) => {}
         }
         match selection::paste() {
@@ -3681,6 +3768,12 @@ impl Screen {
                 self.status_panel(model, directory)?;
                 Ok(None)
             }
+            input::HitTarget::DesktopPause => Ok(self
+                .desktop_active
+                .then(|| super::desktop::PAUSE_COMMAND.to_owned())),
+            input::HitTarget::DesktopStop => Ok(self
+                .desktop_active
+                .then(|| super::desktop::STOP_COMMAND.to_owned())),
             input::HitTarget::DetailsHint => {
                 self.selection = None;
                 self.toggle_latest_details();
@@ -4923,8 +5016,13 @@ impl Screen {
         self.pending_questions.get_or_insert((questions, false));
         loop {
             self.draw(history, None, model, directory)?;
-            let ev = read_ui_event()?;
             let collapsed = self.pending_questions.as_ref().is_some_and(|(_, c)| *c);
+            #[cfg(windows)]
+            if collapsed && wt_paste::enabled() && !event::poll(Duration::from_millis(12))? {
+                while !self.check_image_chord() && !event::poll(Duration::from_millis(12))? {}
+                continue;
+            }
+            let ev = read_ui_event()?;
             match ev {
                 Event::Resize(_, _) => {
                     self.hits.invalidate();
@@ -5255,7 +5353,7 @@ impl Screen {
                 }
                 Event::Paste(text) => {
                     if collapsed {
-                        self.paste_prompt(&text);
+                        self.handle_composer_paste(&text);
                     } else if let Some((q, false)) = &mut self.pending_questions
                         && !q.is_summary()
                     {
@@ -5375,6 +5473,254 @@ impl Screen {
 
     /// Fast path that repaints only the composer box (~350 bytes) when a keystroke changes draft
     /// text without altering layout, picker, or history — cutting key-to-screen latency sharply.
+    fn draw_tabs(
+        &mut self,
+        frame: layout::Layout,
+        history: &[Message],
+        streaming: bool,
+    ) -> Result<()> {
+        self.tab_phase = (self.tab_clock.elapsed().as_millis() / 100) as u64;
+        // Single top tab bar (y = 0) across left column on SURFACE fill (#1D2025),
+        // matching overview.png & KarryCode-Full-Preview.py:544-565.
+        if frame.tabs.h > 0 {
+            let fallback_items;
+            let items: &[super::tabs::TabBarItem] = if self.tab_bar.is_empty() {
+                fallback_items = [super::tabs::TabBarItem {
+                    title: if self.temporary && history.is_empty() {
+                        tr!("Временный чат", "Temporary").to_owned()
+                    } else {
+                        super::tabs::session_title(history)
+                    },
+                    active: true,
+                    busy: streaming,
+                    asking: self.pending_questions.is_some(),
+                    conflict: false,
+                    queued: false,
+                    done: false,
+                    temporary: self.temporary,
+                }];
+                &fallback_items
+            } else {
+                &self.tab_bar
+            };
+            let active_idx = items.iter().position(|t| t.active).unwrap_or(0);
+            let tab_w = usize::from(frame.tabs.w);
+            let slot_w = if tab_w >= 60 { 20usize } else { 16usize };
+            let cap = (tab_w.saturating_sub(13) / slot_w).max(1);
+            let max_first = items.len().saturating_sub(cap);
+            if !self.tab_bar_manual_scroll {
+                if active_idx < self.tab_bar_scroll {
+                    self.tab_bar_scroll = active_idx;
+                } else if active_idx >= self.tab_bar_scroll + cap {
+                    self.tab_bar_scroll = active_idx + 1 - cap;
+                }
+            }
+            self.tab_bar_scroll = self.tab_bar_scroll.min(max_first);
+            let first = self.tab_bar_scroll;
+            let last = (first + cap).min(items.len());
+
+            let bar_bg = Style::plain().with_bg(render::SURFACE);
+            let mut tabs = Line::of(" ", bar_bg);
+            if first > 0 {
+                let lx = frame.tabs.x + tabs.width() as u16;
+                tabs.push(
+                    " ‹ ",
+                    if self.is_hovered(6900) {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::dim().with_bg(render::SURFACE)
+                    },
+                );
+                self.hits.push(
+                    layout::Rect::new(lx, frame.tabs.y, 3, 1),
+                    6900,
+                    input::HitTarget::TabScroll(-1),
+                );
+            }
+            for (j, item) in items.iter().enumerate().take(last).skip(first) {
+                let tab_hit_id = 6000 + j as u64 * 2;
+                let close_hit_id = tab_hit_id + 1;
+                let tab_hov = self.is_hovered(tab_hit_id);
+                let close_hov = self.is_hovered(close_hit_id);
+                let bg = if item.active || tab_hov {
+                    render::CHIP_BG
+                } else {
+                    render::SURFACE
+                };
+                let asking = item.asking || (item.active && self.pending_questions.is_some());
+                let mark = tab_mark(item.conflict, asking, item.busy, item.done, self.tab_phase);
+                let body_w = slot_w.saturating_sub(3).max(4);
+                let raw_title = if j == active_idx && item.title.is_empty() {
+                    if item.temporary && history.is_empty() {
+                        tr!("Временный чат", "Temporary").to_owned()
+                    } else {
+                        super::tabs::session_title(history)
+                    }
+                } else {
+                    item.title.clone()
+                };
+                let prefix = if item.queued {
+                    tr!("↳ Очередь ", "↳ Queued ")
+                } else if item.temporary {
+                    "◌ "
+                } else {
+                    ""
+                };
+                let shown = clip(&format!("{prefix}{raw_title}"), body_w.saturating_sub(3));
+                let text_style = if item.conflict {
+                    Style::fg(render::WARN).with_bg(bg).bold()
+                } else if item.temporary && mark == " " {
+                    let s = Style::fg(render::WARN).with_bg(bg);
+                    if item.active || tab_hov { s.bold() } else { s }
+                } else if mark != " " {
+                    let s = Style::brand().with_bg(bg);
+                    if item.active || tab_hov { s.bold() } else { s }
+                } else if item.active {
+                    Style::fg(render::FG).with_bg(bg).bold()
+                } else if tab_hov {
+                    Style::fg(render::FG).with_bg(bg)
+                } else {
+                    Style::dim().with_bg(bg)
+                };
+                let tab_x = frame.tabs.x + tabs.width() as u16;
+                let mut cell = Line::of(format!(" {shown}"), text_style);
+                cell.pad_to(body_w - 1, Style::plain().with_bg(bg));
+                cell.push(mark, text_style);
+                tabs.extend(cell);
+                self.hits.push(
+                    layout::Rect::new(tab_x, frame.tabs.y, body_w as u16, 1),
+                    tab_hit_id,
+                    input::HitTarget::Tab(j),
+                );
+
+                let close_x = frame.tabs.x + tabs.width() as u16;
+                let close_style = if close_hov {
+                    Style::fg(render::BG).with_bg(render::BRAND).bold()
+                } else if item.active {
+                    Style::brand().with_bg(render::CHIP_BG)
+                } else {
+                    Style::dim().with_bg(render::SURFACE)
+                };
+                tabs.push(" × ", close_style);
+                self.hits.push(
+                    layout::Rect::new(close_x, frame.tabs.y, 3, 1),
+                    close_hit_id,
+                    input::HitTarget::CloseTab(j),
+                );
+            }
+            if last < items.len() {
+                let rx = frame.tabs.x + tabs.width() as u16;
+                tabs.push(
+                    " › ",
+                    if self.is_hovered(6901) {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::dim().with_bg(render::SURFACE)
+                    },
+                );
+                self.hits.push(
+                    layout::Rect::new(rx, frame.tabs.y, 3, 1),
+                    6901,
+                    input::HitTarget::TabScroll(1),
+                );
+            }
+            if tabs.width() + 4 <= tab_w {
+                tabs.push(" ", bar_bg);
+                let plus_x = frame.tabs.x + tabs.width() as u16;
+                tabs.push(
+                    " + ",
+                    if self.is_hovered(6902) {
+                        Style::fg(render::BG).with_bg(render::BRAND).bold()
+                    } else {
+                        Style::brand().with_bg(render::SURFACE).bold()
+                    },
+                );
+                self.hits.push(
+                    layout::Rect::new(plus_x, frame.tabs.y, 3, 1),
+                    6902,
+                    input::HitTarget::NewTab,
+                );
+            }
+            if self.tab_bar_has_closed && tabs.width() + 4 <= tab_w {
+                tabs.push(" ", bar_bg);
+                let restore_x = frame.tabs.x + tabs.width() as u16;
+                tabs.push(
+                    " ↶ ",
+                    if self.is_hovered(6903) {
+                        Style::fg(render::BG).with_bg(render::BRAND).bold()
+                    } else {
+                        Style::dim().with_bg(render::SURFACE)
+                    },
+                );
+                self.hits.push(
+                    layout::Rect::new(restore_x, frame.tabs.y, 3, 1),
+                    6903,
+                    input::HitTarget::RestoreTab,
+                );
+            }
+            let right_label = if frame.rail.is_none() {
+                tr!(" Обзор ▸ ", " Overview ▸ ")
+            } else {
+                ""
+            };
+            if !right_label.is_empty() && tabs.width() + right_label.width() + 2 <= tab_w {
+                let right_start = tab_w.saturating_sub(right_label.width() + 1);
+                tabs.pad_to(right_start, bar_bg);
+                tabs.push(
+                    right_label,
+                    if self.is_hovered(1020) {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::brand().with_bg(render::SURFACE)
+                    },
+                );
+                self.hits.push(
+                    layout::Rect::new(
+                        frame.tabs.x + right_start as u16,
+                        frame.tabs.y,
+                        right_label.width() as u16,
+                        1,
+                    ),
+                    1020,
+                    input::HitTarget::OverviewToggle,
+                );
+            }
+            tabs.pad_to(tab_w, bar_bg);
+            put_line(
+                &mut self.frame_out,
+                usize::from(frame.tabs.x),
+                usize::from(frame.tabs.y),
+                &tabs,
+                tab_w,
+            )?;
+        }
+
+        Ok(())
+    }
+
+    fn animate_tabs(&mut self, history: &[Message]) -> Result<()> {
+        if self.layout.tabs.h == 0
+            || self.status.is_some()
+            || self.panel_frame.is_some()
+            || !self
+                .tab_bar
+                .iter()
+                .any(|t| t.busy && !t.asking && !t.conflict)
+            || self.tab_phase == (self.tab_clock.elapsed().as_millis() / 100) as u64
+        {
+            return Ok(());
+        }
+        self.hits.remove_row(self.layout.tabs.y);
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        self.draw_tabs(self.layout, history, self.last_streaming)?;
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(())
+    }
+
     fn draw_composer_fast(&mut self, directory: &Path) -> Result<bool> {
         if self.headless.is_some()
             || self.status.is_some()
@@ -5520,225 +5866,7 @@ impl Screen {
         self.layout = frame;
         self.hits.begin_frame(frame_changed);
 
-        // Single top tab bar (y = 0) across left column on SURFACE fill (#1D2025),
-        // matching overview.png & KarryCode-Full-Preview.py:544-565.
-        if frame.tabs.h > 0 {
-            let fallback_items;
-            let items: &[super::tabs::TabBarItem] = if self.tab_bar.is_empty() {
-                fallback_items = [super::tabs::TabBarItem {
-                    title: if self.temporary && history.is_empty() {
-                        tr!("Временный чат", "Temporary").to_owned()
-                    } else {
-                        super::tabs::session_title(history)
-                    },
-                    active: true,
-                    busy: streaming,
-                    asking: self.pending_questions.is_some(),
-                    conflict: false,
-                    queued: false,
-                    done: false,
-                    temporary: self.temporary,
-                }];
-                &fallback_items
-            } else {
-                &self.tab_bar
-            };
-            let active_idx = items.iter().position(|t| t.active).unwrap_or(0);
-            let tab_w = usize::from(frame.tabs.w);
-            let slot_w = if tab_w >= 60 { 20usize } else { 16usize };
-            let cap = (tab_w.saturating_sub(13) / slot_w).max(1);
-            let max_first = items.len().saturating_sub(cap);
-            if !self.tab_bar_manual_scroll {
-                if active_idx < self.tab_bar_scroll {
-                    self.tab_bar_scroll = active_idx;
-                } else if active_idx >= self.tab_bar_scroll + cap {
-                    self.tab_bar_scroll = active_idx + 1 - cap;
-                }
-            }
-            self.tab_bar_scroll = self.tab_bar_scroll.min(max_first);
-            let first = self.tab_bar_scroll;
-            let last = (first + cap).min(items.len());
-
-            let bar_bg = Style::plain().with_bg(render::SURFACE);
-            let mut tabs = Line::of(" ", bar_bg);
-            if first > 0 {
-                let lx = frame.tabs.x + tabs.width() as u16;
-                tabs.push(
-                    " ‹ ",
-                    if self.is_hovered(6900) {
-                        Style::brand().with_bg(render::CHIP_BG).bold()
-                    } else {
-                        Style::dim().with_bg(render::SURFACE)
-                    },
-                );
-                self.hits.push(
-                    layout::Rect::new(lx, frame.tabs.y, 3, 1),
-                    6900,
-                    input::HitTarget::TabScroll(-1),
-                );
-            }
-            for (j, item) in items.iter().enumerate().take(last).skip(first) {
-                let tab_hit_id = 6000 + j as u64 * 2;
-                let close_hit_id = tab_hit_id + 1;
-                let tab_hov = self.is_hovered(tab_hit_id);
-                let close_hov = self.is_hovered(close_hit_id);
-                let bg = if item.active || tab_hov {
-                    render::CHIP_BG
-                } else {
-                    render::SURFACE
-                };
-                let mark = if item.conflict {
-                    "! "
-                } else if item.asking {
-                    "? "
-                } else if item.busy {
-                    "◉ "
-                } else if item.queued {
-                    tr!("↳ Очередь ", "↳ Queued ")
-                } else if item.done {
-                    "✓ "
-                } else if item.temporary {
-                    "◌ "
-                } else {
-                    ""
-                };
-                let body_w = slot_w.saturating_sub(3).max(4);
-                let raw_title = if j == active_idx && item.title.is_empty() {
-                    if item.temporary && history.is_empty() {
-                        tr!("Временный чат", "Temporary").to_owned()
-                    } else {
-                        super::tabs::session_title(history)
-                    }
-                } else {
-                    item.title.clone()
-                };
-                let shown = clip(&format!("{mark}{raw_title}"), body_w.saturating_sub(2));
-                let text_style = if item.conflict {
-                    Style::fg(render::WARN).with_bg(bg).bold()
-                } else if item.temporary && mark == "◌ " {
-                    let s = Style::fg(render::WARN).with_bg(bg);
-                    if item.active || tab_hov { s.bold() } else { s }
-                } else if !mark.is_empty() {
-                    let s = Style::brand().with_bg(bg);
-                    if item.active || tab_hov { s.bold() } else { s }
-                } else if item.active {
-                    Style::fg(render::FG).with_bg(bg).bold()
-                } else if tab_hov {
-                    Style::fg(render::FG).with_bg(bg)
-                } else {
-                    Style::dim().with_bg(bg)
-                };
-                let tab_x = frame.tabs.x + tabs.width() as u16;
-                let mut cell = Line::of(format!(" {shown}"), text_style);
-                cell.pad_to(body_w, Style::plain().with_bg(bg));
-                tabs.extend(cell);
-                self.hits.push(
-                    layout::Rect::new(tab_x, frame.tabs.y, body_w as u16, 1),
-                    tab_hit_id,
-                    input::HitTarget::Tab(j),
-                );
-
-                let close_x = frame.tabs.x + tabs.width() as u16;
-                let close_style = if close_hov {
-                    Style::fg(render::BG).with_bg(render::BRAND).bold()
-                } else if item.active {
-                    Style::brand().with_bg(render::CHIP_BG)
-                } else {
-                    Style::dim().with_bg(render::SURFACE)
-                };
-                tabs.push(" × ", close_style);
-                self.hits.push(
-                    layout::Rect::new(close_x, frame.tabs.y, 3, 1),
-                    close_hit_id,
-                    input::HitTarget::CloseTab(j),
-                );
-            }
-            if last < items.len() {
-                let rx = frame.tabs.x + tabs.width() as u16;
-                tabs.push(
-                    " › ",
-                    if self.is_hovered(6901) {
-                        Style::brand().with_bg(render::CHIP_BG).bold()
-                    } else {
-                        Style::dim().with_bg(render::SURFACE)
-                    },
-                );
-                self.hits.push(
-                    layout::Rect::new(rx, frame.tabs.y, 3, 1),
-                    6901,
-                    input::HitTarget::TabScroll(1),
-                );
-            }
-            if tabs.width() + 4 <= tab_w {
-                tabs.push(" ", bar_bg);
-                let plus_x = frame.tabs.x + tabs.width() as u16;
-                tabs.push(
-                    " + ",
-                    if self.is_hovered(6902) {
-                        Style::fg(render::BG).with_bg(render::BRAND).bold()
-                    } else {
-                        Style::brand().with_bg(render::SURFACE).bold()
-                    },
-                );
-                self.hits.push(
-                    layout::Rect::new(plus_x, frame.tabs.y, 3, 1),
-                    6902,
-                    input::HitTarget::NewTab,
-                );
-            }
-            if self.tab_bar_has_closed && tabs.width() + 4 <= tab_w {
-                tabs.push(" ", bar_bg);
-                let restore_x = frame.tabs.x + tabs.width() as u16;
-                tabs.push(
-                    " ↶ ",
-                    if self.is_hovered(6903) {
-                        Style::fg(render::BG).with_bg(render::BRAND).bold()
-                    } else {
-                        Style::dim().with_bg(render::SURFACE)
-                    },
-                );
-                self.hits.push(
-                    layout::Rect::new(restore_x, frame.tabs.y, 3, 1),
-                    6903,
-                    input::HitTarget::RestoreTab,
-                );
-            }
-            let right_label = if frame.rail.is_none() {
-                tr!(" Обзор ▸ ", " Overview ▸ ")
-            } else {
-                ""
-            };
-            if !right_label.is_empty() && tabs.width() + right_label.width() + 2 <= tab_w {
-                let right_start = tab_w.saturating_sub(right_label.width() + 1);
-                tabs.pad_to(right_start, bar_bg);
-                tabs.push(
-                    right_label,
-                    if self.is_hovered(1020) {
-                        Style::brand().with_bg(render::CHIP_BG).bold()
-                    } else {
-                        Style::brand().with_bg(render::SURFACE)
-                    },
-                );
-                self.hits.push(
-                    layout::Rect::new(
-                        frame.tabs.x + right_start as u16,
-                        frame.tabs.y,
-                        right_label.width() as u16,
-                        1,
-                    ),
-                    1020,
-                    input::HitTarget::OverviewToggle,
-                );
-            }
-            tabs.pad_to(tab_w, bar_bg);
-            put_line(
-                &mut self.frame_out,
-                usize::from(frame.tabs.x),
-                usize::from(frame.tabs.y),
-                &tabs,
-                tab_w,
-            )?;
-        }
+        self.draw_tabs(frame, history, streaming)?;
 
         // Optional compact header: hidden by default until `/header`, or explicit extension pack header.
         let ext_header = self
@@ -6446,6 +6574,44 @@ impl Screen {
                         ),
                         Style::fg(render::WARN),
                     );
+                } else if self.desktop_active {
+                    for (id, label, target) in [
+                        (
+                            1040,
+                            tr!("[Пауза]", "[Pause]"),
+                            input::HitTarget::DesktopPause,
+                        ),
+                        (
+                            1041,
+                            tr!("[F8 Стоп]", "[F8 Stop]"),
+                            input::HitTarget::DesktopStop,
+                        ),
+                        (
+                            1042,
+                            tr!("[F2 Подробнее]", "[F2 Details]"),
+                            input::HitTarget::DetailsHint,
+                        ),
+                    ] {
+                        if hints.width() + label.width() > hint_w {
+                            break;
+                        }
+                        let x = frame.hints.x + hints.width() as u16;
+                        let style = if self.is_hovered(id) {
+                            Style::brand().with_bg(render::CHIP_BG)
+                        } else {
+                            Style::fg(render::WARN)
+                        };
+                        hints.push(label, style.bold());
+                        self.hits.push(
+                            layout::Rect::new(x, frame.hints.y, label.width() as u16, 1),
+                            id,
+                            target,
+                        );
+                        hints.push(" ", Style::plain());
+                    }
+                    if hints.width() + 13 < hint_w {
+                        hints.push("Computer Use", Style::dim());
+                    }
                 } else if streaming {
                     hints.extend(self.spinner_line(hint_w.saturating_sub(12)));
                 } else if self.armed {
@@ -6455,11 +6621,6 @@ impl Screen {
                             "Press Ctrl-C again to exit"
                         ),
                         Style::fg(render::WARN),
-                    );
-                } else if self.desktop_active {
-                    hints.push(
-                        tr!("F8 остановить управление окном", "F8 stop window control"),
-                        Style::fg(render::WARN).bold(),
                     );
                 } else {
                     let show_ctx_in_hints = frame.rail.is_none();
@@ -7243,7 +7404,7 @@ impl Screen {
         #[cfg(unix)]
         let release = release || self.enhanced_keys;
         while event::poll(Duration::ZERO)? {
-            let ev = event::read()?;
+            let ev = read_terminal_event()?;
             if let Event::Key(key) = ev {
                 if key.kind == KeyEventKind::Release {
                     if key.code == KeyCode::Esc {
@@ -7589,10 +7750,15 @@ impl Screen {
                 self.draw(history, None, model, directory)?;
             }
 
-            if !event::poll(Duration::from_millis(40))? {
+            self.animate_tabs(history)?;
+            if !event::poll(Duration::from_millis(20))? {
+                #[cfg(windows)]
+                if self.check_image_chord() {
+                    self.draw(history, None, model, directory)?;
+                }
                 continue;
             }
-            let ev = event::read()?;
+            let ev = read_terminal_event()?;
             if ignored_event(&ev) {
                 continue;
             }
@@ -7861,10 +8027,15 @@ impl Screen {
             } else {
                 Duration::from_millis(16)
             };
+            self.animate_tabs(history)?;
             if !event::poll(wait)? {
+                #[cfg(windows)]
+                {
+                    redraw |= self.check_image_chord();
+                }
                 continue;
             }
-            let ev = event::read()?;
+            let ev = read_terminal_event()?;
             if ignored_event(&ev) {
                 continue;
             }
@@ -8154,7 +8325,7 @@ impl Screen {
                 dirty = true;
             }
             if event::poll(Duration::from_millis(45))? {
-                match event::read()? {
+                match read_terminal_event()? {
                     Event::Key(key) if key.kind == KeyEventKind::Release => {
                         if key.code == KeyCode::Esc {
                             self.escape.held = false;
@@ -8845,7 +9016,7 @@ impl Screen {
         if !event::poll(Duration::from_millis(55))? {
             return Ok(false);
         }
-        match event::read()? {
+        match read_terminal_event()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 let key = normalize_key(key);
                 if key.code == KeyCode::F(6) {
@@ -9732,7 +9903,7 @@ impl Screen {
         }
         // Drain stale buffered events without discarding an Esc/Ctrl+C stop request!
         while event::poll(Duration::ZERO)? {
-            let ev = event::read()?;
+            let ev = read_terminal_event()?;
             if in_turn && let Event::Key(key) = ev {
                 if key.kind == KeyEventKind::Release {
                     if key.code == KeyCode::Esc {
@@ -10582,6 +10753,7 @@ impl Screen {
         let display = execute!(
             io::stdout(),
             DisableMouseCapture,
+            event::DisableFocusChange,
             DisableBracketedPaste,
             SetAttribute(Attribute::Reset),
             ResetColor,
@@ -10601,6 +10773,7 @@ fn restore_terminal() {
     let _ = execute!(
         io::stdout(),
         DisableMouseCapture,
+        event::DisableFocusChange,
         DisableBracketedPaste,
         SetAttribute(Attribute::Reset),
         ResetColor,
@@ -10628,6 +10801,7 @@ fn enter() -> io::Result<()> {
         io::stdout(),
         EnterAlternateScreen,
         Hide,
+        event::EnableFocusChange,
         EnableBracketedPaste,
         EnableMouseCapture
     )
@@ -10671,9 +10845,19 @@ fn is_paste_key(event: &Event) -> bool {
     is_paste_key_event(*key)
 }
 
+fn read_terminal_event() -> io::Result<Event> {
+    let ev = event::read()?;
+    #[cfg(windows)]
+    wt_paste::track(&ev);
+    Ok(ev)
+}
+
+#[cfg(windows)]
+mod wt_paste;
+
 fn read_ui_event() -> io::Result<Event> {
     loop {
-        let event = event::read()?;
+        let event = read_terminal_event()?;
         if !ignored_event(&event) {
             return Ok(event);
         }
@@ -11151,6 +11335,9 @@ mod tests {
             temporary: false,
             approval_card: false,
             tab_bar: Vec::new(),
+            resume_bg_poll: false,
+            tab_clock: Instant::now(),
+            tab_phase: 0,
             tab_bar_has_closed: false,
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,

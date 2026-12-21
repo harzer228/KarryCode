@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0-pre.211201
+
+- Press Ctrl+F8 to stop Windows control from any app. F8 still works inside the terminal.
+- Redesigned the Windows Computer Use indicator with an animated pointer and individual shortcut keys. It respects Windows animation settings and leaves the active window focused.
+- Added visual desktop overviews assembled from permitted windows with protected browsers masked. Stale input is canceled and returns a fresh observation. Focus can restore a minimized window.
+- Added native updates from the saved package folder, plugin tool listings in `/tools` and argument validation after OpenCode hooks.
+- Added `/plugins` and the `plugin` CLI, scoped server plugin approvals, Node.js 24 isolation and OpenCode session and tool hooks.
+- Added separate Windows grants for personal browsers and desktop layout, `/computer`, focus, right and double clicks, and UI Automation verification after input.
+- Moved tab indicators next to the close button and animated running tabs every 100 ms. Added a focused Windows Terminal image paste fallback, including recovery from invalid clipboard formats.
+- Clarified project-relative paths in file tool descriptions, suggested `list` when reading a directory, and kept repeated-failure guidance out of visible error messages.
+- Disabled tools for a turn containing only a recognized greeting.
+
 ## 1.0
 
 First stable release of KarryCode CLI — featuring the redesigned two-column terminal interface, concurrent session tabs, read-version conflict protection, Windows AppContainer sandbox fixes, reply metrics, animated compaction, and contributions from the community.

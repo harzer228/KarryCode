@@ -61,6 +61,8 @@ pub(in crate::native) enum HitTarget {
     AccessButton,
     CommandsButton,
     DetailsHint,
+    DesktopPause,
+    DesktopStop,
     ContextHint,
     DismissNotice,
     RetractQueued,

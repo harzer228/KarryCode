@@ -3,7 +3,7 @@ use std::{ffi::OsString, path::PathBuf};
 
 pub const USAGE: &str = "Usage: karrycode [folder]
        karrycode [folder] -p <task>
-       karrycode --version
+       karrycode plugin add|list|enable|disable|update|remove|check|rollback [source or id] [--global] [--yes]\n       karrycode --version
 
 Options:
   -p, --print <task>  Run one task without the interactive console, print the

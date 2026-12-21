@@ -280,6 +280,17 @@ pub(super) fn probe_cancellable(
         extension,
         shared_profile,
     );
+    if first.is_err()
+        && extension
+        && exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("node.exe"))
+    {
+        let staged = temp.join("work/.karrycode-runtime/node.exe");
+        std::fs::create_dir_all(staged.parent().unwrap())?;
+        std::fs::copy(&exe, &staged)?;
+        return probe_executable(temp, relative, &staged, cancel, 5, true, shared_profile);
+    }
     if first.is_ok() || !can_stage_runtime(&exe) {
         return first;
     }
@@ -592,10 +603,17 @@ fn execute_inner(
     // can read HKLM\SOFTWARE\Microsoft\PowerShell while staying confined by the 0-capability
     // AppContainer SID (no host files, no user profile, no network).
     let no_general_packages = 1u32;
-    let mut attributes = Attributes::new(if isolated_extension { 3 } else { 2 })?;
+    // Node initializes Winsock even for local filesystem IPC. LPAC hides its registry
+    // providers (WSAStartup 10107). Use the same zero-capability AppContainer as
+    // shell tasks for Node, retaining the extension-only environment and job limits.
+    let low_privilege = isolated_extension
+        && !exe
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("node.exe"));
+    let mut attributes = Attributes::new(if low_privilege { 3 } else { 2 })?;
     attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
     attributes.set(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, &security)?;
-    if isolated_extension {
+    if low_privilege {
         attributes.set(
             PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY,
             &no_general_packages,

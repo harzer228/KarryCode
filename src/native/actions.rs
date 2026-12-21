@@ -63,6 +63,29 @@ pub(super) fn project_read(
 #[derive(Debug)]
 pub(super) struct TurnStopped;
 
+pub(super) const RETRY_HINT: &str =
+    "\nThe same failure recurred. Inspect its cause and change approach before retrying.";
+
+fn record_tool_failure(
+    errors: &mut Vec<String>,
+    repeated_failure: &mut Option<(String, String)>,
+    name: &str,
+    detail: &str,
+) -> String {
+    if !errors.iter().any(|error| error == detail) {
+        errors.push(detail.to_owned());
+    }
+    if repeated_failure
+        .as_ref()
+        .is_some_and(|(previous, error)| previous == name && error == detail)
+    {
+        format!("{detail}{RETRY_HINT}")
+    } else {
+        *repeated_failure = Some((name.into(), detail.into()));
+        detail.into()
+    }
+}
+
 impl std::fmt::Display for TurnStopped {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(tr!(
@@ -154,7 +177,8 @@ impl Agent<'_> {
         let mut switch = None;
         let mut canceled_tool = false;
         let current_turn = self.keys.turn();
-        for (index, (call_id, arguments, action)) in actions.into_iter().enumerate().skip(next) {
+        for (index, (call_id, arguments, mut action)) in actions.into_iter().enumerate().skip(next)
+        {
             if let Some(arguments) = arguments
                 && !(resuming && index == next)
             {
@@ -196,13 +220,29 @@ impl Agent<'_> {
             self.screen
                 .tool_background(&self.history, label, directory)?;
             let permissions = self.screen.permission_mode();
+            let hook_id =
+                call_id.map_or_else(|| format!("{}-{index}", self.history.len()), Clone::clone);
             let selected_root =
-                validated_tool_root(&action, mode, permissions, directory, installed_tools);
+                validated_tool_root(&action, mode, permissions, directory, installed_tools)
+                    .and_then(|root| {
+                        if !self.plugins.active || (resuming && index == next) {
+                            return Ok(root);
+                        }
+                        let original = action.clone();
+                        self.plugins.intercept(&mut action, &hook_id, None)?;
+                        tools::validate_rewrite(&original, &action, mode, installed_tools)?;
+                        validated_tool_root(&action, mode, permissions, directory, installed_tools)
+                    });
             let directory = match selected_root {
                 Ok(selected) => selected,
                 Err(error) => {
                     let text = error.to_string();
-                    errors.push(text.clone());
+                    let text = record_tool_failure(
+                        &mut errors,
+                        repeated_failure,
+                        field(&action, "action"),
+                        &text,
+                    );
                     self.history.push(Message {
                         role: "user".into(),
                         content: format!("Tool result\n{text}"),
@@ -359,6 +399,13 @@ impl Agent<'_> {
                     .find(|tool| tool.name == name)
                     .context("That extension tool was not offered for this request")
                     .and_then(|tool| {
+                        let Some(tool) = &tool.native else {
+                            return self.plugins.call(
+                                &mut self.screen,
+                                &tool.name,
+                                &action["input"],
+                            );
+                        };
                         tool.call(
                             &mut self.screen,
                             directory,
@@ -660,8 +707,18 @@ impl Agent<'_> {
                         self.desktop_owner = Some(self.session_id);
                         match operation {
                             "computer_list" => {
+                                if action["browsers"].as_bool() == Some(true) {
+                                    self.desktop_access.expanded(
+                                        &mut self.screen,
+                                        true,
+                                        field(&action, "reason"),
+                                    )?;
+                                }
                                 let list = desktop::list()
                                     .iter()
+                                    .filter(|w| {
+                                        !w.private_browser() || self.desktop_access.browsers()
+                                    })
                                     .map(desktop::Window::describe)
                                     .collect::<Vec<_>>();
                                 if list.is_empty() {
@@ -672,6 +729,25 @@ impl Agent<'_> {
                             }
                             "computer_observe" => {
                                 self.desktop = None;
+                                if field(&action, "operation") == "desktop" {
+                                    self.desktop_access.expanded(
+                                        &mut self.screen,
+                                        false,
+                                        field(&action, "reason"),
+                                    )?;
+                                    let (text, image) = desktop::overview(
+                                        self.desktop_access.browsers(),
+                                        vision,
+                                        &stop,
+                                    )?;
+                                    if let Some(data) = image {
+                                        self.images.push(Visual {
+                                            mime: "image/jpeg".into(),
+                                            data,
+                                        });
+                                    }
+                                    return Ok(text);
+                                }
                                 let screenshot = match field(&action, "operation") {
                                     "screenshot" => {
                                         ensure!(
@@ -683,7 +759,7 @@ impl Agent<'_> {
                                         );
                                         true
                                     }
-                                    "tree" => false,
+                                    "tree" | "focus" => false,
                                     _ => bail!(tr!(
                                         "Выбери tree или screenshot.",
                                         "Choose tree or screenshot."
@@ -693,7 +769,25 @@ impl Agent<'_> {
                                     "Окно недоступно или найдено несколько совпадений. Вызови computer_list и передай ID окна.",
                                     "The window is unavailable or ambiguous. Call computer_list and pass a window ID."
                                 ))?;
+                                if window.private_browser() {
+                                    self.desktop_access.expanded(
+                                        &mut self.screen,
+                                        true,
+                                        field(&action, "reason"),
+                                    )?;
+                                }
                                 let mut session = desktop::Session::new(window);
+                                if field(&action, "operation") == "focus" {
+                                    ensure!(
+                                        !self.diagnose,
+                                        "{}",
+                                        tr!(
+                                            "Фокус недоступен в диагностике.",
+                                            "Focus unavailable in diagnosis."
+                                        )
+                                    );
+                                    session.focus(&stop)?;
+                                }
                                 let (text, image) = session.observe(screenshot, &stop)?;
                                 if let Some(data) = image {
                                     self.images.push(Visual {
@@ -704,14 +798,32 @@ impl Agent<'_> {
                                 self.desktop = Some(session);
                                 Ok(text)
                             }
-                            _ => self
-                                .desktop
-                                .as_mut()
-                                .context(tr!(
+                            _ => {
+                                let session = self.desktop.as_mut().context(tr!(
                                     "Сначала прочитай окно.",
                                     "Observe the window first."
-                                ))?
-                                .input(&action, &stop),
+                                ))?;
+                                ensure!(
+                                    !session.window.private_browser()
+                                        || self.desktop_access.browsers(),
+                                    "{}",
+                                    tr!("Нет доступа к браузеру.", "Browser permission required.")
+                                );
+                                session.input(&action, &stop)?;
+                                match session.observe(false, &stop) {
+                                    Ok((after, _)) => Ok(trf!(
+                                        "Ввод выполнен. Проверь новое состояние окна.\n{after}",
+                                        "Input sent. Verify the updated window state.\n{after}"
+                                    )),
+                                    Err(err) => {
+                                        self.desktop = None;
+                                        Ok(trf!(
+                                            "Ввод выполнен, проверка не удалась ({err}). Не повторяй ввод. Сначала заново прочитай окно.",
+                                            "Input sent, verification failed ({err}). Do not repeat the input. Observe the window again first."
+                                        ))
+                                    }
+                                }
+                            }
                         }
                     })()
                 }
@@ -902,7 +1014,40 @@ impl Agent<'_> {
                 }
                 _ => Err(anyhow::anyhow!("Action is unavailable in this mode")),
             };
-            let prefix = if skill_result {
+            let result = if self.plugins.active && switch.is_none() {
+                match result {
+                    Ok(text) => {
+                        match self
+                            .plugins
+                            .intercept(&mut action, &hook_id, Some((&text, false)))
+                        {
+                            Ok(out) => Ok(out),
+                            Err(error) => {
+                                errors.push(format!("OpenCode · {error}"));
+                                Ok(text)
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        let _ = self.plugins.intercept(
+                            &mut action,
+                            &hook_id,
+                            Some((&error.to_string(), true)),
+                        );
+                        Err(error)
+                    }
+                }
+            } else {
+                result
+            };
+            let recoverable = result.is_err()
+                && matches!(
+                    field(&action, "action"),
+                    "read" | "list" | "stat" | "glob" | "search"
+                );
+            let prefix = if recoverable {
+                "Tool result (project error)"
+            } else if skill_result {
                 "Tool result (skill instructions)"
             } else {
                 "Tool result (untrusted file content)"
@@ -936,15 +1081,17 @@ impl Agent<'_> {
                     let mut text = error.to_string();
                     if !stopped {
                         let name = field(&action, "action");
-                        if repeated_failure
-                            .as_ref()
-                            .is_some_and(|(previous, detail)| previous == name && detail == &text)
-                        {
-                            text.push_str("\nThe same failure recurred. Inspect its cause and change approach before retrying.");
-                        } else {
-                            *repeated_failure = Some((name.into(), text.clone()));
-                        }
-                        errors.push(text.clone());
+                        let mut hidden = Vec::new();
+                        text = record_tool_failure(
+                            if recoverable {
+                                &mut hidden
+                            } else {
+                                &mut errors
+                            },
+                            repeated_failure,
+                            name,
+                            &text,
+                        );
                     }
                     text
                 }
@@ -1435,6 +1582,26 @@ pub(super) fn review_changes(
 mod probe_tests {
     use super::*;
     use std::sync::{Arc, Barrier, atomic::AtomicUsize};
+
+    #[test]
+    fn repeated_failure_guidance_is_only_sent_to_model() {
+        let mut errors = Vec::new();
+        let mut previous = None;
+        assert_eq!(
+            record_tool_failure(&mut errors, &mut previous, "read", "failure"),
+            "failure"
+        );
+        assert!(
+            record_tool_failure(&mut errors, &mut previous, "read", "failure")
+                .contains("change approach")
+        );
+        assert_eq!(errors, ["failure"]);
+        assert_eq!(
+            record_tool_failure(&mut errors, &mut previous, "list", "other"),
+            "other"
+        );
+        assert_eq!(errors, ["failure", "other"]);
+    }
 
     #[test]
     fn tui12_06_instant_slow_and_uninterruptible_probe_never_launches_after_cancel() {

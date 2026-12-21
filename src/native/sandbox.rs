@@ -169,6 +169,10 @@ impl Workspace {
         })
     }
 
+    pub(super) fn plugin_work(&self) -> PathBuf {
+        self.temp.path().join("work")
+    }
+
     pub fn execute_extension(
         &self,
         command: &Command,

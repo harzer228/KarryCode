@@ -43,7 +43,8 @@ impl Agent<'_> {
         let Some(reply) = bg.pending_reply.as_ref() else {
             return false;
         };
-        if bg.step + 1 >= turn::MAX_TOOL_ROUNDS
+        if tab.plugins.active
+            || bg.step + 1 >= turn::MAX_TOOL_ROUNDS
             || bg.canceled.load(Ordering::Relaxed)
             || bg.chat_only
             || bg.progress.is_some()

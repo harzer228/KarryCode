@@ -497,14 +497,28 @@ pub(in crate::native) fn render_history_with_metrics(
                     .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
                     .unwrap_or(&m.content)
                     .trim_start()
+                    .trim_end_matches(crate::native::actions::RETRY_HINT)
                     .to_owned();
-                let failed = body.contains("Exit code") && !body.contains("Exit code 0")
+                let project_error = m.content.starts_with("Tool result (project error)\n");
+                let failed = project_error
+                    || body.contains("Exit code") && !body.contains("Exit code 0")
                     || body.contains("Код выхода") && !body.contains("Код выхода 0")
                     || body.starts_with("Error:")
                     || body.starts_with("Ошибка");
                 if let Some(last_tool) = tools.last_mut()
                     && last_tool.output.is_empty()
                 {
+                    if project_error
+                        && tools.len() >= 2
+                        && tools[tools.len() - 2].failed
+                        && tools[tools.len() - 2].output == body
+                        && tools[tools.len() - 2].name == tools.last().unwrap().name
+                    {
+                        tools.pop();
+                        idx += 1;
+                        continue;
+                    }
+                    let last_tool = tools.last_mut().unwrap();
                     last_tool.output = body;
                     last_tool.failed = failed;
                 } else {
@@ -527,7 +541,7 @@ pub(in crate::native) fn render_history_with_metrics(
                     op_counter += 1;
                     let raw_name = action["action"].as_str().unwrap_or("action");
                     let is_command = matches!(raw_name, "shell" | "run" | "run_task");
-                    let target = ["command", "path", "query", "task", "text"]
+                    let target = ["command", "path", "query", "task", "operation", "text"]
                         .iter()
                         .find_map(|k| action[*k].as_str())
                         .or_else(|| {
@@ -1251,6 +1265,9 @@ fn tool_label(raw: &str) -> &'static str {
         "shell" | "run" | "run_task" => tr!("Команда", "Command"),
         "search" | "glob" | "list" | "stat" => tr!("Поиск", "Search"),
         "web_search" | "web_fetch" => tr!("Веб", "Web"),
+        "computer_list" => tr!("Список окон", "List windows"),
+        "computer_observe" => tr!("Наблюдение за окном", "Observe window"),
+        "computer_input" => tr!("Управление компьютером", "Computer Use"),
         "ask_user" => tr!("Вопросы", "Questions"),
         _ => tr!("Действие", "Action"),
     }

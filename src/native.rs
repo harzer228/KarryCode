@@ -26,6 +26,8 @@ mod draft;
 mod effort;
 mod events;
 pub(crate) mod extensions;
+use extensions::plugins;
+pub(crate) use extensions::plugins::cli as plugin_cli;
 mod files;
 mod headless;
 mod mcp;

@@ -424,6 +424,7 @@ pub(super) fn apply(
         .collect();
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     screen: &mut ui::Screen,
     provider: &Provider,
@@ -431,15 +432,23 @@ pub(super) fn run(
     history: &mut Vec<Message>,
     wire: &mut WireCalls,
     trigger: Trigger,
+    plugins: &mut super::plugins::Session,
     estimate: impl Fn(&[Message], &WireCalls) -> Option<u32>,
 ) -> Result<Outcome> {
     let overhead = estimate(&[], &WireCalls::new()).unwrap_or_default();
-    let Some(plan) = plan(provider, history, wire, overhead, trigger) else {
+    let Some(mut plan) = plan(provider, history, wire, overhead, trigger) else {
         if trigger == Trigger::Manual {
             screen.notice(tr!("Пока нечего сжимать.", "Nothing to compact yet."));
         }
         return Ok(Outcome::Skipped);
     };
+    if !provider.chat_only {
+        match plugins.hook("compaction", serde_json::json!({})) {
+            Ok(text) if !text.is_empty() => plan.entries.push(text),
+            Err(error) => chat_error(history, "OpenCode", error),
+            _ => (),
+        }
+    }
     let before = estimate(history, wire);
     let input_limit = provider.input_limit().max(1);
     let before_tokens = before.unwrap_or_else(|| {

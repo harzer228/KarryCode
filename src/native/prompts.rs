@@ -37,7 +37,7 @@ pub(super) fn system(provider: &Provider, mode: RequestMode, extra: &str) -> Str
     } else if mode.diagnose {
         "Investigate the reported problem with the available read-only tools. Separate observations, likely causes and the next check. State why a diagnosis is provisional when evidence is incomplete."
     } else {
-        "For project work, start by inspecting the project and AGENTS.md. Track multi-step work with plan and keep its statuses current. Finish with the result, checks actually run, and any remaining blockers. Prefer read, read_many, search and glob for inspection. Use apply_patch or apply_changes for edits, run_task for standard tasks and shell for other commands. Use web_search for internet research. Retry transient failures once, then change approach."
+        "For greetings and other conversational messages with no project task, respond conversationally without inspecting the project or calling tools. For project work, start by inspecting the project and AGENTS.md. Track multi-step work with plan and keep its statuses current. Finish with the result, checks actually run, and any remaining blockers. Prefer read, read_many, search and glob for inspection. Use apply_patch or apply_changes for edits, run_task for standard tasks and shell for other commands. Use web_search for internet research. Retry transient failures once, then change approach."
     };
     let mut prompt = format!("{COMMON}\n{role}");
     if mode.headless {
@@ -52,4 +52,38 @@ pub(super) fn system(provider: &Provider, mode: RequestMode, extra: &str) -> Str
     }
     prompt.push_str(extra);
     prompt
+}
+
+pub(super) fn greeting_only(text: &str) -> bool {
+    let normalized = text
+        .trim_matches(|c: char| c.is_whitespace() || ".,!?…👋".contains(c))
+        .to_lowercase();
+    matches!(
+        normalized.as_str(),
+        "привет"
+            | "здравствуй"
+            | "здравствуйте"
+            | "дарова"
+            | "здарова"
+            | "здорово"
+            | "добрый день"
+            | "доброе утро"
+            | "добрый вечер"
+            | "hi"
+            | "hello"
+            | "hey"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn greetings_do_not_swallow_tasks() {
+        assert!(greeting_only(" Дарова! 👋"));
+        assert!(greeting_only("Hello"));
+        assert!(!greeting_only("Привет, проверь проект"));
+        assert!(!greeting_only("/continue"));
+    }
 }

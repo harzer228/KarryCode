@@ -319,6 +319,9 @@ pub(in crate::native) struct TabState {
     pub authoring: bool,
     pub last_check: Option<String>,
     pub keys: events::KeyGen,
+    #[cfg(windows)]
+    pub desktop_access: super::desktop::Access,
+    pub plugins: super::plugins::Session,
     pub browser_enabled: bool,
     pub ui: ui::TabUiState,
 }
@@ -348,6 +351,9 @@ impl TabState {
             authoring: false,
             last_check: None,
             keys: events::KeyGen::for_session(session_id),
+            #[cfg(windows)]
+            desktop_access: Default::default(),
+            plugins: Default::default(),
             browser_enabled: true,
             ui: ui::TabUiState::fresh(session_id),
         }
@@ -384,6 +390,9 @@ impl TabState {
             authoring: false,
             last_check: None,
             keys: events::KeyGen::for_session(session_id),
+            #[cfg(windows)]
+            desktop_access: Default::default(),
+            plugins: Default::default(),
             browser_enabled: true,
             ui: ui_state,
         }

@@ -46,6 +46,12 @@ if ($Uninstall) {
 }
 
 $assetName = 'karrycode-windows-x64.exe'
+$manifest = 'SHA256SUMS'
+if ($KarryCodeVersion -cmatch '^v[0-9]+\.[0-9]+(?:\.[0-9]+)?-[a-zA-Z0-9-]+\.[0-9]{6}$') {
+    $preview = $KarryCodeVersion.Substring(1)
+    $assetName = "karrycode-$preview-windows-x64.exe"
+    $manifest = "SHA256SUMS-$preview"
+}
 $base = if ($KarryCodeVersion) {
     "https://github.com/$repo/releases/download/$KarryCodeVersion"
 } else {
@@ -58,7 +64,7 @@ $download = Join-Path $bin "$nonce.exe"
 $sums = Join-Path $bin "$nonce.sha256"
 $backup = Join-Path $bin "$nonce.previous"
 try {
-    Invoke-WebRequest -Uri "$base/SHA256SUMS" -UseBasicParsing -OutFile $sums
+    Invoke-WebRequest -Uri "$base/$manifest" -UseBasicParsing -OutFile $sums
     $checksumPattern = '^[a-fA-F0-9]{64} [ *]' + [regex]::Escape($assetName) + '$'
     $checksumLines = @(Get-Content -LiteralPath $sums | Where-Object { $_ -cmatch $checksumPattern })
     if ($checksumLines.Count -ne 1) { throw "The release has no unique SHA-256 for $assetName." }

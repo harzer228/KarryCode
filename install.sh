@@ -15,22 +15,32 @@ case "${1:-}" in
         printf '%s\n' "KarryCode removed. Your profile was kept."
         exit 0
         ;;
-    '') ;;
-    *) die 'Usage: install.sh [--uninstall]' ;;
+    --version)
+        [ "$#" -eq 2 ] || die 'Specify a release tag after --version.'
+        tag=$2
+        ;;
+    '')
+        latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
+        case "$latest" in
+            "$repo/releases/tag/"v*) tag=${latest##*/} ;;
+            *) die 'Unexpected GitHub release URL.' ;;
+        esac
+        ;;
+    *) die 'Usage: install.sh [--version TAG | --uninstall]' ;;
 esac
-
-latest=$(curl -fsSL -o /dev/null -w '%{url_effective}' "$repo/releases/latest")
-case "$latest" in
-    "$repo/releases/tag/"v*) tag=${latest##*/} ;;
-    *) die 'Unexpected GitHub release URL.' ;;
-esac
-case "$tag" in *[!A-Za-z0-9.-]*) die 'Invalid release tag.' ;; esac
+case "$tag" in ''|*[!A-Za-z0-9.-]*) die 'Invalid release tag.' ;; esac
+printf '%s\n' "$tag" | grep -Eq '^v[0-9]+\.[0-9]+(\.[0-9]+)?(-[a-zA-Z0-9.-]+)?$' || die 'Invalid release tag.'
+archive=karrycode-linux-x64.tar.gz
+manifest=SHA256SUMS
+if printf '%s\n' "$tag" | grep -Eq -- '-[a-zA-Z0-9-]+\.[0-9]{6}$'; then
+    archive="karrycode-${tag#v}-linux-x64.tar.gz"
+    manifest="SHA256SUMS-${tag#v}"
+fi
 
 mkdir -p -- "$bin"
 stage=$(mktemp -d "$bin/.karrycode-install.XXXXXX")
-trap 'rm -f -- "$stage/SHA256SUMS" "$stage/karrycode-linux-x64.tar.gz" "$stage/karrycode"; rmdir -- "$stage"' EXIT
-archive=karrycode-linux-x64.tar.gz
-curl -fsSL "$repo/releases/download/$tag/SHA256SUMS" -o "$stage/SHA256SUMS"
+trap 'rm -f -- "$stage/SHA256SUMS" "$stage/$archive" "$stage/karrycode"; rmdir -- "$stage"' EXIT
+curl -fsSL "$repo/releases/download/$tag/$manifest" -o "$stage/SHA256SUMS"
 curl -fsSL "$repo/releases/download/$tag/$archive" -o "$stage/$archive"
 expected=$(awk -v filename="$archive" '$2 == filename && NF == 2 {print $1}' "$stage/SHA256SUMS")
 actual=$(sha256sum "$stage/$archive")

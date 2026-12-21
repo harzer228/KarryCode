@@ -57,6 +57,7 @@ pub(super) struct Agent<'a> {
     pub(super) results: project_tools::Results,
     pub(super) creator: extensions::Creator,
     pub(super) authoring: bool,
+    pub(super) plugins: plugins::Session,
     pub(super) registry: extensions::Registry,
     pub(super) packs: Vec<(String, appearance::Appearance)>,
     pub(super) last_check: Option<String>,
@@ -341,6 +342,7 @@ impl<'a> Agent<'a> {
             profile,
             proposed_plan,
             registry,
+            plugins: Default::default(),
             results,
             resume_turn,
             root,
@@ -455,6 +457,17 @@ impl<'a> Agent<'a> {
                             description: String::new(),
                         });
                     }
+                    if !self.diagnose && !self.planning && !self.recovery {
+                        for (name, description) in
+                            plugins::tool_summaries(&self.state.settings.plugins, directory)
+                        {
+                            mention_sources.push(ui::MentionSource {
+                                kind: ui::MentionKind::Tool,
+                                name: name.clone(),
+                                description: description.clone(),
+                            });
+                        }
+                    }
                     for ext in &tools {
                         mention_sources.push(ui::MentionSource {
                             kind: ui::MentionKind::Tool,
@@ -531,9 +544,21 @@ impl<'a> Agent<'a> {
             self.screen.sync_overview(&self.plan, directory);
             self.screen.set_background_active(!self.bg_turns.is_empty());
             self.sync_tab_bar();
-            let input_opt = self
-                .screen
-                .input(&self.history, &label, directory, self.diagnose)?;
+            let input_opt = loop {
+                let input = self
+                    .screen
+                    .input(&self.history, &label, directory, self.diagnose)?;
+                if input.as_deref().and_then(tabs::parse_control) != Some(tabs::TabCommand::PollBg)
+                {
+                    break input;
+                }
+                if self.poll_background_turns()? {
+                    self.sync_tab_bar();
+                } else {
+                    self.screen.resume_bg_poll = true;
+                }
+                self.screen.set_background_active(!self.bg_turns.is_empty());
+            };
             self.flush_default_permission()?;
             let Some(mut input) = input_opt else {
                 break;
@@ -577,6 +602,7 @@ impl<'a> Agent<'a> {
                                 .tools(RequestMode::default())
                                 .into_iter()
                                 .find(|tool| tool.name == name)
+                                .and_then(|tool| tool.native)
                         {
                             match tool.call(
                                 &mut self.screen,
@@ -655,7 +681,7 @@ impl<'a> Agent<'a> {
             let turn_mode = self.screen.dialog_mode();
             self.reload_models()?;
             let resolved = self.resolve_effective(directory, turn_mode);
-            let turn_resolved = match resolved {
+            let mut turn_resolved = match resolved {
                 Ok(Some(resolved)) => resolved,
                 Err(error) => {
                     chat_error(
@@ -720,6 +746,15 @@ impl<'a> Agent<'a> {
                 attachment_bytes,
                 draft: pending_draft,
             } = submission;
+            if !continuing
+                && user_parts
+                    .iter()
+                    .all(|p| matches!(p, draft::PreparedPart::Text(_)))
+                && attachment_bytes == 0
+                && prompts::greeting_only(&content)
+            {
+                turn_resolved.provider.chat_only = true;
+            }
             let prepared_check = draft::Prepared {
                 content: content.clone(),
                 display: display.clone(),
@@ -1137,7 +1172,7 @@ impl<'a> Agent<'a> {
     pub(super) fn stash_active_tab(&mut self) {
         #[cfg(windows)]
         {
-            self.desktop_access.reset_chat();
+            self.desktop_access.end_turn();
             self.desktop = None;
             if self.desktop_owner == Some(self.session_id) {
                 self.desktop_owner = None;
@@ -1146,6 +1181,8 @@ impl<'a> Agent<'a> {
         }
         self.preview = None;
         let state = tabs::TabState {
+            #[cfg(windows)]
+            desktop_access: std::mem::take(&mut self.desktop_access),
             session_id: self.session_id,
             history: std::mem::take(&mut self.history),
             directory: self.directory.clone(),
@@ -1168,6 +1205,7 @@ impl<'a> Agent<'a> {
             authoring: std::mem::take(&mut self.authoring),
             last_check: self.last_check.take(),
             keys: self.keys,
+            plugins: std::mem::take(&mut self.plugins),
             browser_enabled: self.browser_enabled,
             ui: self.screen.take_tab_ui(),
         };
@@ -1197,6 +1235,11 @@ impl<'a> Agent<'a> {
                 .with_permission_mode(def_mode)
         };
         let dir_changed = next.directory != self.directory;
+        #[cfg(windows)]
+        {
+            self.desktop_access = next.desktop_access;
+        }
+        self.plugins = next.plugins;
         self.session_id = next.session_id;
         self.history = next.history;
         self.directory = next.directory;
@@ -1410,6 +1453,13 @@ impl<'a> Agent<'a> {
                 self.activate_tab_state(next_id)?;
             }
         }
+        if let Some(tab) = self.tab_states.get_mut(&target_id) {
+            tab.plugins = Default::default();
+            #[cfg(windows)]
+            {
+                tab.desktop_access = Default::default();
+            }
+        }
         Ok(())
     }
     /// Builds the user message for a turn: an approved plan, a `/skill` request or the
@@ -1612,7 +1662,10 @@ pub(super) fn recovery_allows(command: &str) -> bool {
     !command.starts_with('/') || catalog::route(command, catalog::Scope::recovery()).is_some()
 }
 
-fn load_start_state(work: &Path, recovery: bool) -> Result<(State, Option<anyhow::Error>)> {
+pub(super) fn load_start_state(
+    work: &Path,
+    recovery: bool,
+) -> Result<(State, Option<anyhow::Error>)> {
     let fallback = || State {
         web: web::Settings::builtin(),
         ..State::default()
