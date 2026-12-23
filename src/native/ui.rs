@@ -12,12 +12,16 @@ mod layout;
 #[cfg(test)]
 mod legacy_tests;
 mod models;
+mod motion;
 mod overview;
 mod picker;
 mod render;
 mod selection;
+mod start;
 mod status;
 pub(super) mod theme;
+
+pub(in crate::native) use start::StartInfo;
 
 use super::{
     Message,
@@ -42,7 +46,7 @@ use crossterm::{
         EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
-pub(super) use models::{ModelAction, ModelEdit, ReasoningPick};
+pub(super) use models::{ModelAction, ModelEdit, ProviderAction, ReasoningPick};
 use render::{Line, Style};
 use selection::{Selection, Viewport};
 use std::{
@@ -614,14 +618,30 @@ impl EscapeGate {
     }
 }
 
+#[cfg(test)]
 fn tab_mark(conflict: bool, asking: bool, busy: bool, done: bool, phase: u64) -> &'static str {
+    tab_mark_for(conflict, asking, busy, done, phase, true)
+}
+
+fn tab_mark_for(
+    conflict: bool,
+    asking: bool,
+    busy: bool,
+    done: bool,
+    phase: u64,
+    animated: bool,
+) -> &'static str {
     const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
     if conflict {
         "!"
     } else if asking {
         "?"
     } else if busy {
-        FRAMES[(phase % 10) as usize]
+        if animated {
+            FRAMES[(phase % 10) as usize]
+        } else {
+            "•"
+        }
     } else if done {
         "✓"
     } else {
@@ -635,6 +655,7 @@ fn tab_indicators_keep_one_column_and_prioritize_decisions() {
         let mark = tab_mark(false, false, true, false, tick);
         assert_eq!(mark.width(), 1);
         assert_ne!(mark, tab_mark(false, false, true, false, tick + 1));
+        assert_eq!(tab_mark_for(false, false, true, false, tick, false), "•");
         assert_eq!(tab_mark(false, true, true, false, tick), "?");
         assert_eq!(tab_mark(true, true, true, false, tick), "!");
     }
@@ -724,6 +745,13 @@ struct MenuItem {
     kind: MenuKind,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) enum QueueTiming {
+    #[default]
+    AfterTurn,
+    AfterStep,
+}
+
 pub struct Screen {
     draft: Draft,
     submitted_draft: Option<Draft>,
@@ -742,12 +770,13 @@ pub struct Screen {
     last_details_key: Option<super::events::OpKey>,
     last_summary_key: Option<super::events::OpKey>,
     queued: Option<Draft>,
+    queued_timing: QueueTiming,
     submit_queued: bool,
     deferred: Option<String>,
     pub(super) active_tool: Option<String>,
     task_epoch: Instant,
     task_tick: u128,
-    task_rows: Vec<(usize, u16, Style)>,
+    task_rows: Vec<overview::TaskAnimRow>,
     activity_row: Option<(usize, usize, usize)>,
     submitted: Vec<Draft>,
     nav: Option<usize>,
@@ -799,11 +828,21 @@ pub struct Screen {
     frame_out: Vec<u8>,
     last_model: String,
     last_streaming: bool,
+    last_start_screen: bool,
+    start_hero_y: Option<usize>,
+    start_info: start::StartInfo,
+    git_branch_cache: Option<(std::path::PathBuf, Option<String>)>,
     header_rect: Option<layout::Rect>,
+    logo_rect: Option<(usize, usize)>,
+    logo_clock: Instant,
+    logo_phase: u64,
+    logo_was_active: bool,
     permission_mode: super::permissions::Mode,
     default_permission_mode: super::permissions::Mode,
     default_permission_dirty: bool,
     reply_metrics: super::settings::ReplyMetricsMode,
+    animations: super::settings::AnimationMode,
+    animations_forced_off: bool,
     dialog_mode: DialogMode,
     recovery: bool,
     temporary: bool,
@@ -828,6 +867,7 @@ pub(in crate::native) struct TabUiState {
     submitted_draft: Option<Draft>,
     pub saved_draft: Option<Draft>,
     pub queued: Option<Draft>,
+    pub queued_timing: QueueTiming,
     pub submit_queued: bool,
     deferred: Option<String>,
     submitted: Vec<Draft>,
@@ -859,6 +899,7 @@ impl TabUiState {
         self.turn = None;
         self.pending_questions = None;
         self.submit_queued = false;
+        self.queued_timing = QueueTiming::AfterTurn;
         if let Some(queued) = self.queued.take() {
             self.draft.prepend_queued(queued);
         }
@@ -870,6 +911,7 @@ impl TabUiState {
             submitted_draft: None,
             saved_draft: None,
             queued: None,
+            queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
             deferred: None,
             submitted: Vec::new(),
@@ -967,6 +1009,7 @@ impl Screen {
             last_details_key: None,
             last_summary_key: None,
             queued: None,
+            queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
             deferred: None,
             submitted: Vec::new(),
@@ -1019,16 +1062,26 @@ impl Screen {
             frame_out: Vec::new(),
             last_model: String::new(),
             last_streaming: false,
+            last_start_screen: false,
+            start_hero_y: None,
+            start_info: start::StartInfo::default(),
+            git_branch_cache: None,
             active_tool: None,
             task_epoch: Instant::now(),
             task_tick: 0,
             task_rows: Vec::new(),
             activity_row: None,
             header_rect: None,
+            logo_rect: None,
+            logo_clock: Instant::now(),
+            logo_phase: 0,
+            logo_was_active: false,
             permission_mode: Default::default(),
             default_permission_mode: Default::default(),
             default_permission_dirty: false,
             reply_metrics: Default::default(),
+            animations: Default::default(),
+            animations_forced_off: false,
             dialog_mode: DialogMode::Agent,
             recovery: false,
             temporary: false,
@@ -1055,6 +1108,7 @@ impl Screen {
     pub(super) fn update_panel_hover(&mut self, panel: &Panel, col: u16, row: u16) -> bool {
         let next = match panel.classify(col, row) {
             PanelTarget::Close => Some(PanelTarget::Close),
+            PanelTarget::FooterAction => Some(PanelTarget::FooterAction),
             PanelTarget::Row(r) => Some(PanelTarget::Row(r)),
             PanelTarget::Outside | PanelTarget::Frame => None,
         };
@@ -1139,6 +1193,7 @@ impl Screen {
             submitted_draft: self.submitted_draft.take(),
             saved_draft: self.saved_draft.take(),
             queued: self.queued.take(),
+            queued_timing: std::mem::take(&mut self.queued_timing),
             submit_queued: std::mem::take(&mut self.submit_queued),
             deferred: self.deferred.take(),
             submitted: std::mem::take(&mut self.submitted),
@@ -1170,6 +1225,7 @@ impl Screen {
         self.submitted_draft = ui.submitted_draft;
         self.saved_draft = ui.saved_draft;
         self.queued = ui.queued;
+        self.queued_timing = ui.queued_timing;
         self.submit_queued = ui.submit_queued;
         self.deferred = ui.deferred;
         self.task_epoch = Instant::now();
@@ -1373,6 +1429,21 @@ impl Screen {
         self.has_background_turns = active;
     }
 
+    pub(in crate::native) fn set_start_info(&mut self, info: start::StartInfo) {
+        self.start_info = info;
+    }
+
+    fn cached_git_branch(&mut self, directory: &Path) -> Option<String> {
+        if let Some((cached_dir, branch)) = &self.git_branch_cache
+            && cached_dir == directory
+        {
+            return branch.clone();
+        }
+        let branch = start::detect_git_branch(directory);
+        self.git_branch_cache = Some((directory.to_path_buf(), branch.clone()));
+        branch
+    }
+
     pub(super) fn confirm_clear_conversation(&mut self) -> Result<bool> {
         let options = [
             tr!("Отмена", "Cancel").into(),
@@ -1382,44 +1453,62 @@ impl Screen {
     }
 
     fn queue_current_draft(&mut self) -> Result<()> {
-        let (title, options, confirm) = if let Some(old) = &self.queued {
+        let timing = if let Some(old) = &self.queued {
             let preview = clip(&sanitize_text(&old.plain()), 40);
-            (
-                trf!(
-                    "Заменить сообщение в очереди? · {preview}",
-                    "Replace queued message? · {preview}"
-                ),
-                [
-                    tr!("Оставить оба как есть", "Keep both as they are").into(),
-                    tr!("Заменить", "Replace").into(),
-                ],
-                1,
-            )
+            let title = trf!(
+                "Заменить сообщение в очереди? · {preview}",
+                "Replace queued message? · {preview}"
+            );
+            let options = [
+                tr!("Оставить оба как есть", "Keep both as they are").into(),
+                tr!("Заменить (в очередь)", "Replace (after turn)").into(),
+                tr!("Заменить (сразу после шага)", "Replace (after step)").into(),
+            ];
+            let was_approval = std::mem::replace(&mut self.approval_card, true);
+            let picked = self.choose(&title, &options);
+            self.approval_card = was_approval;
+            match picked? {
+                Some(1) => Some(QueueTiming::AfterTurn),
+                Some(2) => Some(QueueTiming::AfterStep),
+                _ => None,
+            }
         } else {
             let preview = clip(&sanitize_text(&self.draft.plain()), 48);
-            (
-                trf!(
-                    "Поставить в очередь? · {preview}",
-                    "Queue next message? · {preview}"
-                ),
-                [
-                    tr!("Поставить в очередь", "Queue message").into(),
-                    tr!("Оставить в черновике", "Keep in draft").into(),
-                ],
-                0,
-            )
+            let title = trf!(
+                "Поставить в очередь? · {preview}",
+                "Queue next message? · {preview}"
+            );
+            let options = [
+                tr!("Поставить в очередь", "Queue message").into(),
+                tr!(
+                    "Отправить сразу после шага",
+                    "Send right after current step"
+                )
+                .into(),
+                tr!("Оставить в черновике", "Keep in draft").into(),
+            ];
+            let was_approval = std::mem::replace(&mut self.approval_card, true);
+            let picked = self.choose(&title, &options);
+            self.approval_card = was_approval;
+            match picked? {
+                Some(0) => Some(QueueTiming::AfterTurn),
+                Some(1) => Some(QueueTiming::AfterStep),
+                _ => None,
+            }
         };
-        let was_approval = std::mem::replace(&mut self.approval_card, true);
-        let picked = self.choose(&title, &options);
-        self.approval_card = was_approval;
-        if picked? == Some(confirm) {
+        if let Some(timing) = timing {
             self.queued = Some(std::mem::take(&mut self.draft));
+            self.queued_timing = timing;
             self.submit_queued = false;
             // The clickable banner is the single source of queue status. A
             // separate notice could outlive a failed or background request.
             self.notice.clear();
         }
         Ok(())
+    }
+
+    pub(in crate::native) fn has_after_step_queued(&self) -> bool {
+        self.queued.is_some() && self.queued_timing == QueueTiming::AfterStep
     }
 
     /// Arms a previously confirmed queued draft to submit on the next idle `input()` call.
@@ -1433,6 +1522,7 @@ impl Screen {
     /// Returns any queued message back into the draft without clobbering newer draft text.
     pub(in crate::native) fn return_queued_to_draft(&mut self) -> bool {
         self.submit_queued = false;
+        self.queued_timing = QueueTiming::AfterTurn;
         let Some(queued) = self.queued.take() else {
             return false;
         };
@@ -1800,6 +1890,7 @@ impl Screen {
         self.submitted_draft = None;
         self.saved_draft = None;
         self.queued = None;
+        self.queued_timing = QueueTiming::AfterTurn;
         self.deferred = None;
         self.submit_queued = false;
         self.submitted.clear();
@@ -2019,6 +2110,7 @@ impl Screen {
         if std::mem::take(&mut self.submit_queued)
             && let Some(queued) = self.queued.take()
         {
+            self.queued_timing = QueueTiming::AfterTurn;
             if let Some(command) = queued.slash_command() {
                 if super::catalog::parse(&command).is_some_and(|(key, _)| key == "/status") {
                     self.status_panel(model, directory)?;
@@ -2039,6 +2131,7 @@ impl Screen {
         let poll_started = Instant::now();
         loop {
             self.animate_tabs(history)?;
+            self.animate_header()?;
             if redraw && !event::poll(Duration::ZERO)? {
                 self.draw(history, None, model, directory)?;
                 redraw = false;
@@ -2061,6 +2154,11 @@ impl Screen {
                 continue;
             }
             if !self.task_rows.is_empty() && !event::poll(Duration::from_millis(75))? {
+                continue;
+            }
+            if let Some(wait) = self.header_poll_interval()
+                && !event::poll(wait)?
+            {
                 continue;
             }
             let event = read_terminal_event()?;
@@ -3080,6 +3178,76 @@ impl Screen {
         }
     }
 
+    pub(super) fn set_animations(&mut self, mode: super::settings::AnimationMode) {
+        self.animations = mode;
+    }
+
+    pub(super) fn disable_animations(&mut self) {
+        self.animations_forced_off = true;
+    }
+
+    pub(super) fn effective_animations(&self) -> super::settings::AnimationMode {
+        if self.headless.is_some()
+            || self.recovery
+            || self.animations_forced_off
+            || motion::env_disables_animations()
+        {
+            super::settings::AnimationMode::Off
+        } else {
+            self.animations
+        }
+    }
+
+    fn current_logo_phase(&self) -> u64 {
+        (self.logo_clock.elapsed().as_millis() / motion::LOGO_TICK_MS) as u64
+    }
+
+    fn can_animate_header(&self) -> bool {
+        self.effective_animations() == super::settings::AnimationMode::Full
+            && self.logo_rect.is_some()
+            && self.status.is_none()
+            && self.panel_frame.is_none()
+            && self.selection.is_none()
+            && !self.picker.open
+            && self.pending_questions.is_none()
+            && !self.last_streaming
+    }
+
+    fn header_poll_interval(&self) -> Option<Duration> {
+        self.can_animate_header()
+            .then(|| motion::logo_poll_interval(self.current_logo_phase()))
+    }
+
+    fn animate_header(&mut self) -> Result<()> {
+        if !self.can_animate_header() {
+            return Ok(());
+        }
+        let Some((x, y)) = self.logo_rect else {
+            return Ok(());
+        };
+        let phase = self.current_logo_phase();
+        if phase == self.logo_phase {
+            return Ok(());
+        }
+        let active = motion::logo_shimmer_active(phase);
+        self.logo_phase = phase;
+        if !active && !self.logo_was_active {
+            return Ok(());
+        }
+        self.logo_was_active = active;
+        let mark_lines = render::logo_at(active.then_some(phase));
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        for (row, mark_line) in mark_lines.iter().enumerate() {
+            put_line(&mut self.frame_out, x, y + row, mark_line, 16)?;
+        }
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(())
+    }
+
     pub(super) fn begin_turn(&mut self, started: Instant) {
         self.notice.clear();
         self.turn = Some(Turn {
@@ -3819,6 +3987,7 @@ impl Screen {
                 self.notice.clear();
                 Ok(None)
             }
+            input::HitTarget::StartAction(cmd) => Ok(Some(cmd.to_owned())),
             input::HitTarget::RetractQueued => {
                 if self.return_queued_to_draft() {
                     self.notice(tr!(
@@ -5573,6 +5742,10 @@ impl Screen {
                     input::HitTarget::TabScroll(-1),
                 );
             }
+            let anim = self.effective_animations();
+            let anim_tabs = anim != super::settings::AnimationMode::Off;
+            let raw_p = theme::raw_palette();
+            let peak = motion::shimmer_peak(&raw_p);
             for (j, item) in items.iter().enumerate().take(last).skip(first) {
                 let tab_hit_id = 6000 + j as u64 * 2;
                 let close_hit_id = tab_hit_id + 1;
@@ -5583,8 +5756,20 @@ impl Screen {
                 } else {
                     render::SURFACE
                 };
+                let raw_bg = if item.active || tab_hov {
+                    raw_p.chip_bg
+                } else {
+                    raw_p.surface
+                };
                 let asking = item.asking || (item.active && self.pending_questions.is_some());
-                let mark = tab_mark(item.conflict, asking, item.busy, item.done, self.tab_phase);
+                let mark = tab_mark_for(
+                    item.conflict,
+                    asking,
+                    item.busy,
+                    item.done,
+                    self.tab_phase,
+                    anim_tabs,
+                );
                 let body_w = slot_w.saturating_sub(3).max(4);
                 let raw_title = if j == active_idx && item.title.is_empty() {
                     if item.temporary && history.is_empty() {
@@ -5618,10 +5803,22 @@ impl Screen {
                 } else {
                     Style::dim().with_bg(bg)
                 };
+                let mark_style = if item.busy && !item.conflict && !asking && anim_tabs {
+                    motion::breathing_style(
+                        self.tab_phase,
+                        16,
+                        raw_p.focus,
+                        peak,
+                        Some(raw_bg),
+                        item.active || tab_hov,
+                    )
+                } else {
+                    text_style
+                };
                 let tab_x = frame.tabs.x + tabs.width() as u16;
                 let mut cell = Line::of(format!(" {shown}"), text_style);
                 cell.pad_to(body_w - 1, Style::plain().with_bg(bg));
-                cell.push(mark, text_style);
+                cell.push(mark, mark_style);
                 tabs.extend(cell);
                 self.hits.push(
                     layout::Rect::new(tab_x, frame.tabs.y, body_w as u16, 1),
@@ -5738,7 +5935,7 @@ impl Screen {
         let Some(rail) = self.layout.rail else {
             return Ok(());
         };
-        let tick = self.task_epoch.elapsed().as_millis() / 150;
+        let tick = self.task_epoch.elapsed().as_millis() / 125;
         if self.task_rows.is_empty()
             || tick == self.task_tick
             || self.status.is_some()
@@ -5747,17 +5944,42 @@ impl Screen {
             return Ok(());
         }
         self.task_tick = tick;
+        let anim_active = self.effective_animations() != super::settings::AnimationMode::Off;
+        let raw_p = theme::raw_palette();
         let width = usize::from(rail.w).saturating_sub(7);
         self.frame_out.clear();
         queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
-        for &(idx, y, style) in &self.task_rows {
-            if let Some(step) = self.overview.steps.get(idx) {
-                let mut row = Line::of(overview::task_label(&step.title, width, tick), style);
-                row.pad_to(width, style);
+        for &item in &self.task_rows {
+            if item.active_pulse && anim_active {
+                let (glyph, color) = motion::task_spinner(tick as u64, &raw_p);
+                let glyph_style = if theme::detect_color_depth() == theme::ColorDepth::Ansi16 {
+                    Style::brand().with_bg(render::SURFACE).bold()
+                } else {
+                    Style {
+                        fg: Some(color),
+                        bg: Some(raw_p.surface),
+                        bold: true,
+                        reversed: false,
+                        literal_colors: true,
+                    }
+                };
+                put_line(
+                    &mut self.frame_out,
+                    usize::from(rail.x) + 3,
+                    usize::from(item.y),
+                    &Line::of(glyph, glyph_style),
+                    1,
+                )?;
+            }
+            if item.marquee
+                && let Some(step) = self.overview.steps.get(item.idx)
+            {
+                let mut row = Line::of(overview::task_label(&step.title, width, tick), item.style);
+                row.pad_to(width, item.style);
                 put_line(
                     &mut self.frame_out,
                     usize::from(rail.x) + 6,
-                    usize::from(y),
+                    usize::from(item.y),
                     &row,
                     width,
                 )?;
@@ -5772,7 +5994,8 @@ impl Screen {
 
     fn animate_tabs(&mut self, history: &[Message]) -> Result<()> {
         self.animate_tasks()?;
-        if self.layout.tabs.h == 0
+        if self.effective_animations() == super::settings::AnimationMode::Off
+            || self.layout.tabs.h == 0
             || self.status.is_some()
             || self.panel_frame.is_some()
             || !self
@@ -5819,13 +6042,26 @@ impl Screen {
         }
         let content_w = usize::from(frame.text.w).saturating_sub(6).max(4);
         let wrapped_lines = self.draft.wrapped_line_count(content_w);
-        let expected = layout::compute(
-            frame.cols,
-            frame.rows,
-            self.overview_wanted,
-            wrapped_lines,
-            0,
-        );
+        let expected = if self.last_start_screen {
+            let Some(start) = layout::compute_start(
+                frame.cols,
+                frame.rows,
+                self.overview_wanted,
+                wrapped_lines,
+                0,
+            ) else {
+                return Ok(false);
+            };
+            start.frame
+        } else {
+            layout::compute(
+                frame.cols,
+                frame.rows,
+                self.overview_wanted,
+                wrapped_lines,
+                0,
+            )
+        };
         if expected != frame {
             return Ok(false);
         }
@@ -5856,12 +6092,13 @@ impl Screen {
         self.panel_hover = None;
         self.viewport = None;
         self.header_rect = None;
+        self.logo_rect = None;
         self.last_model = model.to_owned();
         let streaming = pending.is_some();
         self.last_streaming = streaming;
         self.task_rows.clear();
         self.activity_row = None;
-        self.task_tick = self.task_epoch.elapsed().as_millis() / 150;
+        self.task_tick = self.task_epoch.elapsed().as_millis() / 125;
         self.frame_out.clear();
 
         queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
@@ -5912,6 +6149,17 @@ impl Screen {
         } else {
             picker::height(terminal_height, menu.len())
         };
+        let ext_header = self
+            .appearance
+            .as_ref()
+            .and_then(|appearance| appearance.layout().header);
+        let use_start_screen = history.is_empty()
+            && !streaming
+            && !questions_expanded
+            && self.compaction.is_none()
+            && self.queued.is_none()
+            && !matches!(ext_header, Some(super::appearance::Header::Hidden));
+        let mut start_layout = None;
         let frame = if let Some((q, false)) = &self.pending_questions {
             let wanted_h = wanted_questions_height(q, terminal_height);
             layout::compute_panel_box(
@@ -5921,23 +6169,53 @@ impl Screen {
                 wanted_h,
             )
         } else {
-            let approx = layout::compute(
-                terminal_width,
-                terminal_height,
-                self.overview_wanted,
-                1,
-                choices,
-            );
+            let approx = if use_start_screen {
+                layout::compute_start(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    1,
+                    choices,
+                )
+                .map(|sl| sl.frame)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                layout::compute(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    1,
+                    choices,
+                )
+            });
             let content_w = usize::from(approx.text.w).saturating_sub(6).max(4);
             let wrapped_lines = self.draft.wrapped_line_count(content_w);
-            layout::compute(
-                terminal_width,
-                terminal_height,
-                self.overview_wanted,
-                wrapped_lines,
-                choices,
-            )
+            if use_start_screen
+                && let Some(sl) = layout::compute_start(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    wrapped_lines,
+                    choices,
+                )
+            {
+                let f = sl.frame;
+                start_layout = Some(sl);
+                f
+            } else {
+                layout::compute(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    wrapped_lines,
+                    choices,
+                )
+            }
         };
+        self.last_start_screen = start_layout.is_some();
+        self.start_hero_y = start_layout.map(|sl| usize::from(sl.hero.y));
         let frame_changed = self.layout != frame;
         if self.layout.rail != frame.rail {
             self.task_epoch = Instant::now();
@@ -5948,17 +6226,14 @@ impl Screen {
         self.draw_tabs(frame, history, streaming)?;
 
         // Optional compact header: hidden by default until `/header`, or explicit extension pack header.
-        let ext_header = self
-            .appearance
-            .as_ref()
-            .and_then(|appearance| appearance.layout().header);
-        let show_header = match ext_header {
-            Some(super::appearance::Header::Hidden) => false,
-            Some(super::appearance::Header::Full | super::appearance::Header::Compact) => {
-                !self.header_hidden || self.appearance.is_some()
-            }
-            None => !self.header_hidden,
-        };
+        let show_header = start_layout.is_none()
+            && match ext_header {
+                Some(super::appearance::Header::Hidden) => false,
+                Some(super::appearance::Header::Full | super::appearance::Header::Compact) => {
+                    !self.header_hidden || self.appearance.is_some()
+                }
+                None => !self.header_hidden,
+            };
         let mut hist_y = usize::from(frame.history.y);
         let mut hist_h = usize::from(frame.history.h);
         let hist_x = usize::from(frame.history.x);
@@ -6012,13 +6287,23 @@ impl Screen {
             let dismissible = !text.is_empty();
             (text, dismissible, false)
         };
-        let notice_y = if !notice.is_empty() && hist_h >= 2 {
+        let notice_y = if start_layout.is_some() {
+            let row = usize::from(frame.hints.y).saturating_sub(1);
+            if !notice.is_empty()
+                && frame.picker.is_none()
+                && row >= usize::from(frame.editor.bottom())
+            {
+                Some(row)
+            } else {
+                None
+            }
+        } else if !notice.is_empty() && hist_h >= 2 {
             hist_h -= 1;
             Some(hist_y + hist_h)
         } else {
             None
         };
-        let queued_y = if self.queued.is_some() && hist_h >= 2 {
+        let queued_y = if start_layout.is_none() && self.queued.is_some() && hist_h >= 2 {
             hist_h -= 1;
             Some(hist_y + hist_h)
         } else {
@@ -6067,7 +6352,45 @@ impl Screen {
             None
         };
 
-        if hist_h > 0 && hist_w > 0 {
+        if let Some(sl) = start_layout {
+            let branch = self.cached_git_branch(directory);
+            let phase = self.current_logo_phase();
+            let animate_logo = self.effective_animations() == super::settings::AnimationMode::Full;
+            let logo_rect = start::draw_hero(
+                &mut self.frame_out,
+                &start::HeroContext {
+                    layout: sl,
+                    directory,
+                    branch: branch.as_deref(),
+                    info: &self.start_info,
+                    appearance: self.appearance.as_ref(),
+                    phase,
+                    animate_logo,
+                    planning: self.planning,
+                    diagnose: self.diagnose,
+                    recovery: self.recovery,
+                    temporary: self.temporary,
+                },
+            )?;
+            self.logo_rect = logo_rect;
+            if logo_rect.is_some() {
+                self.logo_phase = phase;
+                self.logo_was_active = animate_logo && motion::logo_shimmer_active(phase);
+            }
+            if let Some(chips_y) = sl.chips_y
+                && notice_y != Some(usize::from(chips_y))
+            {
+                start::draw_chips(
+                    &mut self.frame_out,
+                    sl.hero,
+                    chips_y,
+                    self.recovery,
+                    self.planning,
+                    self.hovered_id,
+                    &mut self.hits,
+                )?;
+            }
+        } else if hist_h > 0 && hist_w > 0 {
             let receipts_sig = history
                 .iter()
                 .enumerate()
@@ -6292,10 +6615,16 @@ impl Screen {
                 &sanitize_text(&queued.plain()),
                 hist_w.saturating_sub(24).max(10),
             );
-            let label = trf!(
-                " ↳ В очереди: «{preview}»  × вернуть ",
-                " ↳ Queued: \"{preview}\"  × retract "
-            );
+            let label = match self.queued_timing {
+                QueueTiming::AfterTurn => trf!(
+                    " ↳ В очереди: «{preview}»  × вернуть ",
+                    " ↳ Queued: \"{preview}\"  × retract "
+                ),
+                QueueTiming::AfterStep => trf!(
+                    " ↳ После шага: «{preview}»  × вернуть ",
+                    " ↳ After step: \"{preview}\"  × retract "
+                ),
+            };
             let style = if q_hov {
                 Style::fg(render::BG).with_bg(render::BRAND).bold()
             } else {
@@ -6353,6 +6682,7 @@ impl Screen {
 
         // Right overview rail on wide screens (>= 100 cols)
         let (live_ctx_pct, live_ctx_tokens, live_ctx_over) = self.live_context_usage(directory);
+        let animate_tasks = self.effective_animations() != super::settings::AnimationMode::Off;
         if let Some(rail) = frame.rail {
             overview::draw_rail(
                 &mut self.frame_out,
@@ -6365,6 +6695,7 @@ impl Screen {
                 self.hovered_id,
                 &mut self.hits,
                 self.task_tick,
+                animate_tasks,
                 &mut self.task_rows,
             )?;
         }
@@ -6877,11 +7208,18 @@ impl Screen {
             .as_ref()
             .map(|appearance| &appearance.layout().logo);
         let mark_lines = if let Some(rows) = logos.filter(|rows| !rows.is_empty()) {
+            self.logo_rect = None;
             (0..8)
                 .map(|index| Line::of(rows.get(index).map_or("", String::as_str), Style::brand()))
                 .collect()
         } else {
-            render::logo()
+            self.logo_rect = Some((margin, top_row));
+            let phase = self.current_logo_phase();
+            let active = self.effective_animations() == super::settings::AnimationMode::Full
+                && motion::logo_shimmer_active(phase);
+            self.logo_phase = phase;
+            self.logo_was_active = active;
+            render::logo_at(active.then_some(phase))
         };
         for (row, mark_line) in mark_lines.iter().enumerate() {
             put_line(&mut self.frame_out, margin, top_row + row, mark_line, 16)?;
@@ -7051,27 +7389,62 @@ impl Screen {
     }
 
     fn activity_line(&self, width: usize) -> Line {
+        use super::settings::AnimationMode;
+        let anim = self.effective_animations();
         let phase = self.spinner_phase();
-        let mut row = Line::of(
-            render::SPIN[phase as usize % render::SPIN.len()],
-            Style::brand().bold(),
+        let elapsed = render::dur(self.turn_elapsed_secs());
+        let label = format!(
+            "{}…",
+            self.active_tool
+                .as_deref()
+                .unwrap_or(tr!("Думаю", "Thinking"))
         );
-        let label = self
-            .active_tool
-            .as_deref()
-            .unwrap_or(tr!("Думаю", "Thinking"));
-        row.push(format!("  {label}…"), Style::brand());
-        row.push(format!("  {}", render::dur(phase / 10)), Style::dim());
+        let mut row = Line::new();
+        match anim {
+            AnimationMode::Off => {
+                row.push("●", Style::brand().bold());
+                row.push(format!("  {label}"), Style::brand());
+            }
+            AnimationMode::Subtle => {
+                let p = theme::raw_palette();
+                let spin_style = motion::breathing_style(
+                    phase,
+                    16,
+                    p.focus,
+                    motion::shimmer_peak(&p),
+                    None,
+                    true,
+                );
+                row.push(
+                    render::SPIN[phase as usize % render::SPIN.len()],
+                    spin_style,
+                );
+                row.push(format!("  {label}"), Style::brand());
+            }
+            AnimationMode::Full => {
+                let p = theme::raw_palette();
+                let peak = motion::shimmer_peak(&p);
+                let spin_style = motion::breathing_style(phase, 16, p.focus, peak, None, true);
+                row.push(
+                    render::SPIN[phase as usize % render::SPIN.len()],
+                    spin_style,
+                );
+                row.push("  ", Style::plain());
+                row.extend(motion::shimmer_text(&label, phase, p.focus, peak, true));
+            }
+        }
+        row.push(format!("  {elapsed}"), Style::dim());
         row.truncate(width)
     }
 
     fn spinner_line(&self, width: usize) -> Line {
+        use super::settings::AnimationMode;
         let Some(turn) = &self.turn else {
             return Line::of(tr!("  Думаю…", "  Thinking…"), Style::brand());
         };
+        let anim = self.effective_animations();
         let phase = self.spinner_phase();
-        let frame = render::SPIN[phase as usize % render::SPIN.len()];
-        let elapsed = render::dur(phase / 10);
+        let elapsed = render::dur(self.turn_elapsed_secs());
         let stage = if self.active_tool.is_some() {
             tr!("Работаю", "Working")
         } else if turn.writing {
@@ -7079,27 +7452,64 @@ impl Screen {
         } else {
             tr!("Думаю", "Thinking")
         };
-        if self.active_tool.is_some() {
-            return Line::of(
-                trf!(
-                    "  {frame} {stage}… {elapsed} · Esc — прервать",
-                    "  {frame} {stage}… {elapsed} · Esc to stop"
-                ),
-                Style::brand(),
+        let stage_text = format!("{stage}…");
+        let p = theme::raw_palette();
+        let peak = motion::shimmer_peak(&p);
+        let (frame, frame_style) = if anim == AnimationMode::Off {
+            ("●", Style::brand().bold())
+        } else {
+            (
+                render::SPIN[phase as usize % render::SPIN.len()],
+                motion::breathing_style(phase, 16, p.focus, peak, None, true),
             )
-            .truncate(width);
-        }
-        if width < 58 {
-            let mut line = Line::new();
-            line.push("  ", Style::plain());
-            line.push(frame, Style::brand());
-            line.push(format!(" {stage}… {elapsed} · Esc ×2"), Style::dim());
+        };
+        let mut line = Line::of("  ", Style::plain());
+        line.push(frame, frame_style);
+        line.push(" ", Style::plain());
+        if self.active_tool.is_some() {
+            if anim == AnimationMode::Full {
+                line.extend(motion::shimmer_text(
+                    &stage_text,
+                    phase,
+                    p.focus,
+                    peak,
+                    true,
+                ));
+            } else {
+                line.push(&stage_text, Style::brand());
+            }
+            line.push(
+                trf!(" {elapsed} · Esc — прервать", " {elapsed} · Esc to stop"),
+                Style::dim(),
+            );
             return line.truncate(width);
         }
-        let mut line = Line::new();
-        line.push("  ", Style::plain());
-        line.push(frame, Style::brand());
-        line.push(format!(" {stage}…"), Style::brand());
+        if width < 58 {
+            if anim == AnimationMode::Full {
+                line.extend(motion::shimmer_text(
+                    &stage_text,
+                    phase,
+                    p.focus,
+                    peak,
+                    false,
+                ));
+            } else {
+                line.push(&stage_text, Style::dim());
+            }
+            line.push(format!(" {elapsed} · Esc ×2"), Style::dim());
+            return line.truncate(width);
+        }
+        if anim == AnimationMode::Full {
+            line.extend(motion::shimmer_text(
+                &stage_text,
+                phase,
+                p.focus,
+                peak,
+                true,
+            ));
+        } else {
+            line.push(&stage_text, Style::brand());
+        }
         line.push(
             trf!(
                 " ({elapsed} · Esc ×2 — прервать)",
@@ -7179,6 +7589,7 @@ pub(super) struct Panel {
     pub(super) width: usize,
     pub(super) scroll: usize,
     pub(super) close_rect: layout::Rect,
+    pub(super) footer_action_rect: Option<layout::Rect>,
     pub(super) box_rect: layout::Rect,
 }
 
@@ -7193,6 +7604,11 @@ impl Panel {
     pub(super) fn classify(&self, column: u16, row: u16) -> PanelTarget {
         if self.close_rect.contains(column, row) {
             PanelTarget::Close
+        } else if self
+            .footer_action_rect
+            .is_some_and(|rect| rect.contains(column, row))
+        {
+            PanelTarget::FooterAction
         } else if let Some(idx) = self.hit(column, row) {
             PanelTarget::Row(idx)
         } else if !self.box_rect.contains(column, row) {
@@ -7207,6 +7623,7 @@ impl Panel {
 pub(super) enum PanelTarget {
     Row(usize),
     Close,
+    FooterAction,
     Outside,
     Frame,
 }
@@ -7280,6 +7697,18 @@ impl Screen {
         scroll: usize,
         cursor: Option<(usize, usize)>,
     ) -> Result<Panel> {
+        self.draw_panel_with_action(title, footer, None, body, scroll, cursor)
+    }
+
+    pub(super) fn draw_panel_with_action(
+        &mut self,
+        title: &str,
+        footer: &str,
+        footer_action: Option<&str>,
+        body: &[Line],
+        scroll: usize,
+        cursor: Option<(usize, usize)>,
+    ) -> Result<Panel> {
         // Panels wait for keys; reaching one headless means a prompt was missed.
         anyhow::ensure!(
             self.headless.is_none(),
@@ -7294,7 +7723,7 @@ impl Screen {
         // Bottom-docked inline panel inside the left column (never overlaps Overview rail),
         // matching access.png & KarryCode-Full-Preview.py:639-770.
         let compact = terminal_height < 19;
-        let has_footer = !footer.trim().is_empty();
+        let has_footer = !footer.trim().is_empty() || footer_action.is_some();
         let footer_rows = usize::from(has_footer);
         let gap_needed = usize::from(!compact);
         let wanted_h =
@@ -7376,7 +7805,7 @@ impl Screen {
             rows.push(gap);
         }
 
-        // Body rows on clean canvas BG (preserving CHIP_BG on selected rows, SURFACE on hover)
+        // Body rows on clean canvas BG (preserving CHIP_BG/INPUT_BG on styled rows, SURFACE on hover)
         for row in 0..visible {
             let mut line = Line::of(frame.side, border);
             line.push(" ", Style::plain());
@@ -7385,7 +7814,7 @@ impl Screen {
                     .spans()
                     .first()
                     .and_then(|s| s.style.bg)
-                    .filter(|bg| *bg == render::CHIP_BG);
+                    .filter(|bg| *bg == render::CHIP_BG || *bg == render::INPUT_BG);
                 let row_hovered = row_fill_bg.is_none()
                     && self.panel_hover == Some(PanelTarget::Row(scroll + row));
                 let fill_style = match row_fill_bg {
@@ -7421,13 +7850,44 @@ impl Screen {
             rows.push(line);
         }
 
-        // Optional hint row inside the bottom of the panel
+        // Optional hint row inside the bottom of the panel (with optional right-aligned action chip)
+        let mut footer_action_rect = None;
         if has_footer {
+            let hint_y = top + rows.len();
             let mut hint_row = Line::of(frame.side, border);
             hint_row.push("  ", Style::plain());
-            hint_row.push(clip(footer.trim(), inner.saturating_sub(1)), Style::dim());
-            hint_row.pad_to(panel_width.saturating_sub(1), Style::plain());
-            hint_row.push(frame.side, border);
+            if let Some(action_label) = footer_action {
+                let chip_text = clip(action_label, inner.saturating_sub(2).max(4));
+                let chip_w = chip_text.width();
+                let hint_budget = inner.saturating_sub(chip_w + 2);
+                if hint_budget >= 4 && !footer.trim().is_empty() {
+                    hint_row.push(clip(footer.trim(), hint_budget), Style::dim());
+                }
+                let chip_start = panel_width.saturating_sub(2 + chip_w);
+                if hint_row.width() > chip_start {
+                    hint_row = hint_row.truncate(chip_start);
+                }
+                hint_row.pad_to(chip_start, Style::plain());
+                let chip_x = left + hint_row.width();
+                let chip_style = if self.panel_hover == Some(PanelTarget::FooterAction) {
+                    Style::fg(render::BG).with_bg(render::BRAND).bold()
+                } else {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                };
+                hint_row.push(chip_text, chip_style);
+                hint_row.push(" ", Style::plain());
+                hint_row.push(frame.side, border);
+                footer_action_rect = Some(layout::Rect::new(
+                    chip_x as u16,
+                    hint_y as u16,
+                    chip_w as u16,
+                    1,
+                ));
+            } else {
+                hint_row.push(clip(footer.trim(), inner.saturating_sub(1)), Style::dim());
+                hint_row.pad_to(panel_width.saturating_sub(1), Style::plain());
+                hint_row.push(frame.side, border);
+            }
             rows.push(hint_row);
         }
 
@@ -7445,6 +7905,8 @@ impl Screen {
             ))
         });
         let size = (terminal_width, terminal_height);
+        let status_already_open = self.status.as_ref().is_some_and(status::View::is_open);
+        let opening_fresh = self.panel_frame.is_none() && !status_already_open;
         let previous = self.panel_frame.as_ref().filter(|previous| {
             previous.size == size
                 && previous.left == left
@@ -7455,8 +7917,8 @@ impl Screen {
         let changed = |row: usize| previous.is_none_or(|frame| frame.rows[row] != rows[row]);
         if (0..rows.len()).any(changed) || previous.is_none_or(|frame| frame.cursor != cursor) {
             let mut out = io::BufWriter::new(io::stdout().lock());
-            queue!(out, BeginSynchronizedUpdate)?;
             if previous.is_none() {
+                queue!(out, BeginSynchronizedUpdate, Hide)?;
                 if self.background.is_empty()
                     || self
                         .panel_frame
@@ -7471,16 +7933,58 @@ impl Screen {
                 } else {
                     out.write_all(&self.background)?;
                     queue!(out, BeginSynchronizedUpdate)?;
-                    // Clear the entire old composer zone in the left column so zero scraps
-                    // of the composer bleed around the bottom-docked inline panel.
+                    // Clear the entire old composer + hints zone in the left column so zero scraps
+                    // of the composer or slash-picker hints bleed around/under the inline panel.
                     let clear_w = usize::from(box_layout.tabs.w);
-                    let clear_top = top.min(usize::from(self.layout.editor.y));
-                    let clear_bottom = usize::from(box_layout.hints.y);
+                    let mut clear_top = top.min(usize::from(self.layout.editor.y));
+                    if let Some(hero_y) = self.start_hero_y
+                        && top < usize::from(self.layout.editor.y)
+                    {
+                        clear_top = clear_top.min(hero_y);
+                    }
+                    let clear_bottom =
+                        usize::from(box_layout.hints.bottom()).min(usize::from(terminal_height));
                     let blank = Line::of(" ".repeat(clear_w), Style::plain());
                     for y in clear_top..clear_bottom {
                         put_line(&mut out, 0, y, &blank, clear_w)?;
                     }
                 }
+                // Fast 3-frame bottom-up reveal (~54 ms total) on fresh panel open in Full mode;
+                // immediately skipped if any input event is already waiting or arrives mid-reveal.
+                if opening_fresh
+                    && self.effective_animations() == super::settings::AnimationMode::Full
+                    && rows.len() >= 5
+                    && !event::poll(Duration::ZERO)?
+                {
+                    let total_h = rows.len();
+                    let bottom = top + total_h;
+                    let mut prev_h = 0usize;
+                    for pct in [45usize, 75, 92] {
+                        if event::poll(Duration::ZERO)? {
+                            break;
+                        }
+                        let step_h = ((total_h * pct) / 100).max(3).min(total_h - 1);
+                        if step_h <= prev_h {
+                            continue;
+                        }
+                        prev_h = step_h;
+                        let step_top = bottom - step_h;
+                        put_line(&mut out, left, step_top, &rows[0], panel_width)?;
+                        for (r, row) in rows.iter().enumerate().take(step_h - 1).skip(1) {
+                            put_line(&mut out, left, step_top + r, row, panel_width)?;
+                        }
+                        put_line(&mut out, left, bottom - 1, &rows[total_h - 1], panel_width)?;
+                        queue!(out, Hide, EndSynchronizedUpdate)?;
+                        out.flush()?;
+                        if event::poll(Duration::from_millis(18))? {
+                            queue!(out, BeginSynchronizedUpdate)?;
+                            break;
+                        }
+                        queue!(out, BeginSynchronizedUpdate)?;
+                    }
+                }
+            } else {
+                queue!(out, BeginSynchronizedUpdate)?;
             }
             for (row, line) in rows.iter().enumerate().filter(|(row, _)| changed(*row)) {
                 put_line(&mut out, left, top + row, line, panel_width)?;
@@ -7508,6 +8012,7 @@ impl Screen {
             width: panel_width,
             scroll,
             close_rect: layout::Rect::new(close_x as u16, (top + 1) as u16, close_w as u16, 1),
+            footer_action_rect,
             box_rect: ed,
         })
     }
@@ -7556,7 +8061,52 @@ impl Screen {
         if self.headless.is_some() {
             return Ok(());
         }
-        self.draw_panel(text, "", &[Line::new()], 0, None)?;
+        self.busy_frame(text, "", Instant::now(), 0)
+    }
+
+    fn busy_frame(&mut self, text: &str, footer: &str, started: Instant, phase: u64) -> Result<()> {
+        use super::settings::AnimationMode;
+        if self.headless.is_some() {
+            return Ok(());
+        }
+        let inner = self.panel_inner_width()?;
+        let anim = self.effective_animations();
+        let p = theme::raw_palette();
+        let peak = motion::shimmer_peak(&p);
+        let secs = started.elapsed().as_secs_f32();
+        let elapsed = trf!("{secs:.1} с", "{secs:.1}s");
+
+        let mut status_line = Line::of("  ", Style::plain());
+        let (spin, spin_style) = if anim == AnimationMode::Off {
+            ("●", Style::brand().bold())
+        } else {
+            (
+                render::SPIN[phase as usize % render::SPIN.len()],
+                motion::breathing_style(phase, 16, p.focus, peak, None, true),
+            )
+        };
+        status_line.push(spin, spin_style);
+        status_line.push(" ", Style::plain());
+        let label_budget = inner.saturating_sub(elapsed.width() + 7).max(4);
+        let label = clip(text, label_budget);
+        if anim == AnimationMode::Full {
+            status_line.extend(motion::shimmer_text(&label, phase, p.focus, peak, true));
+        } else {
+            status_line.push(label, Style::fg(render::FG));
+        }
+        status_line.push(format!(" · {elapsed}"), Style::dim());
+
+        let bar_w = inner.saturating_sub(6).clamp(8, 44).min(inner);
+        let bar_pad = inner.saturating_sub(bar_w) / 2;
+        let mut bar_line = Line::of(" ".repeat(bar_pad), Style::plain());
+        if anim == AnimationMode::Off {
+            bar_line.push("─".repeat(bar_w), Style::fg(render::LINE));
+        } else {
+            bar_line.extend(motion::progress_bar(bar_w, phase, &p));
+        }
+
+        let body = [status_line, bar_line];
+        self.draw_panel(tr!("Выполняется", "Working"), footer, &body, 0, None)?;
         Ok(())
     }
 }
@@ -7864,14 +8414,15 @@ impl Screen {
         cancel: &std::sync::atomic::AtomicBool,
         worker: std::thread::ScopedJoinHandle<'_, T>,
     ) -> Result<T> {
-        let message = trf!(
-            "{} · F6 — разрешения · Esc — остановить",
-            "{} · F6 permissions · Esc to stop",
-            label
+        let footer = tr!(
+            "F6 — разрешения · Esc — остановить",
+            "F6 permissions · Esc to stop"
         );
-        self.busy(&message)?;
+        let started = Instant::now();
+        let mut last_phase = 0u64;
+        self.busy_frame(label, footer, started, 0)?;
         while !worker.is_finished() {
-            if self.poll_tool_stop(&message)? {
+            if self.poll_tool_stop(label, footer, started, &mut last_phase)? {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -8581,18 +9132,18 @@ impl Screen {
             atomic::{AtomicBool, Ordering},
         };
 
-        let message = trf!(
-            "{} · F6 — разрешения · Esc — отменить",
-            "{} · F6 permissions · Esc to cancel",
-            label
+        let footer = tr!(
+            "F6 — разрешения · Esc — отменить",
+            "F6 permissions · Esc to cancel"
         );
-        self.busy(&message)?;
+        let started = Instant::now();
+        let mut last_phase = 0u64;
+        self.busy_frame(label, footer, started, 0)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker = std::thread::spawn(move || task(&worker_cancel));
-        let started = Instant::now();
         while !worker.is_finished() {
-            let stop = self.poll_tool_stop(&message);
+            let stop = self.poll_tool_stop(label, footer, started, &mut last_phase);
             if !matches!(stop, Ok(false)) {
                 cancel.store(true, Ordering::Relaxed);
                 return stop.map(|_| None);
@@ -8613,12 +9164,30 @@ impl Screen {
         })))
     }
 
-    fn poll_tool_stop(&mut self, message: &str) -> Result<bool> {
+    fn poll_tool_stop(
+        &mut self,
+        label: &str,
+        footer: &str,
+        started: Instant,
+        last_phase: &mut u64,
+    ) -> Result<bool> {
         if self.headless.is_some() {
             std::thread::sleep(Duration::from_millis(55));
             return Ok(false);
         }
+        let current_phase = |anim: super::settings::AnimationMode| {
+            if anim == super::settings::AnimationMode::Off {
+                started.elapsed().as_secs()
+            } else {
+                (started.elapsed().as_millis() / 80) as u64
+            }
+        };
         if !event::poll(Duration::from_millis(55))? {
+            let next_phase = current_phase(self.effective_animations());
+            if next_phase != *last_phase {
+                *last_phase = next_phase;
+                self.busy_frame(label, footer, started, next_phase)?;
+            }
             return Ok(false);
         }
         match read_terminal_event()? {
@@ -8626,12 +9195,18 @@ impl Screen {
                 let key = normalize_key(key);
                 if key.code == KeyCode::F(6) {
                     self.access_menu()?;
-                    self.busy(message)?;
+                    let next_phase = current_phase(self.effective_animations());
+                    *last_phase = next_phase;
+                    self.busy_frame(label, footer, started, next_phase)?;
                 }
                 return Ok(key.code == KeyCode::Esc
                     || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL));
             }
-            Event::Resize(_, _) => self.busy(message)?,
+            Event::Resize(_, _) => {
+                let next_phase = current_phase(self.effective_animations());
+                *last_phase = next_phase;
+                self.busy_frame(label, footer, started, next_phase)?;
+            }
             _ => {}
         }
         Ok(false)
@@ -10879,6 +11454,7 @@ mod tests {
             last_details_key: None,
             last_summary_key: None,
             queued: None,
+            queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
             deferred: None,
             submitted: Vec::new(),
@@ -10931,16 +11507,26 @@ mod tests {
             frame_out: Vec::new(),
             last_model: String::new(),
             last_streaming: false,
+            last_start_screen: false,
+            start_hero_y: None,
+            start_info: start::StartInfo::default(),
+            git_branch_cache: None,
             active_tool: None,
             task_epoch: Instant::now(),
             task_tick: 0,
             task_rows: Vec::new(),
             activity_row: None,
             header_rect: None,
+            logo_rect: None,
+            logo_clock: Instant::now(),
+            logo_phase: 0,
+            logo_was_active: false,
             permission_mode: crate::native::permissions::Mode::Ask,
             default_permission_mode: crate::native::permissions::Mode::Auto,
             default_permission_dirty: false,
             reply_metrics: Default::default(),
+            animations: Default::default(),
+            animations_forced_off: false,
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,
             temporary: false,
@@ -10968,6 +11554,23 @@ mod tests {
         assert_eq!(screen.deferred.as_deref(), Some("/plugins"));
         assert_eq!(screen.queued.as_ref().unwrap().plain(), "confirmed");
         assert!(!screen.submit_queued);
+    }
+
+    #[test]
+    fn after_step_queue_timing_preserves_across_tabs_and_resets_on_retract() {
+        let mut screen = test_screen();
+        assert!(!screen.has_after_step_queued());
+        screen.queued = Some(Draft::from_text("stop editing"));
+        screen.queued_timing = QueueTiming::AfterStep;
+        assert!(screen.has_after_step_queued());
+        let saved = screen.take_tab_ui();
+        assert!(!screen.has_after_step_queued());
+        screen.load_tab_ui(saved);
+        assert!(screen.has_after_step_queued());
+        assert!(screen.return_queued_to_draft());
+        assert!(!screen.has_after_step_queued());
+        assert_eq!(screen.queued_timing, QueueTiming::AfterTurn);
+        assert_eq!(screen.draft.plain(), "stop editing");
     }
 
     #[test]

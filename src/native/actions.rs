@@ -217,6 +217,15 @@ impl Agent<'_> {
                 });
                 continue;
             }
+            if self.screen.has_after_step_queued() {
+                self.history.push(Message {
+                    role: "user".into(),
+                    content: "Tool result\nSkipped because the user sent a new message".into(),
+                    reasoning: None,
+                    ..Default::default()
+                });
+                continue;
+            }
             self.screen
                 .tool_background(&self.history, label, directory)?;
             let permissions = self.screen.permission_mode();

@@ -559,11 +559,335 @@ fn change(
     Ok(format!("{operation} {id} · OK"))
 }
 
-fn imports(workspace: &Path) -> Result<Vec<(String, Value)>> {
-    imports_from(workspace, &platform::home().join(".config/opencode"))
+fn split_npm_spec(spec: &str) -> Option<(&str, Option<&str>)> {
+    if spec.is_empty()
+        || spec.starts_with('.')
+        || spec.starts_with('/')
+        || spec.starts_with('\\')
+        || spec.starts_with("file:")
+        || spec.contains("..")
+    {
+        return None;
+    }
+    let (name, version) = if let Some(rest) = spec.strip_prefix('@') {
+        let slash = rest.find('/')?;
+        let after_slash = &rest[slash + 1..];
+        if let Some(at) = after_slash.find('@') {
+            let split = 1 + slash + 1 + at;
+            (&spec[..split], Some(&spec[split + 1..]))
+        } else {
+            (spec, None)
+        }
+    } else if let Some((name, version)) = spec.split_once('@') {
+        (name, Some(version))
+    } else {
+        (spec, None)
+    };
+    let valid_name = regex::Regex::new(r"^(?:@[a-z0-9_-][a-z0-9_.-]*/)?[a-z0-9_][a-z0-9_.-]*$")
+        .ok()?
+        .is_match(name);
+    valid_name.then_some((name, version))
 }
 
+fn read_package_meta(dir: &Path) -> Option<(String, String)> {
+    checked_folder(dir).ok()?;
+    let manifest = dir.join("package.json");
+    let meta = fs::symlink_metadata(&manifest).ok()?;
+    if !meta.is_file() || crate::safe_files::is_link(&meta) || meta.len() > MAX_PACKET {
+        return None;
+    }
+    let raw = fs::read(&manifest).ok()?;
+    let value: Value = serde_json::from_slice(&raw).ok()?;
+    let name = value["name"].as_str()?.to_owned();
+    let version = value["version"].as_str().unwrap_or("local").to_owned();
+    Some((name, version))
+}
+
+fn pkg_node_modules_dir(base: &Path, pkg_name: &str) -> Option<PathBuf> {
+    let nm = base.join("node_modules");
+    checked_folder(&nm).ok()?;
+    let dir = if let Some((scope, name)) = pkg_name.split_once('/') {
+        let scope_dir = nm.join(scope);
+        checked_folder(&scope_dir).ok()?;
+        scope_dir.join(name)
+    } else {
+        nm.join(pkg_name)
+    };
+    let (found_name, _) = read_package_meta(&dir)?;
+    (found_name == pkg_name).then_some(dir)
+}
+
+fn resolve_cached_package(
+    spec: &str,
+    config: &Path,
+    cache: &Path,
+    workspace: &Path,
+) -> Option<PathBuf> {
+    let (pkg_name, requested_ver) = split_npm_spec(spec)?;
+    let version_matches = |dir: &Path| {
+        let Some((name, ver)) = read_package_meta(dir) else {
+            return false;
+        };
+        name == pkg_name
+            && match requested_ver {
+                None | Some("latest" | "*") => true,
+                Some(req) => ver == req,
+            }
+    };
+
+    // 1. OpenCode npm cache layout:
+    //    <cache>/npm/<pkg>@latest/<timestamp>/node_modules/<pkg>
+    //    <cache>/npm/<pkg>@<ver>/<timestamp>/node_modules/<pkg>
+    let npm_cache = cache.join("npm");
+    if checked_folder(&npm_cache).is_ok() {
+        let mut spec_dirs = Vec::new();
+        let encoded_name = pkg_name.replace('/', "+");
+        let encoded_spec = spec.replace('/', "+");
+        let exact_candidates = [
+            spec.to_owned(),
+            encoded_spec,
+            format!("{pkg_name}@latest"),
+            format!("{encoded_name}@latest"),
+            pkg_name.to_owned(),
+            encoded_name.clone(),
+        ];
+        for cand in &exact_candidates {
+            let dir = npm_cache.join(cand);
+            if checked_folder(&dir).is_ok() && !spec_dirs.contains(&dir) {
+                spec_dirs.push(dir);
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&npm_cache) {
+            let prefix_a = format!("{pkg_name}@");
+            let prefix_b = format!("{encoded_name}@");
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if let Some(name) = entry.file_name().to_str()
+                    && (name.starts_with(&prefix_a) || name.starts_with(&prefix_b))
+                    && checked_folder(&path).is_ok()
+                    && !spec_dirs.contains(&path)
+                {
+                    spec_dirs.push(path);
+                }
+            }
+        }
+        for spec_dir in spec_dirs {
+            if let Some(dir) = pkg_node_modules_dir(&spec_dir, pkg_name)
+                && version_matches(&dir)
+            {
+                return Some(dir);
+            }
+            if let Ok(entries) = fs::read_dir(&spec_dir) {
+                let mut children: Vec<(u128, String, PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|entry| {
+                        let path = entry.path();
+                        checked_folder(&path).ok()?;
+                        let name = entry.file_name().to_str()?.to_owned();
+                        let num = name.parse::<u128>().unwrap_or(0);
+                        Some((num, name, path))
+                    })
+                    .collect();
+                children.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                for (_, _, child) in children {
+                    if let Some(dir) = pkg_node_modules_dir(&child, pkg_name)
+                        && version_matches(&dir)
+                    {
+                        return Some(dir);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Direct node_modules under OpenCode cache, config, or project .opencode
+    for base in [
+        cache.to_owned(),
+        config.to_owned(),
+        workspace.join(".opencode"),
+    ] {
+        if let Some(dir) = pkg_node_modules_dir(&base, pkg_name)
+            && version_matches(&dir)
+        {
+            return Some(dir);
+        }
+    }
+    None
+}
+
+fn resolve_manifest_pinned(
+    spec: &str,
+    config: &Path,
+    cache: &Path,
+    workspace: &Path,
+) -> Option<String> {
+    let (pkg_name, requested_ver) = split_npm_spec(spec)?;
+    if !matches!(requested_ver, None | Some("latest" | "*")) {
+        return None;
+    }
+    for base in [
+        config.to_owned(),
+        cache.to_owned(),
+        workspace.join(".opencode"),
+    ] {
+        let path = base.join("package.json");
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || crate::safe_files::is_link(&meta) || meta.len() > MAX_PACKET {
+            continue;
+        }
+        let Ok(raw) = fs::read(&path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&raw) else {
+            continue;
+        };
+        if let Some(ver) = value["dependencies"][pkg_name]
+            .as_str()
+            .map(|v| v.trim().trim_start_matches(['^', '~', '=']))
+        {
+            let candidate = format!("{pkg_name}@{ver}");
+            if pinned(&candidate).is_ok() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn scan_local_plugin_dirs(base: &Path, items: &mut Vec<(String, Value)>) {
+    for sub in ["plugins", "plugin"] {
+        let dir = base.join(sub);
+        if checked_folder(&dir).is_err() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if crate::safe_files::is_link(&meta) {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.starts_with('.') {
+                continue;
+            }
+            let valid = if meta.is_file() {
+                !name.ends_with(".d.ts")
+                    && !name.contains(".test.")
+                    && !name.contains(".spec.")
+                    && matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("js" | "ts" | "mjs" | "cjs" | "mts")
+                    )
+            } else if meta.is_dir() {
+                path.join("package.json").is_file()
+                    || [
+                        "plugin.ts",
+                        "plugin.js",
+                        "index.ts",
+                        "index.js",
+                        "index.mjs",
+                    ]
+                    .iter()
+                    .any(|entry| path.join(entry).is_file())
+            } else {
+                false
+            };
+            if valid {
+                let candidate = (path.to_string_lossy().into_owned(), json!({}));
+                if !items.iter().any(|(src, _)| src == &candidate.0) {
+                    items.push(candidate);
+                }
+            }
+        }
+    }
+}
+
+fn opencode_config_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            dirs.push(p.join("opencode"));
+        }
+    }
+    let default_cfg = platform::home().join(".config/opencode");
+    if !dirs.contains(&default_cfg) {
+        dirs.push(default_cfg);
+    }
+    let dot_dir = platform::home().join(".opencode");
+    if !dirs.contains(&dot_dir) {
+        dirs.push(dot_dir);
+    }
+    dirs
+}
+
+fn opencode_cache_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            dirs.push(p.join("opencode"));
+        }
+    }
+    let default_cache = platform::home().join(".cache/opencode");
+    if !dirs.contains(&default_cache) {
+        dirs.push(default_cache);
+    }
+    #[cfg(windows)]
+    if let Some(local_app) = std::env::var_os("LOCALAPPDATA") {
+        let p = PathBuf::from(local_app);
+        if p.is_absolute() {
+            let candidate = p.join("opencode");
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+fn imports(workspace: &Path) -> Result<Vec<(String, Value)>> {
+    let caches = opencode_cache_dirs();
+    let mut all = Vec::new();
+    for config in opencode_config_dirs() {
+        for item in imports_from_with_caches(workspace, &config, &caches)? {
+            if !all.contains(&item) {
+                all.push(item);
+            }
+        }
+    }
+    Ok(all)
+}
+
+#[cfg(test)]
 fn imports_from(workspace: &Path, config: &Path) -> Result<Vec<(String, Value)>> {
+    imports_from_with_caches(workspace, config, &[])
+}
+
+#[cfg(test)]
+fn imports_from_with_cache(
+    workspace: &Path,
+    config: &Path,
+    cache: &Path,
+) -> Result<Vec<(String, Value)>> {
+    imports_from_with_caches(workspace, config, &[cache.to_owned()])
+}
+
+fn imports_from_with_caches(
+    workspace: &Path,
+    config: &Path,
+    caches: &[PathBuf],
+) -> Result<Vec<(String, Value)>> {
     let mut items = Vec::new();
     let comments = regex::Regex::new(r#"(?s)"(?:\\.|[^"\\])*"|//[^\r\n]*|/\*.*?\*/"#)?;
     let trailing = regex::Regex::new(r#""(?:\\.|[^"\\])*"|,\s*([\]}])"#)?;
@@ -597,26 +921,87 @@ fn imports_from(workspace: &Path, config: &Path) -> Result<Vec<(String, Value)>>
                     .to_owned()
             });
             let value: Value = serde_json::from_str(&clean)?;
-            for item in value["plugin"].as_array().into_iter().flatten() {
-                let Some(source) = item.as_str().or_else(|| item.get(0)?.as_str()) else {
-                    continue;
-                };
-                let source = if source.starts_with("file:") {
-                    url::Url::parse(source)?
-                        .to_file_path()
-                        .map_err(|_| anyhow::anyhow!("Invalid file URL"))?
-                        .to_string_lossy()
-                        .into_owned()
-                } else if source.starts_with('.') {
-                    folder.join(source).to_string_lossy().into_owned()
-                } else {
-                    source.into()
-                };
-                items.push((source, item.get(1).cloned().unwrap_or(json!({}))));
+            for key in ["plugin", "plugins"] {
+                for item in value[key].as_array().into_iter().flatten() {
+                    let Some(raw_source) = item
+                        .as_str()
+                        .or_else(|| item.get(0)?.as_str())
+                        .or_else(|| item["source"].as_str())
+                        .or_else(|| item["name"].as_str())
+                    else {
+                        continue;
+                    };
+                    let options = item
+                        .get(1)
+                        .cloned()
+                        .or_else(|| item.get("options").cloned())
+                        .unwrap_or(json!({}));
+                    let source = if raw_source.starts_with("file:") {
+                        url::Url::parse(raw_source)?
+                            .to_file_path()
+                            .map_err(|_| anyhow::anyhow!("Invalid file URL"))?
+                            .to_string_lossy()
+                            .into_owned()
+                    } else if raw_source.starts_with('.') {
+                        folder.join(raw_source).to_string_lossy().into_owned()
+                    } else if let Some(cached) = caches
+                        .iter()
+                        .find_map(|c| resolve_cached_package(raw_source, config, c, workspace))
+                        .or_else(|| {
+                            resolve_cached_package(
+                                raw_source,
+                                config,
+                                &config.join(".nonexistent-cache"),
+                                workspace,
+                            )
+                        })
+                    {
+                        cached.to_string_lossy().into_owned()
+                    } else if let Some(pinned_spec) = caches
+                        .iter()
+                        .find_map(|c| resolve_manifest_pinned(raw_source, config, c, workspace))
+                        .or_else(|| {
+                            resolve_manifest_pinned(
+                                raw_source,
+                                config,
+                                &config.join(".nonexistent-cache"),
+                                workspace,
+                            )
+                        })
+                    {
+                        pinned_spec
+                    } else {
+                        raw_source.into()
+                    };
+                    let entry = (source, options);
+                    if !items.contains(&entry) {
+                        items.push(entry);
+                    }
+                }
             }
         }
     }
+    scan_local_plugin_dirs(config, &mut items);
+    scan_local_plugin_dirs(&workspace.join(".opencode"), &mut items);
     Ok(items)
+}
+
+fn import_display_label(source: &str) -> String {
+    let path = Path::new(source);
+    if path.is_dir()
+        && let Some((name, version)) = read_package_meta(path)
+    {
+        return trf!(
+            "{name} {version} · локальный пакет",
+            "{name} {version} · local package"
+        );
+    }
+    if path.is_file()
+        && let Some(name) = path.file_name().and_then(|n| n.to_str())
+    {
+        return format!("{name} · {source}");
+    }
+    source.to_owned()
 }
 pub(in crate::native) fn menu(
     screen: &mut Screen,
@@ -659,17 +1044,25 @@ pub(in crate::native) fn menu(
                 "{}",
                 tr!("В конфигурации нет плагинов.", "No configured plugins.")
             );
-            let Some(i) = screen.choose(
-                "OpenCode",
-                &candidates
-                    .iter()
-                    .map(|(s, _)| s.clone())
-                    .collect::<Vec<_>>(),
-            )?
-            else {
+            let labels: Vec<String> = candidates
+                .iter()
+                .map(|(s, _)| import_display_label(s))
+                .collect();
+            let Some(i) = screen.choose("OpenCode", &labels)? else {
                 return Ok(false);
             };
-            candidates[i].clone()
+            let (mut source, opts) = candidates[i].clone();
+            if !Path::new(source.trim()).exists() && pinned(source.trim()).is_err() {
+                let prompt = trf!(
+                    "Плагин «{source}» не найден в кэше OpenCode — укажи пакет@версия или путь",
+                    "Plugin \"{source}\" not in OpenCode cache — enter package@version or path"
+                );
+                let Some(manual) = screen.ask_text(&prompt, false)? else {
+                    return Ok(false);
+                };
+                source = manual;
+            }
+            (source, opts)
         };
         let Some(scope) = screen.choose(
             tr!("Область", "Scope"),
@@ -853,6 +1246,54 @@ mod tests {
         assert_eq!(Path::new(&items[1].0), directory.join("hello.ts"));
         assert_eq!(items[1].1["value"], "https://example.test/x,]");
         assert!(!directory.join("node_modules").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn imports_support_plural_plugins_key_opencode_cache_and_local_plugin_dirs() -> Result<()> {
+        let config = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let project = tempfile::tempdir()?;
+
+        // Plural "plugins" key with unpinned package name (like OpenCode's real config)
+        fs::write(
+            config.path().join("opencode.jsonc"),
+            r#"{"plugins":["context-mode","pinned-in-pkg"]}"#,
+        )?;
+        // OpenCode npm cache with two timestamps -> must pick the newer one
+        let older = cache
+            .path()
+            .join("npm/context-mode@latest/1000/node_modules/context-mode");
+        let newer = cache
+            .path()
+            .join("npm/context-mode@latest/2000/node_modules/context-mode");
+        fs::create_dir_all(&older)?;
+        fs::create_dir_all(&newer)?;
+        fs::write(
+            older.join("package.json"),
+            r#"{"name":"context-mode","version":"2.0.0"}"#,
+        )?;
+        fs::write(
+            newer.join("package.json"),
+            r#"{"name":"context-mode","version":"2.2.22"}"#,
+        )?;
+        // Uncached package pinned via config/package.json dependencies
+        fs::write(
+            config.path().join("package.json"),
+            r#"{"dependencies":{"pinned-in-pkg":"^1.4.2"}}"#,
+        )?;
+        // Auto-loaded local plugin file in .config/opencode/plugins/
+        let plugins_dir = config.path().join("plugins");
+        fs::create_dir_all(&plugins_dir)?;
+        let local_file = plugins_dir.join("custom-hook.ts");
+        fs::write(&local_file, "export default {}")?;
+
+        let items = imports_from_with_cache(project.path(), config.path(), cache.path())?;
+        assert_eq!(items.len(), 3);
+        assert_eq!(Path::new(&items[0].0), newer);
+        assert_eq!(items[1].0, "pinned-in-pkg@1.4.2");
+        assert_eq!(Path::new(&items[2].0), local_file);
+        assert!(import_display_label(&items[0].0).contains("context-mode 2.2.22"));
         Ok(())
     }
 
@@ -1124,15 +1565,26 @@ mod tests {
             false,
         )?;
         let index=host.rpc("execute",json!({"name":"ctx_index","input":{"content":"A turquoise marmot enjoys strawberry jam.","source":"fixture"}}),&cancel,true)?;
+        // Also exercise a secondary permission.assert (`read`) from ctx_index with a relative file inside the isolated dir.
+        fs::write(
+            host.work.join("note.md"),
+            "Amber foxes prefer blueberry pie.",
+        )?;
+        let indexed_path = host.rpc(
+            "execute",
+            json!({"name":"ctx_index","input":{"path":"note.md","source":"file-fixture"}}),
+            &cancel,
+            true,
+        )?;
         let hits = host.rpc(
             "execute",
-            json!({"name":"ctx_search","input":{"queries":["turquoise"]}}),
+            json!({"name":"ctx_search","input":{"queries":["turquoise","blueberry"]}}),
             &cancel,
             true,
         )?;
         ensure!(
-            hits.to_string().contains("strawberry"),
-            "Index roundtrip: {index}, {hits}"
+            hits.to_string().contains("strawberry") && hits.to_string().contains("blueberry"),
+            "Index roundtrip: {index}, {indexed_path}, {hits}"
         );
         host.rpc("compaction", json!({}), &cancel, false)?;
         fn sqlite(dir: &Path) -> Result<bool> {

@@ -162,6 +162,110 @@ pub(in crate::native) fn compute(
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) struct StartLayout {
+    pub frame: Layout,
+    pub hero: Rect,
+    pub compact_hero: bool,
+    pub chips_y: Option<u16>,
+}
+
+/// Computes the centered Focus Studio start-screen layout for an empty chat.
+/// Returns `None` on very short/narrow terminals so the caller falls back to `compute`.
+pub(in crate::native) fn compute_start(
+    cols: u16,
+    rows: u16,
+    overview: bool,
+    lines: usize,
+    choices: u16,
+) -> Option<StartLayout> {
+    if rows < 16 || cols < 40 {
+        return None;
+    }
+    let base = compute(cols, rows, overview, lines, choices);
+    let left_w = base.rail.map_or(cols.saturating_sub(1).max(1), |r| r.x);
+    let body_h = rows.saturating_sub(base.hints.h);
+    let top_y = base.history.y;
+    let avail_h = body_h.saturating_sub(top_y);
+
+    // Cap centered composer width on ultrawide terminals (88 cols matches 120x30 with rail).
+    let editor_w = base.editor.w.min(88).max(base.editor.w.min(20));
+    let editor_x = if editor_w < base.editor.w {
+        left_w.saturating_sub(editor_w) / 2
+    } else {
+        base.editor.x
+    };
+    let editor_h = base.editor.h;
+
+    // Reserve picker height below the composer so opening/closing `/` or Ctrl+P
+    // keeps the hero logo and composer vertically stable.
+    let picker_cap = super::picker::height(rows, 20);
+    let bottom_reserve = picker_cap.max(choices).max(2);
+
+    let (hero_h, compact_hero) = if editor_w >= 52 && avail_h >= 8 + 1 + editor_h + bottom_reserve {
+        (8u16, false)
+    } else if avail_h >= 3 + 1 + editor_h + bottom_reserve {
+        (3u16, true)
+    } else {
+        return None;
+    };
+    let gap_above = 1u16;
+    let block_h = hero_h + gap_above + editor_h + bottom_reserve;
+    let top_pad = avail_h.saturating_sub(block_h) / 2;
+    let hero_y = top_y + top_pad;
+    let editor_y = hero_y + hero_h + gap_above;
+    if editor_y + editor_h + choices > body_h {
+        return None;
+    }
+
+    let editor = Rect::new(editor_x, editor_y, editor_w, editor_h);
+    let inner_x = editor.x.saturating_add(1);
+    let inner_w = editor.w.saturating_sub(2);
+    let text_rows = base.text.h;
+    let text = Rect::new(inner_x, editor.y.saturating_add(1), inner_w, text_rows);
+    let divider_row = text.bottom();
+    let settings = Rect::new(inner_x, divider_row.saturating_add(1), inner_w, 1);
+    let caret_row = if lines <= 1 && text_rows >= 3 {
+        text.y.saturating_add(1)
+    } else {
+        text.y
+    };
+    let picker = (choices > 0).then(|| Rect::new(inner_x, editor.bottom(), inner_w, choices));
+    let history = Rect::new(
+        base.history.x,
+        top_y,
+        base.history.w,
+        editor.y.saturating_sub(top_y),
+    );
+    let hero = Rect::new(editor.x, hero_y, editor.w, hero_h);
+    let chips_y = if choices == 0 {
+        if editor.bottom().saturating_add(2) <= body_h {
+            Some(editor.bottom().saturating_add(1))
+        } else if editor.bottom() < body_h {
+            Some(editor.bottom())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Some(StartLayout {
+        frame: Layout {
+            history,
+            editor,
+            text,
+            divider_row,
+            settings,
+            caret_row,
+            picker,
+            ..base
+        },
+        hero,
+        compact_hero,
+        chips_y,
+    })
+}
+
 /// Computes layout when an inline bottom panel (e.g., grouped Questions / Summary)
 /// replaces the composer box while keeping top tabs, history, hints, and wide rail aligned.
 pub(in crate::native) fn compute_panel_box(
@@ -260,5 +364,52 @@ mod tests {
                 assert!(l.editor.right() <= rail.x);
             }
         }
+    }
+
+    #[test]
+    fn start_screen_layout_invariants_and_picker_stability() {
+        assert!(compute_start(40, 14, true, 1, 0).is_none());
+        for (cols, rows, overview, picker_rows) in [
+            (120, 30, true, 4),
+            (120, 30, false, 4),
+            (100, 24, true, 4),
+            (80, 24, true, 4),
+            (140, 36, true, 7),
+            (140, 36, false, 7),
+            (60, 18, false, 3),
+        ] {
+            let idle = compute_start(cols, rows, overview, 1, 0)
+                .unwrap_or_else(|| panic!("expected start layout for {cols}x{rows}"));
+            let with_picker = compute_start(cols, rows, overview, 1, picker_rows)
+                .unwrap_or_else(|| panic!("expected picker start layout for {cols}x{rows}"));
+
+            // Last column always free and never overlaps Overview rail.
+            assert!(idle.frame.editor.right() < cols, "{cols}x{rows}");
+            assert!(idle.hero.right() < cols, "{cols}x{rows}");
+            if let Some(rail) = idle.frame.rail {
+                assert!(idle.frame.editor.right() <= rail.x, "{cols}x{rows}");
+                assert!(idle.hero.right() <= rail.x, "{cols}x{rows}");
+            }
+            // Opening the command picker keeps hero and composer at the exact same Y.
+            assert_eq!(idle.hero.y, with_picker.hero.y, "{cols}x{rows}");
+            assert_eq!(
+                idle.frame.editor.y, with_picker.frame.editor.y,
+                "{cols}x{rows}"
+            );
+            assert!(idle.chips_y.is_some(), "{cols}x{rows}");
+            assert!(with_picker.chips_y.is_none(), "{cols}x{rows}");
+            let picker = with_picker.frame.picker.unwrap();
+            assert_eq!(picker.y, with_picker.frame.editor.bottom());
+            assert!(picker.bottom() <= with_picker.frame.hints.y);
+            assert!(idle.hero.bottom() < idle.frame.editor.y);
+            assert!(
+                idle.frame
+                    .text
+                    .contains(idle.frame.text.x, idle.frame.caret_row)
+            );
+        }
+        // Full 8-row half-block K- mark on 120x30 and 80x24
+        assert!(!compute_start(120, 30, true, 1, 0).unwrap().compact_hero);
+        assert!(!compute_start(80, 24, true, 1, 0).unwrap().compact_hero);
     }
 }

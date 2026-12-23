@@ -8,11 +8,42 @@ use super::{
 use Protocol::{AnthropicMessages as Messages, ChatCompletions as Chat, Responses};
 use anyhow::Result;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum Category {
+    Popular,
+    Local,
+    Cloud,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct ProviderEntry {
+    pub(in crate::native) name: String,
+    pub(in crate::native) badge: String,
+    pub(in crate::native) host: String,
+    pub(in crate::native) base_url: String,
+    pub(in crate::native) protocols: String,
+    pub(in crate::native) aliases: String,
+    pub(in crate::native) category: Category,
+    pub(in crate::native) note: Option<&'static str>,
+    pub(in crate::native) keyless: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) enum ProviderPick {
+    Custom {
+        prefill_name: Option<String>,
+        prefill_url: Option<String>,
+    },
+    Preset(usize),
+    Skip,
+}
+
 pub(super) struct Preset {
     name: &'static str,
     base: &'static str,
     protocols: &'static [Protocol],
     aliases: &'static str,
+    category: Category,
 }
 
 const fn route(
@@ -20,80 +51,174 @@ const fn route(
     base: &'static str,
     protocols: &'static [Protocol],
     aliases: &'static str,
+    category: Category,
 ) -> Preset {
     Preset {
         name,
         base,
         protocols,
         aliases,
+        category,
     }
 }
+
+pub(super) const CUSTOM_PRESET: Preset = route(
+    "",
+    "",
+    &[Chat, Responses, Messages],
+    "custom manual compatible свой вручную",
+    Category::Cloud,
+);
 
 const CONSOLE: &str = "https://opencode.ai/inference/openai/v1";
 pub(super) const COMMAND_CODE: &str = "https://api.commandcode.ai/provider/v1";
 const MODAL: &str = "{deployment}";
 const VERTEX: &str = "https://{region}-aiplatform.googleapis.com/v1/projects/{project}/locations/{region}/endpoints/openapi";
 
-// The first protocol is the default. Keep the third entry (manual setup)
-// accessible by keyboard even on terminals with a short list.
+// The first protocol is the default. Manual setup lives in `CUSTOM_PRESET`
+// and is pinned separately at the top of the provider picker.
 #[rustfmt::skip]
 const PRESETS: &[Preset] = &[
-    route("OpenAI", "https://api.openai.com/v1", &[Responses, Chat], "gpt codex"),
-    route("Anthropic", "https://api.anthropic.com/v1", &[Messages], "claude"),
-    route("", "", &[Chat, Responses, Messages], "custom manual compatible свой вручную"),
-    route("Ollama", "http://127.0.0.1:11434/v1", &[Chat, Responses], "local локальный"),
-    route("CommandCode", COMMAND_CODE, &[Chat, Responses, Messages], "command code cmd"),
-    route("DeepSeek", "https://api.deepseek.com/v1", &[Chat, Responses, Messages], ""),
-    route("Google Gemini · AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai", &[Chat], ""),
-    route("OpenRouter", "https://openrouter.ai/api/v1", &[Chat, Responses, Messages], ""),
-    route("OpenCode Console", CONSOLE, &[Chat, Responses], "zen"),
-    route("OpenCode Zen", "https://opencode.ai/zen/v1", &[Chat, Responses, Messages], "legacy"),
-    route("OpenCode Go", "https://opencode.ai/zen/go/v1", &[Chat, Messages], "subscription"),
-    route("xAI · Grok", "https://api.x.ai/v1", &[Responses, Chat], ""),
-    route("Mistral", "https://api.mistral.ai/v1", &[Chat], "la plateforme"),
-    route("Moonshot AI · Kimi", "https://api.moonshot.ai/v1", &[Chat, Messages], ""),
-    route("Z.AI · GLM", "https://api.z.ai/api/paas/v4", &[Chat], "zhipu zai"),
-    route("MiniMax", "https://api.minimax.io/anthropic/v1", &[Messages, Chat], ""),
-    route("Alibaba Cloud · Qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", &[Chat], "dashscope model studio"),
-    route("BytePlus · Coding Plan", "https://ark.ap-southeast.bytepluses.com/api/coding/v3", &[Chat, Messages], "bytedance volcengine ark doubao"),
-    route("Cohere", "https://api.cohere.ai/compatibility/v1", &[Chat], ""),
-    route("Perplexity", "https://api.perplexity.ai", &[Chat], "sonar"),
-    route("AiHubMix", "https://aihubmix.com/v1", &[Chat, Messages, Responses], ""),
-    route("Baseten", "https://inference.baseten.co/v1", &[Chat, Responses, Messages], ""),
-    route("Baseten Dedicated", "https://model-{model}.api.baseten.co/environments/production/sync/v1", &[Chat], ""),
-    route("Cerebras", "https://api.cerebras.ai/v1", &[Chat], ""),
-    route("Chutes AI", "https://llm.chutes.ai/v1", &[Chat], ""),
-    route("Chutes AI · Messages", "https://claude.chutes.ai/v1", &[Messages], "anthropic proxy"),
-    route("Cloudflare Workers AI", "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1", &[Chat], ""),
-    route("DeepInfra", "https://api.deepinfra.com/v1/openai", &[Chat], ""),
-    route("Fireworks AI", "https://api.fireworks.ai/inference/v1", &[Chat, Messages], ""),
-    route("Groq", "https://api.groq.com/openai/v1", &[Chat], ""),
-    route("Hugging Face", "https://router.huggingface.co/v1", &[Chat], "hf inference providers"),
-    route("Hyperbolic", "https://api.hyperbolic.xyz/v1", &[Chat], ""),
-    route("Inference.net", "https://api.inference.net/v1", &[Chat, Messages], ""),
-    route("Inference.net · US", "https://us.api.inference.net/v1", &[Chat, Messages], ""),
-    route("Melious", "https://api.melious.ai/v1", &[Chat], ""),
-    route("Modal", MODAL, &[Chat], "model apis"),
-    route("Novita AI", "https://api.novita.ai/v3/openai", &[Chat], ""),
-    route("Ollama Cloud", "https://ollama.com/v1", &[Chat], ""),
-    route("Requesty", "https://router.requesty.ai/v1", &[Chat, Messages], ""),
-    route("Scaleway", "https://api.scaleway.ai/v1", &[Chat], "generative apis"),
-    route("SiliconFlow", "https://api.siliconflow.com/v1", &[Chat], ""),
-    route("Together AI", "https://api.together.xyz/v1", &[Chat], ""),
-    route("Vercel AI Gateway", "https://ai-gateway.vercel.sh/v1", &[Chat], ""),
-    route("Venice AI", "https://api.venice.ai/api/v1", &[Chat], ""),
-    route("xAI · Grok US", "https://us.api.x.ai/v1", &[Responses, Chat], ""),
-    route("xAI · Grok EU", "https://eu-west-1.api.x.ai/v1", &[Responses, Chat], ""),
-    route("AWS Bedrock", "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", &[Chat], "amazon"),
-    route("Google Vertex AI", VERTEX, &[Chat], "gcp gemini oauth"),
-    route("Azure OpenAI", "https://{resource}.openai.azure.com/openai/v1", &[Responses, Chat], "microsoft ai foundry"),
-    route("LM Studio", "http://127.0.0.1:1234/v1", &[Chat, Responses], "local локальный"),
-    route("vLLM", "http://127.0.0.1:8000/v1", &[Chat, Responses], "local локальный"),
-    route("llama.cpp", "http://127.0.0.1:8080/v1", &[Chat], "llama-server local локальный"),
-    route("LiteLLM Proxy", "http://127.0.0.1:4000/v1", &[Chat, Responses, Messages], "local локальный"),
+    route("OpenAI", "https://api.openai.com/v1", &[Responses, Chat], "gpt gpt-4 gpt-5 o1 o3 o4 codex chatgpt", Category::Popular),
+    route("Anthropic", "https://api.anthropic.com/v1", &[Messages], "claude sonnet opus haiku", Category::Popular),
+    route("Ollama", "http://127.0.0.1:11434/v1", &[Chat, Responses], "local локальный llama qwen", Category::Local),
+    route("CommandCode", COMMAND_CODE, &[Chat, Responses, Messages], "command code cmd", Category::Popular),
+    route("DeepSeek", "https://api.deepseek.com/v1", &[Chat, Responses, Messages], "deepseek r1 v3 reasoner", Category::Popular),
+    route("Google Gemini · AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai", &[Chat], "gemini google aistudio flash pro", Category::Popular),
+    route("OpenRouter", "https://openrouter.ai/api/v1", &[Chat, Responses, Messages], "router gateway aggregator claude gpt gemini", Category::Popular),
+    route("OpenCode Console", CONSOLE, &[Chat, Responses], "zen opencode", Category::Cloud),
+    route("OpenCode Zen", "https://opencode.ai/zen/v1", &[Chat, Responses, Messages], "legacy opencode", Category::Cloud),
+    route("OpenCode Go", "https://opencode.ai/zen/go/v1", &[Chat, Messages], "subscription opencode", Category::Cloud),
+    route("xAI · Grok", "https://api.x.ai/v1", &[Responses, Chat], "grok xai", Category::Popular),
+    route("Mistral", "https://api.mistral.ai/v1", &[Chat], "la plateforme codestral", Category::Popular),
+    route("Moonshot AI · Kimi", "https://api.moonshot.ai/v1", &[Chat, Messages], "kimi moonshot", Category::Popular),
+    route("Z.AI · GLM", "https://api.z.ai/api/paas/v4", &[Chat], "zhipu zai glm", Category::Popular),
+    route("MiniMax", "https://api.minimax.io/anthropic/v1", &[Messages, Chat], "minimax", Category::Popular),
+    route("Alibaba Cloud · Qwen", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", &[Chat], "dashscope model studio qwen", Category::Popular),
+    route("BytePlus · Coding Plan", "https://ark.ap-southeast.bytepluses.com/api/coding/v3", &[Chat, Messages], "bytedance volcengine ark doubao", Category::Cloud),
+    route("Cohere", "https://api.cohere.ai/compatibility/v1", &[Chat], "command r", Category::Cloud),
+    route("Perplexity", "https://api.perplexity.ai", &[Chat], "sonar search", Category::Cloud),
+    route("AiHubMix", "https://aihubmix.com/v1", &[Chat, Messages, Responses], "gateway proxy", Category::Cloud),
+    route("Baseten", "https://inference.baseten.co/v1", &[Chat, Responses, Messages], "inference", Category::Cloud),
+    route("Baseten Dedicated", "https://model-{model}.api.baseten.co/environments/production/sync/v1", &[Chat], "dedicated", Category::Cloud),
+    route("Cerebras", "https://api.cerebras.ai/v1", &[Chat], "fast llama", Category::Cloud),
+    route("Chutes AI", "https://llm.chutes.ai/v1", &[Chat], "chutes", Category::Cloud),
+    route("Chutes AI · Messages", "https://claude.chutes.ai/v1", &[Messages], "anthropic proxy claude", Category::Cloud),
+    route("Cloudflare Workers AI", "https://api.cloudflare.com/client/v4/accounts/{account}/ai/v1", &[Chat], "cf workers", Category::Cloud),
+    route("DeepInfra", "https://api.deepinfra.com/v1/openai", &[Chat], "inference", Category::Cloud),
+    route("Fireworks AI", "https://api.fireworks.ai/inference/v1", &[Chat, Messages], "fireworks inference", Category::Cloud),
+    route("Groq", "https://api.groq.com/openai/v1", &[Chat], "fast llama whisper", Category::Popular),
+    route("Hugging Face", "https://router.huggingface.co/v1", &[Chat], "hf inference providers", Category::Cloud),
+    route("Hyperbolic", "https://api.hyperbolic.xyz/v1", &[Chat], "inference", Category::Cloud),
+    route("Inference.net", "https://api.inference.net/v1", &[Chat, Messages], "inference", Category::Cloud),
+    route("Inference.net · US", "https://us.api.inference.net/v1", &[Chat, Messages], "inference us", Category::Cloud),
+    route("Melious", "https://api.melious.ai/v1", &[Chat], "gateway", Category::Cloud),
+    route("Modal", MODAL, &[Chat], "model apis serverless", Category::Cloud),
+    route("Novita AI", "https://api.novita.ai/v3/openai", &[Chat], "novita", Category::Cloud),
+    route("Ollama Cloud", "https://ollama.com/v1", &[Chat], "ollama cloud", Category::Cloud),
+    route("Requesty", "https://router.requesty.ai/v1", &[Chat, Messages], "router gateway", Category::Cloud),
+    route("Scaleway", "https://api.scaleway.ai/v1", &[Chat], "generative apis eu", Category::Cloud),
+    route("SiliconFlow", "https://api.siliconflow.com/v1", &[Chat], "siliconflow", Category::Cloud),
+    route("Together AI", "https://api.together.xyz/v1", &[Chat], "together inference", Category::Cloud),
+    route("Vercel AI Gateway", "https://ai-gateway.vercel.sh/v1", &[Chat], "vercel gateway", Category::Cloud),
+    route("Venice AI", "https://api.venice.ai/api/v1", &[Chat], "venice private", Category::Cloud),
+    route("xAI · Grok US", "https://us.api.x.ai/v1", &[Responses, Chat], "grok xai us", Category::Cloud),
+    route("xAI · Grok EU", "https://eu-west-1.api.x.ai/v1", &[Responses, Chat], "grok xai eu", Category::Cloud),
+    route("AWS Bedrock", "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", &[Chat], "amazon aws claude", Category::Cloud),
+    route("Google Vertex AI", VERTEX, &[Chat], "gcp gemini oauth vertex claude", Category::Cloud),
+    route("Azure OpenAI", "https://{resource}.openai.azure.com/openai/v1", &[Responses, Chat], "microsoft ai foundry azure gpt", Category::Cloud),
+    route("LM Studio", "http://127.0.0.1:1234/v1", &[Chat, Responses], "local локальный lmstudio", Category::Local),
+    route("vLLM", "http://127.0.0.1:8000/v1", &[Chat, Responses], "local локальный serving", Category::Local),
+    route("llama.cpp", "http://127.0.0.1:8080/v1", &[Chat], "llama-server llamacpp local локальный gguf", Category::Local),
+    route("LiteLLM Proxy", "http://127.0.0.1:4000/v1", &[Chat, Responses, Messages], "local локальный proxy gateway", Category::Local),
 ];
 
+fn short_protocol(protocol: Protocol) -> &'static str {
+    match protocol {
+        Chat => "Chat",
+        Responses => "Responses",
+        Messages => "Messages",
+    }
+}
+
+fn host_display(base: &str) -> String {
+    let trimmed = base
+        .strip_prefix("https://")
+        .or_else(|| base.strip_prefix("http://"))
+        .unwrap_or(base);
+    trimmed.split('/').next().unwrap_or(trimmed).to_owned()
+}
+
+/// Detects whether a search query looks like a direct endpoint URL
+/// (`https://...`, `http://...`, `localhost:...`, `127.0.0.1:...`, `[::1]:...`,
+/// or a domain with a path such as `my-proxy.local/v1`) and returns a normalized URL.
+pub(in crate::native) fn detect_custom_url(query: &str) -> Option<String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    {
+        let host = rest.split('/').next().unwrap_or("");
+        return (!host.is_empty()).then(|| trimmed.to_owned());
+    }
+    if lower.starts_with("localhost:")
+        || lower.starts_with("127.0.0.1:")
+        || lower.starts_with("[::1]:")
+    {
+        return Some(format!("http://{trimmed}"));
+    }
+    if let Some((host_port, _path)) = trimmed.split_once('/') {
+        let host = host_port
+            .split_once(':')
+            .map_or(host_port, |(host, _)| host);
+        if host.contains('.')
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && !host.starts_with('-')
+            && !host.ends_with('-')
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+            && host.split('.').all(|part| !part.is_empty())
+        {
+            let scheme = if host == "127.0.0.1" { "http" } else { "https" };
+            return Some(format!("{scheme}://{trimmed}"));
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+fn looks_like_url(query: &str) -> bool {
+    detect_custom_url(query).is_some()
+}
+
+pub(in crate::native) fn is_loopback_url(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| {
+        matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+        )
+    })
+}
+
 impl Preset {
+    pub(super) fn is_custom(&self) -> bool {
+        self.base.is_empty()
+    }
+
+    pub(super) fn is_vertex(&self) -> bool {
+        self.base == VERTEX
+    }
+
     fn name(&self) -> &str {
         if self.base.is_empty() {
             tr!("Свой провайдер", "Custom provider")
@@ -102,36 +227,46 @@ impl Preset {
         }
     }
 
-    fn keyless(&self) -> bool {
+    pub(super) fn keyless(&self) -> bool {
         self.base.starts_with("http://127.0.0.1:") && self.name != "LiteLLM Proxy"
     }
 
-    fn row(&self) -> (String, String) {
-        let detail = if self.base.is_empty() {
-            tr!("ввести адрес вручную", "enter a URL")
+    fn entry(&self) -> ProviderEntry {
+        let badge = if self.base == VERTEX {
+            "OAuth"
         } else if self.keyless() {
-            tr!("локально · без ключа", "local · no key")
-        } else if self.base == VERTEX {
-            "OAuth token"
+            tr!("Локально", "Local")
         } else {
-            match self.protocols[0] {
-                Chat => "Chat",
-                Responses => "Responses",
-                Messages => "Messages",
-            }
+            short_protocol(self.protocols[0])
         };
-        let label = format!("{} · {detail}", self.name());
-        let search = format!(
-            "{} {} {}",
-            self.aliases,
-            self.base,
-            self.protocols
-                .iter()
-                .map(|p| p.label())
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        (label, search)
+        let protocols = self
+            .protocols
+            .iter()
+            .map(|&p| short_protocol(p))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let protocol_terms = self
+            .protocols
+            .iter()
+            .map(|p| p.label())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let aliases = if self.aliases.is_empty() {
+            protocol_terms
+        } else {
+            format!("{} {protocol_terms}", self.aliases)
+        };
+        ProviderEntry {
+            name: self.name().into(),
+            badge: badge.into(),
+            host: host_display(self.base),
+            base_url: self.base.to_owned(),
+            protocols,
+            aliases,
+            category: self.category,
+            note: self.note(),
+            keyless: self.keyless(),
+        }
     }
 
     pub(super) fn note(&self) -> Option<&'static str> {
@@ -261,18 +396,44 @@ fn resolve(base: &str, screen: &mut Screen) -> Result<Option<String>> {
     Ok(Some(url))
 }
 
+fn custom_draft(
+    id: u32,
+    prefill_name: Option<String>,
+    prefill_url: Option<String>,
+) -> (Connection, bool) {
+    let url = prefill_url.unwrap_or_default();
+    let keyless = is_loopback_url(&url);
+    let name = prefill_name
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| CUSTOM_PRESET.name().into());
+    (
+        Connection {
+            id,
+            name,
+            url,
+            protocol: CUSTOM_PRESET.protocols[0],
+            key: String::new(),
+        },
+        keyless,
+    )
+}
+
+pub(super) fn connect_custom(
+    screen: &mut Screen,
+    id: u32,
+    onboarding: bool,
+) -> Result<Option<Connection>> {
+    let (draft, keyless) = custom_draft(id, None, None);
+    screen.setup_connection(&draft, &CUSTOM_PRESET, keyless, onboarding)
+}
+
 pub(super) fn connect(
     screen: &mut Screen,
     id: u32,
     onboarding: bool,
 ) -> Result<Option<Connection>> {
-    let mut rows: Vec<_> = PRESETS.iter().map(Preset::row).collect();
-    if onboarding {
-        rows.push((
-            tr!("Пропустить настройку", "Skip setup").into(),
-            String::new(),
-        ));
-    }
+    let entries: Vec<_> = PRESETS.iter().map(Preset::entry).collect();
     let title = if onboarding {
         tr!(
             "1/3 · Первый запуск · Провайдер",
@@ -281,23 +442,35 @@ pub(super) fn connect(
     } else {
         tr!("Встроенные провайдеры", "Built-in providers")
     };
-    let Some(index) = screen.provider_picker(title, &rows)? else {
+    let Some(pick) = screen.provider_picker(title, &entries, onboarding)? else {
         return Ok(None);
     };
-    let Some(preset) = PRESETS.get(index) else {
-        return Ok(None);
-    };
-    let Some(url) = resolve(preset.base, screen)? else {
-        return Ok(None);
-    };
-    let draft = Connection {
-        id,
-        name: preset.name().into(),
-        url,
-        protocol: preset.protocols[0],
-        key: String::new(),
-    };
-    screen.setup_connection(&draft, preset, preset.keyless(), onboarding)
+    match pick {
+        ProviderPick::Skip => Ok(None),
+        ProviderPick::Custom {
+            prefill_name,
+            prefill_url,
+        } => {
+            let (draft, keyless) = custom_draft(id, prefill_name, prefill_url);
+            screen.setup_connection(&draft, &CUSTOM_PRESET, keyless, onboarding)
+        }
+        ProviderPick::Preset(index) => {
+            let Some(preset) = PRESETS.get(index) else {
+                return Ok(None);
+            };
+            let Some(url) = resolve(preset.base, screen)? else {
+                return Ok(None);
+            };
+            let draft = Connection {
+                id,
+                name: preset.name().into(),
+                url,
+                protocol: preset.protocols[0],
+                key: String::new(),
+            };
+            screen.setup_connection(&draft, preset, preset.keyless(), onboarding)
+        }
+    }
 }
 
 pub(super) fn catalog_base(base: &str) -> &str {
@@ -330,10 +503,14 @@ mod tests {
     #[test]
     fn catalog_has_unique_names_and_safe_routes() -> Result<()> {
         let mut names = HashSet::new();
+        assert!(CUSTOM_PRESET.base.is_empty());
+        assert!(!CUSTOM_PRESET.protocols.is_empty());
         for p in PRESETS {
+            assert!(!p.name.is_empty());
+            assert!(!p.base.is_empty());
             assert!(names.insert(p.name()));
             assert!(!p.protocols.is_empty());
-            if p.base.is_empty() || p.base == MODAL {
+            if p.base == MODAL {
                 continue;
             }
             let mut url = p.base.to_owned();
@@ -361,6 +538,79 @@ mod tests {
         assert!(!preset("Ollama Cloud").keyless());
         assert!(!preset("LiteLLM Proxy").keyless());
         Ok(())
+    }
+
+    #[test]
+    fn categories_cover_popular_local_and_cloud_presets() {
+        assert_eq!(preset("OpenAI").category, Category::Popular);
+        assert_eq!(preset("Anthropic").category, Category::Popular);
+        assert_eq!(preset("DeepSeek").category, Category::Popular);
+        assert_eq!(preset("OpenRouter").category, Category::Popular);
+        assert_eq!(preset("Ollama").category, Category::Local);
+        assert_eq!(preset("LM Studio").category, Category::Local);
+        assert_eq!(preset("vLLM").category, Category::Local);
+        assert_eq!(preset("llama.cpp").category, Category::Local);
+        assert_eq!(preset("LiteLLM Proxy").category, Category::Local);
+        assert_eq!(preset("AWS Bedrock").category, Category::Cloud);
+        assert_eq!(preset("Azure OpenAI").category, Category::Cloud);
+        assert_eq!(preset("Google Vertex AI").category, Category::Cloud);
+
+        for cat in [Category::Popular, Category::Local, Category::Cloud] {
+            assert!(PRESETS.iter().any(|p| p.category == cat));
+        }
+    }
+
+    #[test]
+    fn custom_url_detection_and_prefill_work_for_urls_and_loopback() {
+        assert_eq!(
+            detect_custom_url("https://my-proxy.local/v1").as_deref(),
+            Some("https://my-proxy.local/v1")
+        );
+        assert_eq!(
+            detect_custom_url("http://127.0.0.1:11434/v1").as_deref(),
+            Some("http://127.0.0.1:11434/v1")
+        );
+        assert_eq!(
+            detect_custom_url("localhost:8080/v1").as_deref(),
+            Some("http://localhost:8080/v1")
+        );
+        assert_eq!(
+            detect_custom_url("127.0.0.1:1234/v1").as_deref(),
+            Some("http://127.0.0.1:1234/v1")
+        );
+        assert_eq!(
+            detect_custom_url("api.example.org/openai/v1").as_deref(),
+            Some("https://api.example.org/openai/v1")
+        );
+        for non_url in [
+            "",
+            "deepseek",
+            "api.deepseek.com",
+            "gpt/claude",
+            "a b/v1",
+            "https://",
+        ] {
+            assert!(!looks_like_url(non_url), "should not detect {non_url:?}");
+        }
+
+        let (local_draft, local_keyless) =
+            custom_draft(7, None, detect_custom_url("127.0.0.1:8080/v1"));
+        assert!(local_keyless);
+        assert_eq!(local_draft.url, "http://127.0.0.1:8080/v1");
+
+        let (localhost_draft, localhost_keyless) =
+            custom_draft(8, None, detect_custom_url("localhost:11434/v1"));
+        assert!(localhost_keyless);
+        assert_eq!(localhost_draft.url, "http://localhost:11434/v1");
+
+        let (remote_draft, remote_keyless) = custom_draft(
+            9,
+            Some("MyInternalLLM".into()),
+            detect_custom_url("https://llm.corp.example/v1"),
+        );
+        assert!(!remote_keyless);
+        assert_eq!(remote_draft.name, "MyInternalLLM");
+        assert_eq!(remote_draft.url, "https://llm.corp.example/v1");
     }
 
     #[test]

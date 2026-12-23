@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.0-pre.241201
+
+- Added the Focus Studio start screen for new empty tabs: centered composer, animated half-block `K—` mark, current folder and git branch (read directly from `.git/HEAD`), live plugin/MCP/sandbox summary, and clickable quick-action chips (`/plan`, `/provider`, `/plugins`, `/sessions`) that hide cleanly when opening the slash picker and transition to the bottom composer after the first message.
+- Redesigned `/provider` management and first-launch provider selection: pinned **Add custom provider** row, high-contrast live search with RU↔EN keyboard layout correction, alias ranking, direct URL detection, category tabs, bottom preset preview, compact centered API-key card for built-in presets, connection testing (`T`), and a clickable `[ Skip · Esc ]` chip during onboarding.
+- Added balanced TUI animations (`Full` / `Subtle` / `Off` in `/setting`, auto-disabled under `--safe`, `--safe-ui`, `NO_COLOR`, `REDUCED_MOTION=1` or `KARRYCODE_NO_ANIMATION=1`): diagonal logo shimmer, streaming activity shimmer, animated progress bars in wait modals, Overview active-step pulse, and panel reveal without re-triggering on live `/status` redraws.
+- Added **Send right after current step** (`AfterStep`) alongside end-of-turn queueing while a tab is busy: finishes the active request or in-flight tool cleanly, skips unstarted batch tools with valid tool results, and immediately sends the new message.
+- Made the Windows Computer Use floating indicator's **■ Stop** button clickable with hover feedback and a hand cursor without stealing foreground focus, while keeping the rest of the overlay click-through.
+- Fixed OpenCode plugin execution and import: auto-approve isolated plugin calls in `Full Access` and `Approve for me` (prompting only in `Ask`), allow scoped secondary `permission.assert` sub-actions (`shell`/`bash`/`read`/`webfetch`) and legacy `permission` fields tied to an approved isolated call, and support plural `"plugins"` keys plus OpenCode cache and local `plugins/` discovery during import.
+- Hardened SSE streaming and reasoning retries: added `Accept-Encoding: identity`, keep-alive/multiline SSE JSON support, case-insensitive `finish_reason` (including `tool_use`), non-empty `delta.id` protection, bounded retries (up to 2) when a stream drops before visible output even after reasoning tokens, and specific localized diagnostics for TLS `UnexpectedEof`, premature EOF, truncated tool arguments, and provider stream errors.
+
 ## 1.0-pre.221201
 
 - Added a searchable provider picker at first launch and in `/provider` with 52 connection presets, cloud setup prompts and optional model selection. Added Exa and Tavily to `/search`.

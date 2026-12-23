@@ -14,7 +14,7 @@ mod windows {
         path::PathBuf,
         process::{Command, Stdio},
         sync::{
-            Arc,
+            Arc, OnceLock,
             atomic::{AtomicBool, AtomicU64, Ordering},
             mpsc,
         },
@@ -22,10 +22,11 @@ mod windows {
         time::{Duration, Instant},
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
+        Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
             Console::GetConsoleWindow,
+            LibraryLoader::GetModuleHandleW,
             StationsAndDesktops::{
                 CloseDesktop, DESKTOP_READOBJECTS, GetUserObjectInformationW, OpenInputDesktop,
                 UOI_NAME,
@@ -258,11 +259,106 @@ mod windows {
         }
     }
 
+    const WM_MOUSELEAVE: u32 = 0x02A3;
+
+    struct StopButtonState {
+        stop: Arc<AtomicBool>,
+        hovered: AtomicBool,
+        tracking: AtomicBool,
+    }
+
+    unsafe extern "system" fn stop_button_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+            WM_SETCURSOR => {
+                unsafe {
+                    SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_HAND));
+                }
+                1
+            }
+            WM_MOUSEMOVE => {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const StopButtonState;
+                if !ptr.is_null() {
+                    let state = unsafe { &*ptr };
+                    state.hovered.store(true, Ordering::Release);
+                    if !state.tracking.swap(true, Ordering::AcqRel) {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        unsafe {
+                            TrackMouseEvent(&mut tme);
+                        }
+                    }
+                }
+                0
+            }
+            WM_MOUSELEAVE => {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const StopButtonState;
+                if !ptr.is_null() {
+                    let state = unsafe { &*ptr };
+                    state.hovered.store(false, Ordering::Release);
+                    state.tracking.store(false, Ordering::Release);
+                }
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let ptr =
+                    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const StopButtonState;
+                if !ptr.is_null() {
+                    let state = unsafe { &*ptr };
+                    state.stop.store(true, Ordering::Release);
+                }
+                0
+            }
+            WM_NCDESTROY => {
+                let ptr =
+                    unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *const StopButtonState;
+                if !ptr.is_null() {
+                    drop(unsafe { Arc::from_raw(ptr) });
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn stop_button_class() -> *const u16 {
+        static CLASS: OnceLock<Vec<u16>> = OnceLock::new();
+        CLASS
+            .get_or_init(|| {
+                let name: Vec<u16> = "KarryCodeDesktopStopButton\0".encode_utf16().collect();
+                let wc = WNDCLASSEXW {
+                    cbSize: size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(stop_button_wnd_proc),
+                    hInstance: unsafe { GetModuleHandleW(std::ptr::null()) },
+                    lpszClassName: name.as_ptr(),
+                    ..Default::default()
+                };
+                unsafe {
+                    RegisterClassExW(&wc);
+                }
+                name
+            })
+            .as_ptr()
+    }
+
     struct Indicator {
         stop: Arc<AtomicBool>,
         worker: Option<thread::JoinHandle<()>>,
         #[cfg(test)]
         handle: usize,
+        #[cfg(test)]
+        stop_handle: usize,
     }
 
     impl Indicator {
@@ -273,7 +369,7 @@ mod windows {
             let worker = thread::spawn(move || {
                 let _dpi = DpiContext::physical_pixels();
                 let Some(area) = super::indicator::work_area() else {
-                    let _ = send.send(0);
+                    let _ = send.send((0, 0));
                     return;
                 };
                 let class: Vec<_> = "STATIC".encode_utf16().chain([0]).collect();
@@ -305,16 +401,49 @@ mod windows {
                     )
                 };
                 if hwnd.is_null() {
-                    let _ = send.send(0);
+                    let _ = send.send((0, 0));
                     return;
                 }
                 let Some(mut panel) = super::indicator::Panel::new(hwnd, area) else {
                     unsafe {
                         DestroyWindow(hwnd);
                     }
-                    let _ = send.send(0);
+                    let _ = send.send((0, 0));
                     return;
                 };
+                let stop_state = Arc::new(StopButtonState {
+                    stop: Arc::clone(&stop_requested),
+                    hovered: AtomicBool::new(false),
+                    tracking: AtomicBool::new(false),
+                });
+                let stop_rect = panel.stop_rect();
+                let stop_title: Vec<_> = tr!("Стоп", "Stop").encode_utf16().chain([0]).collect();
+                let stop_hwnd = unsafe {
+                    CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+                        stop_button_class(),
+                        stop_title.as_ptr(),
+                        WS_POPUP,
+                        stop_rect.left,
+                        stop_rect.top,
+                        (stop_rect.right - stop_rect.left).max(1),
+                        (stop_rect.bottom - stop_rect.top).max(1),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        GetModuleHandleW(std::ptr::null()),
+                        std::ptr::null(),
+                    )
+                };
+                if !stop_hwnd.is_null() {
+                    unsafe {
+                        SetWindowLongPtrW(
+                            stop_hwnd,
+                            GWLP_USERDATA,
+                            Arc::into_raw(Arc::clone(&stop_state)) as isize,
+                        );
+                        SetLayeredWindowAttributes(stop_hwnd, 0, 1, LWA_ALPHA);
+                    }
+                }
                 let registered = panel.present(hwnd)
                     && unsafe {
                         RegisterHotKey(hwnd, 1, MOD_CONTROL | MOD_NOREPEAT, u32::from(VK_F8)) != 0
@@ -322,8 +451,11 @@ mod windows {
                 if registered {
                     unsafe {
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        if !stop_hwnd.is_null() {
+                            ShowWindow(stop_hwnd, SW_SHOWNOACTIVATE);
+                        }
                     }
-                    let _ = send.send(hwnd as usize);
+                    let _ = send.send((hwnd as usize, stop_hwnd as usize));
                     let mut message = MSG::default();
                     while !stop_requested.load(Ordering::Acquire) {
                         while unsafe {
@@ -339,6 +471,7 @@ mod windows {
                                 DispatchMessageW(&message);
                             }
                         }
+                        panel.set_stop_hovered(stop_state.hovered.load(Ordering::Acquire));
                         if !stop_requested.load(Ordering::Acquire) && !panel.present(hwnd) {
                             stop_requested.store(true, Ordering::Release);
                             break;
@@ -349,13 +482,16 @@ mod windows {
                         UnregisterHotKey(hwnd, 1);
                     }
                 } else {
-                    let _ = send.send(0);
+                    let _ = send.send((0, 0));
                 }
                 unsafe {
+                    if !stop_hwnd.is_null() {
+                        DestroyWindow(stop_hwnd);
+                    }
                     DestroyWindow(hwnd);
                 }
             });
-            let handle = receive
+            let (handle, stop_handle) = receive
                 .recv_timeout(Duration::from_secs(2))
                 .unwrap_or_default();
             let indicator = Self {
@@ -363,7 +499,11 @@ mod windows {
                 worker: Some(worker),
                 #[cfg(test)]
                 handle,
+                #[cfg(test)]
+                stop_handle,
             };
+            #[cfg(not(test))]
+            let _ = stop_handle;
             ensure!(
                 handle != 0,
                 tr!(
@@ -1692,13 +1832,22 @@ $stream=New-Object IO.MemoryStream; $bitmap.Save($stream,[Drawing.Imaging.ImageF
                 };
                 let indicator = access.indicator.as_ref().unwrap();
                 let hwnd = indicator.handle as HWND;
+                let stop_hwnd = indicator.stop_handle as HWND;
                 let flags = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE) } as u32;
                 assert_eq!(
                     flags & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE),
                     WS_EX_TRANSPARENT | WS_EX_NOACTIVATE
                 );
+                assert!(!stop_hwnd.is_null());
+                let stop_flags = unsafe { GetWindowLongW(stop_hwnd, GWL_EXSTYLE) } as u32;
+                assert_eq!(
+                    stop_flags & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_LAYERED),
+                    WS_EX_NOACTIVATE | WS_EX_LAYERED
+                );
                 assert_ne!(unsafe { IsWindowVisible(hwnd) }, 0);
+                assert_ne!(unsafe { IsWindowVisible(stop_hwnd) }, 0);
                 assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+                assert_ne!(unsafe { GetForegroundWindow() }, stop_hwnd);
                 if !before.is_null() && unsafe { IsWindow(before) } != 0 {
                     assert_eq!(unsafe { GetForegroundWindow() }, before);
                 }
@@ -1714,14 +1863,32 @@ $stream=New-Object IO.MemoryStream; $bitmap.Save($stream,[Drawing.Imaging.ImageF
                 assert!(!free, "Ctrl+F8 was not reserved by the indicator");
                 let stop = Arc::clone(&indicator.stop);
                 ensure!(
-                    unsafe { PostMessageW(indicator.handle as HWND, WM_HOTKEY, 1, 0) } != 0,
+                    unsafe { PostMessageW(stop_hwnd, WM_LBUTTONDOWN, 0, 0) } != 0,
+                    "Could not click the test indicator stop button"
+                );
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !access.paused() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                ensure!(access.paused(), "Mouse click on Stop was not observed");
+                if !before.is_null() && unsafe { IsWindow(before) } != 0 {
+                    assert_eq!(unsafe { GetForegroundWindow() }, before);
+                }
+                access.end_turn();
+                // Verify Ctrl+F8 hotkey still stops a restarted indicator as well.
+                access.resume();
+                access.approved = true;
+                access.indicator = Some(Indicator::start()?);
+                let indicator2 = access.indicator.as_ref().unwrap();
+                ensure!(
+                    unsafe { PostMessageW(indicator2.handle as HWND, WM_HOTKEY, 1, 0) } != 0,
                     "Could not signal the test indicator"
                 );
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while !access.paused() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(10));
                 }
-                ensure!(access.paused(), "Stop was not observed");
+                ensure!(access.paused(), "Hotkey stop was not observed");
                 access.end_turn();
                 unsafe {
                     assert_ne!(

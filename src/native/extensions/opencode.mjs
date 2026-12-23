@@ -39,7 +39,10 @@ async function ask(params) {
   const id = ++sequence
   send('callback-' + id, {jsonrpc:'2.0', id, method:'permission.assert', params})
   const reply = await receive('decision-' + id)
-  if (reply.id !== id || reply.result !== true) throw Error('KarryCode denied permission')
+  if (reply.id !== id || reply.result !== true) {
+    const action = params?.action ?? params?.permission
+    throw Error(action ? `KarryCode denied permission (${action})` : 'KarryCode denied permission')
+  }
 }
 
 // Standalone files often import only Plugin.define or the legacy tool helper.

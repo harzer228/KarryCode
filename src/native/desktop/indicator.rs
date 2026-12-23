@@ -14,6 +14,7 @@ use windows_sys::Win32::{
 const WIDTH: f32 = 397.0;
 const HEIGHT: f32 = 72.0;
 const KEYS: [(i32, i32, &str); 2] = [(311, 34, "Ctrl"), (349, 28, "F8")];
+const STOP_BOUNDS: [f32; 4] = [242.0, 18.0, 306.0, 54.0];
 
 pub(super) fn work_area() -> Option<RECT> {
     let mut info = MONITORINFO {
@@ -41,7 +42,7 @@ fn rounded(x: f32, y: f32, w: f32, h: f32, radius: f32) -> f32 {
     dx.max(dy).min(0.0) + (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() - radius
 }
 
-fn surface(x: f32, y: f32, scale: f32) -> u32 {
+fn surface(x: f32, y: f32, scale: f32, stop_hovered: bool) -> u32 {
     let dx = x - WIDTH / 2.0;
     let dy = y - HEIGHT / 2.0;
     let d = rounded(dx, dy, WIDTH / 2. - 8., 28., 17.);
@@ -56,7 +57,15 @@ fn surface(x: f32, y: f32, scale: f32) -> u32 {
     let rim = mix(0x424558, 0x68e4da, glow * 0.75);
     color = mix(rim, color, edge(d + 1.));
     color = mix(color, 0x404352, edge(rounded(x - 234.5, dy, 0.5, 14., 0.5)));
-    color = mix(color, 0xff8593, edge(rounded(x - 255., dy, 4., 4., 1.8)));
+    if stop_hovered {
+        let pill = rounded(x - 274., dy, 30., 14., 8.);
+        if pill < 1. {
+            color = mix(color, 0xff6b7c, edge(pill) * 0.75);
+            color = mix(color, 0x421d2a, edge(pill + 1.));
+        }
+    }
+    let stop_dot = if stop_hovered { 0xff5e72 } else { 0xff8593 };
+    color = mix(color, stop_dot, edge(rounded(x - 255., dy, 4., 4., 1.8)));
     for (left, width, _) in KEYS {
         let half = width as f32 * 0.5;
         let key = rounded(x - left as f32 - half, dy, half, 12., 6.);
@@ -122,6 +131,7 @@ pub(super) struct Panel {
     started: Instant,
     last: Option<Instant>,
     animate: bool,
+    stop_hovered: bool,
 }
 
 impl Drop for Panel {
@@ -208,6 +218,7 @@ impl Panel {
                 started: Instant::now(),
                 last: None,
                 animate,
+                stop_hovered: false,
             })
         }
     }
@@ -273,17 +284,50 @@ impl Panel {
         }
     }
 
+    pub(super) fn stop_rect(&self) -> RECT {
+        RECT {
+            left: self.origin.x + (STOP_BOUNDS[0] * self.scale).floor() as i32,
+            top: self.origin.y + (STOP_BOUNDS[1] * self.scale).floor() as i32,
+            right: self.origin.x + (STOP_BOUNDS[2] * self.scale).ceil() as i32,
+            bottom: self.origin.y + (STOP_BOUNDS[3] * self.scale).ceil() as i32,
+        }
+    }
+
+    pub(super) fn set_stop_hovered(&mut self, hovered: bool) {
+        if self.stop_hovered == hovered {
+            return;
+        }
+        self.stop_hovered = hovered;
+        let _ = self.paint(
+            tr!("Управляет компьютером", "Controlling computer"),
+            tr!("Стоп", "Stop"),
+        );
+        self.last = None;
+    }
+
     fn paint(&mut self, status: &str, stop: &str) -> Option<()> {
         let scale = self.scale;
+        let hovered = self.stop_hovered;
         let width = self.size.cx as usize;
         for (y, line) in self.bits().chunks_exact_mut(width).enumerate() {
             for (x, pixel) in line.iter_mut().enumerate() {
-                *pixel = surface((x as f32 + 0.5) / scale, (y as f32 + 0.5) / scale, scale);
+                *pixel = surface(
+                    (x as f32 + 0.5) / scale,
+                    (y as f32 + 0.5) / scale,
+                    scale,
+                    hovered,
+                );
             }
         }
         self.label("KarryCode", [65, 17, 222, 36], 15, 0xf6faff, false)?;
         self.label(status, [65, 36, 228, 54], 12, 0xb9cddd, false)?;
-        self.label(stop, [265, 22, 303, 50], 13, 0xff9aa8, true)?;
+        self.label(
+            stop,
+            [265, 22, 303, 50],
+            13,
+            if hovered { 0xffd2da } else { 0xff9aa8 },
+            true,
+        )?;
         for (left, w, text) in KEYS {
             self.label(text, [left, 24, left + w, 48], 13, 0xf1f3ff, true)?;
         }

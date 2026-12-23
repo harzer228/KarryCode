@@ -120,6 +120,10 @@ impl<'a> Agent<'a> {
         };
         screen.set_theme(theme);
         screen.set_reply_metrics(state.settings.reply_metrics);
+        screen.set_animations(state.settings.animations);
+        if safe_ui || recovery {
+            screen.disable_animations();
+        }
         if !recovery {
             let def_mode = state.settings.default_permission_mode;
             screen.set_default_permission_mode(def_mode);
@@ -542,6 +546,15 @@ impl<'a> Agent<'a> {
                 }
             };
             self.screen.sync_overview(&self.plan, directory);
+            self.screen.set_start_info(ui::StartInfo {
+                plugins: if self.recovery {
+                    Vec::new()
+                } else {
+                    extensions::plugins::enabled_ids(&self.state.settings.plugins, directory)
+                },
+                mcp_count: self.hub.statuses().iter().filter(|s| s.running).count(),
+                skills_count: self.skills.skills.len(),
+            });
             self.screen.set_background_active(!self.bg_turns.is_empty());
             self.sync_tab_bar();
             let input_opt = loop {

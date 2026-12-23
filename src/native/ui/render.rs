@@ -817,7 +817,15 @@ fn link(characters: &[char], start: usize) -> Option<(String, String, usize)> {
 }
 
 /// KarryCode's mark, drawn with half-block antialiasing.
+#[cfg(test)]
 pub fn logo() -> Vec<Line> {
+    logo_at(None)
+}
+
+/// KarryCode's mark with an optional diagonal gleam phase (for idle header animation).
+pub fn logo_at(phase: Option<u64>) -> Vec<Line> {
+    let phase =
+        phase.filter(|_| super::theme::detect_color_depth() != super::theme::ColorDepth::Ansi16);
     let (shade, accent) = super::theme::logo_colors();
     let mut rows = Vec::with_capacity(MARK / 2);
     for row in 0..MARK / 2 {
@@ -825,7 +833,7 @@ pub fn logo() -> Vec<Line> {
         let mut run = String::new();
         let mut current: Option<(Option<Color>, Option<Color>)> = None;
         for column in 0..MARK {
-            let (foreground, background, glyph) = mark_cell(column, row, shade, accent);
+            let (foreground, background, glyph) = mark_cell(column, row, shade, accent, phase);
             if current != Some((foreground, background)) {
                 if let Some((fg, bg)) = current {
                     line.push(run.clone(), palette(fg, bg));
@@ -848,10 +856,11 @@ fn mark_cell(
     row: usize,
     shade: [f32; 3],
     accent: [f32; 3],
+    phase: Option<u64>,
 ) -> (Option<Color>, Option<Color>, char) {
     match (
-        mark_pixel(column, 2 * row, shade, accent),
-        mark_pixel(column, 2 * row + 1, shade, accent),
+        mark_pixel(column, 2 * row, shade, accent, phase),
+        mark_pixel(column, 2 * row + 1, shade, accent, phase),
     ) {
         (None, None) => (None, None, ' '),
         (Some(top), None) => (Some(top), None, '▀'),
@@ -861,12 +870,33 @@ fn mark_cell(
     }
 }
 
-fn mark_pixel(column: usize, row: usize, shade: [f32; 3], accent: [f32; 3]) -> Option<Color> {
-    match MARK_PIXELS[row][column] {
-        pixel @ b'1'..=b'4' => Some(mix(shade, accent, f32::from(pixel - b'0') / 4.)),
-        pixel @ b'a'..=b'd' => Some(mix(shade, MARK_DASH, f32::from(pixel - b'a' + 1) / 4.)),
-        _ => None,
-    }
+fn mark_pixel(
+    column: usize,
+    row: usize,
+    shade: [f32; 3],
+    accent: [f32; 3],
+    phase: Option<u64>,
+) -> Option<Color> {
+    let base = match MARK_PIXELS[row][column] {
+        pixel @ b'1'..=b'4' => mix_rgb(shade, accent, f32::from(pixel - b'0') / 4.),
+        pixel @ b'a'..=b'd' => mix_rgb(shade, MARK_DASH, f32::from(pixel - b'a' + 1) / 4.),
+        _ => return None,
+    };
+    let rgb = if let Some(phase) = phase {
+        let boost = super::motion::logo_shimmer_factor(column, row, phase) * 0.42;
+        if boost > 0.001 {
+            mix_rgb(base, [250., 252., 255.], boost)
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+    Some(Color::Rgb {
+        r: rgb[0].round().clamp(0.0, 255.0) as u8,
+        g: rgb[1].round().clamp(0.0, 255.0) as u8,
+        b: rgb[2].round().clamp(0.0, 255.0) as u8,
+    })
 }
 
 fn palette(foreground: Option<Color>, background: Option<Color>) -> Style {
@@ -878,13 +908,12 @@ fn palette(foreground: Option<Color>, background: Option<Color>) -> Style {
     }
 }
 
-fn mix(from: [f32; 3], to: [f32; 3], t: f32) -> Color {
-    let channel = |index: usize| (from[index] + (to[index] - from[index]) * t) as u8;
-    Color::Rgb {
-        r: channel(0),
-        g: channel(1),
-        b: channel(2),
-    }
+fn mix_rgb(from: [f32; 3], to: [f32; 3], t: f32) -> [f32; 3] {
+    [
+        from[0] + (to[0] - from[0]) * t,
+        from[1] + (to[1] - from[1]) * t,
+        from[2] + (to[2] - from[2]) * t,
+    ]
 }
 
 pub fn context_indicator(percent: Option<u64>, over_limit: bool) -> Line {
@@ -1068,13 +1097,16 @@ mod tests {
                 .all(|c| matches!(c, ' ' | '▀' | '▄' | '█'))
         }));
         assert_eq!(
-            mark_pixel(12, 7, [0.; 3], [255.; 3]),
+            mark_pixel(12, 7, [0.; 3], [255.; 3], None),
             Some(Color::Rgb {
                 r: 70,
                 g: 236,
                 b: 161,
             })
         );
+        let gleamed = logo_at(Some(4));
+        assert_eq!(gleamed.len(), 8);
+        assert!(gleamed.iter().all(|row| row.width() == 16));
     }
 
     #[test]

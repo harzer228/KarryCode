@@ -58,6 +58,47 @@ impl ReplyMetricsMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::native) enum AnimationMode {
+    #[default]
+    Full,
+    Subtle,
+    Off,
+}
+
+impl AnimationMode {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Subtle, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => tr!("Полные", "Full"),
+            Self::Subtle => tr!("Сдержанные", "Subtle"),
+            Self::Off => tr!("Выкл", "Off"),
+        }
+    }
+
+    pub fn menu_item(self) -> String {
+        match self {
+            Self::Full => tr!(
+                "Полные · блик логотипа, перелив статуса, прогресс-бар и раскрытие панелей",
+                "Full · logo gleam, status shimmer, progress bar and panel reveal"
+            )
+            .into(),
+            Self::Subtle => tr!(
+                "Сдержанные · спиннеры и прогресс ожидания без блика и раскрытия",
+                "Subtle · spinners and progress bar without logo gleam or reveal"
+            )
+            .into(),
+            Self::Off => tr!(
+                "Выкл · статичные индикаторы без анимации",
+                "Off · static indicators without animation"
+            )
+            .into(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
@@ -75,6 +116,7 @@ pub(super) struct Settings {
     pub(super) custom_locale: bool,
     pub(super) default_permission_mode: super::permissions::Mode,
     pub(super) reply_metrics: ReplyMetricsMode,
+    pub(super) animations: AnimationMode,
 }
 
 impl Default for Settings {
@@ -94,6 +136,7 @@ impl Default for Settings {
             custom_locale: true,
             default_permission_mode: super::permissions::Mode::default(),
             reply_metrics: ReplyMetricsMode::default(),
+            animations: AnimationMode::default(),
         }
     }
 }
@@ -371,10 +414,16 @@ pub(super) fn menu(
             "Reply metrics · {}",
             state.settings.reply_metrics.label()
         );
+        let animations_option = trf!(
+            "Анимации · {}",
+            "Animations · {}",
+            state.settings.animations.label()
+        );
         let options = [
             trf!("Язык · {}", "Language · {}", tr!("Русский", "English")),
             theme_option,
             metrics_option,
+            animations_option,
             trf!("Рабочий стол · {desktop}", "Desktop control · {desktop}"),
             trf!(
                 "Саб-агенты · {} одновременно",
@@ -460,7 +509,30 @@ pub(super) fn menu(
                     }
                 }
             }
-            Some(3) if cfg!(windows) => {
+            Some(3) => {
+                let choices: Vec<String> = AnimationMode::ALL
+                    .iter()
+                    .map(|&mode| {
+                        let mark = if mode == state.settings.animations {
+                            "● "
+                        } else {
+                            "○ "
+                        };
+                        format!("{mark}{}", mode.menu_item())
+                    })
+                    .collect();
+                if let Some(idx) =
+                    screen.choose(tr!("Анимации интерфейса", "Interface animations"), &choices)?
+                {
+                    let chosen = AnimationMode::ALL[idx];
+                    if chosen != state.settings.animations {
+                        state.settings.animations = chosen;
+                        screen.set_animations(chosen);
+                        changed = true;
+                    }
+                }
+            }
+            Some(4) if cfg!(windows) => {
                 if state.settings.desktop && desktop_paused && !resume_desktop {
                     resume_desktop = true;
                 } else {
@@ -469,7 +541,7 @@ pub(super) fn menu(
                     changed = true;
                 }
             }
-            Some(4) => {
+            Some(5) => {
                 if let Some(value) = screen.ask_text(
                     tr!(
                         "Саб-агенты одновременно (0–30)",
@@ -492,7 +564,7 @@ pub(super) fn menu(
                     }
                 }
             }
-            Some(5) => {
+            Some(6) => {
                 let selected = match connection {
                     Some(id) => Some(id),
                     None if state.connections.is_empty() => {
@@ -511,7 +583,7 @@ pub(super) fn menu(
                     changed |= state.settings.edit_connection_limit(screen, id)?;
                 }
             }
-            Some(6) => {
+            Some(7) => {
                 let options = [
                     tr!("Запрашивать по режиму доступа", "Follow permission mode").to_owned(),
                     tr!("Доверять всем автоматически", "Trust all automatically").to_owned(),
@@ -606,6 +678,33 @@ mod tests {
         assert_eq!(legacy_receipt.reasoning, None);
         assert_eq!(legacy_receipt.rounds, 0);
         assert_eq!(legacy_receipt.model, None);
+        Ok(())
+    }
+
+    #[test]
+    fn animation_mode_defaults_to_full_and_round_trips() -> Result<()> {
+        let old_settings: Settings = serde_json::from_str(r#"{"desktop":true}"#)?;
+        assert_eq!(old_settings.animations, AnimationMode::Full);
+
+        for mode in AnimationMode::ALL {
+            let saved = Settings {
+                animations: mode,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&saved)?;
+            let restored: Settings = serde_json::from_str(&json)?;
+            assert_eq!(restored.animations, mode);
+            assert!(!mode.label().is_empty());
+            assert!(!mode.menu_item().is_empty());
+        }
+        assert_eq!(
+            serde_json::from_str::<AnimationMode>(r#""subtle""#)?,
+            AnimationMode::Subtle
+        );
+        assert_eq!(
+            serde_json::from_str::<AnimationMode>(r#""off""#)?,
+            AnimationMode::Off
+        );
         Ok(())
     }
 }

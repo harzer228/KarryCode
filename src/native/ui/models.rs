@@ -1,5 +1,5 @@
 use super::{
-    Editor, Line, PanelClick, PanelTarget, Screen, Style, normalize_key, render, text_key,
+    Editor, Line, PanelClick, PanelTarget, Screen, Style, clip, normalize_key, render, text_key,
 };
 use crate::native::{
     Reasoning, endpoint,
@@ -7,6 +7,7 @@ use crate::native::{
         CatalogModel, Connection, MAX_MODEL_TOKENS, ModelSettings, Protocol, ReasoningLevel,
         SavedModel, valid_effort,
     },
+    provider_catalog::{Category, ProviderEntry, ProviderPick, detect_custom_url, is_loopback_url},
 };
 use anyhow::Result;
 use crossterm::event::{
@@ -22,6 +23,15 @@ pub(in crate::native) enum ModelAction {
     Edit(usize),
     Delete(usize),
     Auto(usize),
+    Test(usize),
+    Close,
+}
+
+pub(in crate::native) enum ProviderAction {
+    AddCatalog,
+    AddCustom,
+    Edit(usize),
+    Delete(usize),
     Test(usize),
     Close,
 }
@@ -289,11 +299,15 @@ impl Screen {
         onboarding: bool,
     ) -> Result<Option<Connection>> {
         let saved = preset.is_none().then_some(initial);
+        let is_builtin = preset.is_some_and(|p| !p.is_custom());
+        let preset_keyless = preset.is_some_and(|p| p.keyless());
+        let is_vertex = preset.is_some_and(|p| p.is_vertex());
         let id = initial.id;
         let mut name = Editor::from(&initial.name);
         let mut url = Editor::from(&initial.url);
         let mut protocol = initial.protocol;
         let mut key = Editor::new();
+        let mut expanded = !is_builtin;
         let mut focus = if saved.is_some() {
             0
         } else if url.is_empty() {
@@ -326,58 +340,188 @@ impl Screen {
             let previous_key = saved
                 .filter(|_| same_route && !without_key && !onboarding)
                 .map(|provider| provider.key.as_str());
-            let hint = if previous_key.is_some_and(|key| !key.is_empty()) {
-                tr!("сохранён ••••", "saved ••••")
-            } else if without_key || previous_key == Some("") {
-                tr!("без ключа", "no key")
-            } else {
-                tr!(
-                    "введи ключ или выбери «Без ключа» ниже",
-                    "enter key or choose No key below"
-                )
-            };
-            let fields = [
-                (
-                    tr!("Название", "Name"),
-                    Field::Text(&name, tr!("имя подключения", "connection name")),
-                ),
-                (
-                    tr!("Протокол", "Protocol"),
-                    Field::Choice(format!("‹ {} ›", protocol.label())),
-                ),
-                (
-                    tr!("Адрес", "Base URL"),
-                    Field::Text(&url, "https://example.org/v1"),
-                ),
-                ("API key", Field::Secret(&key, hint)),
-                (
-                    tr!("Авторизация", "Auth"),
-                    Field::Choice(
-                        if without_key {
-                            tr!("‹ Без ключа ›", "‹ No key ›")
-                        } else {
-                            tr!("‹ С ключом ›", "‹ Use key ›")
-                        }
-                        .into(),
-                    ),
-                ),
-            ];
-            let (mut lines, cursor) = form_lines(&fields, focus, self.panel_inner_width()?);
-            if let Some(note) = preset.and_then(|p| p.note()) {
-                lines.push(Line::of(format!(" {note}"), Style::dim()));
-            }
-            if let Some(message) = &error {
-                lines.push(Line::of(format!(" ! {message}"), Style::fg(render::WARN)));
-            }
-            let panel = self.draw_panel(
-                if onboarding {
-                    tr!("2/3 · Подключение", "2/3 · Connection")
-                } else if saved.is_some() {
-                    tr!("Изменить провайдера", "Edit provider")
+            let inner_w = self.panel_inner_width()?;
+            let key_label = if is_vertex { "OAuth token" } else { "API key" };
+
+            let (lines, cursor, title, footer, compact_box_rows) = if !expanded {
+                let centered = |text: &str, style: Style| -> Line {
+                    let shown = clip(text, inner_w);
+                    let pad = inner_w.saturating_sub(shown.width()) / 2;
+                    let mut line = Line::of(" ".repeat(pad), Style::plain());
+                    line.push(shown, style);
+                    line
+                };
+                let box_w = inner_w.saturating_sub(8).clamp(24, 58).min(inner_w).max(8);
+                let box_inner = box_w.saturating_sub(2);
+                let box_pad = inner_w.saturating_sub(box_w) / 2;
+                let pad_str = " ".repeat(box_pad);
+                let box_border = Style::brand();
+                let input_bg = Style::plain().with_bg(render::INPUT_BG);
+
+                let mut rows = Vec::new();
+                rows.push(centered(&url.text(), Style::dim()));
+                rows.push(Line::new());
+
+                let box_start = rows.len();
+                let mut cursor_pos = None;
+                if preset_keyless {
+                    let mut top = Line::of(&pad_str, Style::plain());
+                    top.push("╭", box_border);
+                    top.push("─".repeat(box_inner), box_border);
+                    top.push("╮", box_border);
+                    rows.push(top);
+
+                    let msg = clip(
+                        tr!(
+                            "Локальный сервер · без ключа · Enter",
+                            "Local server · no key · Enter"
+                        ),
+                        box_inner.saturating_sub(2).max(4),
+                    );
+                    let left_in = box_inner.saturating_sub(msg.width()) / 2;
+                    let mut mid = Line::of(&pad_str, Style::plain());
+                    mid.push("│", box_border);
+                    mid.push(" ".repeat(left_in), input_bg);
+                    mid.push(msg, Style::fg(render::ADD).with_bg(render::INPUT_BG).bold());
+                    mid.pad_to(box_pad + 1 + box_inner, input_bg);
+                    mid.push("│", box_border);
+                    rows.push(mid);
+
+                    let mut bot = Line::of(&pad_str, Style::plain());
+                    bot.push("╰", box_border);
+                    bot.push("─".repeat(box_inner), box_border);
+                    bot.push("╯", box_border);
+                    rows.push(bot);
                 } else {
-                    tr!("Новый провайдер", "New provider")
-                },
-                if onboarding {
+                    rows.push(centered(key_label, Style::brand().bold()));
+
+                    let mut top = Line::of(&pad_str, Style::plain());
+                    top.push("╭", box_border);
+                    top.push("─".repeat(box_inner), box_border);
+                    top.push("╮", box_border);
+                    rows.push(top);
+
+                    let text_budget = box_inner.saturating_sub(4).max(1);
+                    let (raw_view, caret) = key.view(text_budget);
+                    let mid_row = rows.len();
+                    let mut mid = Line::of(&pad_str, Style::plain());
+                    mid.push("│", box_border);
+                    mid.push("  ", input_bg);
+                    if raw_view.is_empty() {
+                        let placeholder = if without_key {
+                            tr!("без ключа", "no key")
+                        } else if is_vertex {
+                            tr!(
+                                "Вставь OAuth-токен Google Cloud",
+                                "Paste Google Cloud OAuth token"
+                            )
+                        } else {
+                            tr!("Вставь API-ключ", "Paste API key")
+                        };
+                        mid.push(
+                            clip(placeholder, text_budget),
+                            Style::dim().with_bg(render::INPUT_BG),
+                        );
+                    } else {
+                        mid.push(
+                            "•".repeat(raw_view.width()),
+                            Style::fg(render::INPUT_FG).with_bg(render::INPUT_BG).bold(),
+                        );
+                    }
+                    mid.pad_to(box_pad + 1 + box_inner, input_bg);
+                    mid.push("│", box_border);
+                    rows.push(mid);
+                    cursor_pos = Some((mid_row, box_pad + 3 + caret));
+
+                    let mut bot = Line::of(&pad_str, Style::plain());
+                    bot.push("╰", box_border);
+                    bot.push("─".repeat(box_inner), box_border);
+                    bot.push("╯", box_border);
+                    rows.push(bot);
+                }
+                let box_end = rows.len();
+
+                rows.push(Line::new());
+                if let Some(note) = preset.and_then(|p| p.note()) {
+                    rows.push(centered(note, Style::dim()));
+                }
+                if let Some(message) = &error {
+                    rows.push(centered(&format!("! {message}"), Style::fg(render::WARN)));
+                }
+                let title = if onboarding {
+                    trf!("2/3 · {}", "2/3 · {}", initial.name)
+                } else {
+                    trf!("Новый провайдер · {}", "New provider · {}", initial.name)
+                };
+                let footer = if onboarding {
+                    tr!(
+                        "Enter далее · F2 все поля · Esc",
+                        "Enter next · F2 all fields · Esc"
+                    )
+                } else if preset_keyless {
+                    tr!(
+                        "Enter подключить · F2 все поля · Esc",
+                        "Enter connect · F2 all fields · Esc"
+                    )
+                } else {
+                    tr!(
+                        "Enter сохранить · F2 все поля · Esc",
+                        "Enter save · F2 all fields · Esc"
+                    )
+                };
+                (rows, cursor_pos, title, footer, Some((box_start, box_end)))
+            } else {
+                let hint = if previous_key.is_some_and(|key| !key.is_empty()) {
+                    tr!("сохранён ••••", "saved ••••")
+                } else if without_key || previous_key == Some("") {
+                    tr!("без ключа", "no key")
+                } else {
+                    tr!(
+                        "введи ключ или выбери «Без ключа» ниже",
+                        "enter key or choose No key below"
+                    )
+                };
+                let fields = [
+                    (
+                        tr!("Название", "Name"),
+                        Field::Text(&name, tr!("имя подключения", "connection name")),
+                    ),
+                    (
+                        tr!("Протокол", "Protocol"),
+                        Field::Choice(format!("‹ {} ›", protocol.label())),
+                    ),
+                    (
+                        tr!("Адрес", "Base URL"),
+                        Field::Text(&url, "https://example.org/v1"),
+                    ),
+                    (key_label, Field::Secret(&key, hint)),
+                    (
+                        tr!("Авторизация", "Auth"),
+                        Field::Choice(
+                            if without_key {
+                                tr!("‹ Без ключа ›", "‹ No key ›")
+                            } else {
+                                tr!("‹ С ключом ›", "‹ Use key ›")
+                            }
+                            .into(),
+                        ),
+                    ),
+                ];
+                let (mut rows, cursor_pos) = form_lines(&fields, focus, inner_w);
+                if let Some(note) = preset.and_then(|p| p.note()) {
+                    rows.push(Line::of(format!(" {note}"), Style::dim()));
+                }
+                if let Some(message) = &error {
+                    rows.push(Line::of(format!(" ! {message}"), Style::fg(render::WARN)));
+                }
+                let title = if onboarding {
+                    tr!("2/3 · Подключение", "2/3 · Connection").into()
+                } else if saved.is_some() {
+                    tr!("Изменить провайдера", "Edit provider").into()
+                } else {
+                    tr!("Новый провайдер", "New provider").into()
+                };
+                let footer = if onboarding {
                     tr!(
                         "↑↓/Tab поле · ←→ выбор · Enter далее · Esc",
                         "↑↓/Tab field · ←→ choice · Enter next · Esc"
@@ -387,18 +531,23 @@ impl Screen {
                         "↑↓/Tab поле · ←→ выбор · Enter сохранить · Esc",
                         "↑↓/Tab field · ←→ choice · Enter save · Esc"
                     )
-                },
-                &lines,
-                0,
-                cursor,
-            )?;
+                };
+                (rows, cursor_pos, title, footer, None)
+            };
+
+            let panel = self.draw_panel(&title, footer, &lines, 0, cursor)?;
             match self.read_panel_event(&panel)? {
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Moved => {
-                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                        if expanded || panel.classify(mouse.column, mouse.row) == PanelTarget::Close
+                        {
+                            self.update_panel_hover(&panel, mouse.column, mouse.row);
+                        } else if self.panel_hover.is_some() {
+                            self.panel_hover = None;
+                        }
                     }
-                    MouseEventKind::ScrollUp => focus = (focus + fields.len() - 1) % fields.len(),
-                    MouseEventKind::ScrollDown => focus = (focus + 1) % fields.len(),
+                    MouseEventKind::ScrollUp if expanded => focus = (focus + 5 - 1) % 5,
+                    MouseEventKind::ScrollDown if expanded => focus = (focus + 1) % 5,
                     MouseEventKind::Down(MouseButton::Left) => {
                         let _ = click.down(&panel, mouse.column, mouse.row);
                     }
@@ -408,11 +557,25 @@ impl Screen {
                     MouseEventKind::Up(MouseButton::Left) => {
                         match click.up(&panel, mouse.column, mouse.row) {
                             Some(PanelTarget::Close) => return Ok(None),
-                            Some(PanelTarget::Row(row)) if row < fields.len() => {
+                            Some(PanelTarget::Row(row)) if !expanded && preset_keyless => {
+                                if let Some((start, end)) = compact_box_rows
+                                    && (start..end).contains(&row)
+                                    && let Ok(valid_url) = endpoint(url.text().trim())
+                                {
+                                    return Ok(Some(Connection {
+                                        id,
+                                        name: name.text().trim().to_owned(),
+                                        url: valid_url,
+                                        protocol,
+                                        key: String::new(),
+                                    }));
+                                }
+                            }
+                            Some(PanelTarget::Row(row)) if expanded && row < 5 => {
                                 if row == 1 && focus == 1 {
                                     if cycle(&mut url, &mut protocol, false) {
                                         key.clear();
-                                        without_key = false;
+                                        without_key = preset_keyless;
                                         error = None;
                                     }
                                 } else if row == 4 {
@@ -439,18 +602,25 @@ impl Screen {
                         KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
                             return Ok(None);
                         }
-                        KeyCode::Tab | KeyCode::Down => focus = (focus + 1) % fields.len(),
-                        KeyCode::BackTab | KeyCode::Up => {
-                            focus = (focus + fields.len() - 1) % fields.len()
+                        KeyCode::F(2) if !expanded => {
+                            expanded = true;
+                            focus = 3;
+                            self.panel_hover = None;
                         }
-                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 1 => {
+                        KeyCode::Tab | KeyCode::Down if expanded => focus = (focus + 1) % 5,
+                        KeyCode::BackTab | KeyCode::Up if expanded => focus = (focus + 5 - 1) % 5,
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                            if expanded && focus == 1 =>
+                        {
                             if cycle(&mut url, &mut protocol, event.code == KeyCode::Left) {
                                 key.clear();
-                                without_key = false;
+                                without_key = preset_keyless;
                                 error = None;
                             }
                         }
-                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ') if focus == 4 => {
+                        KeyCode::Left | KeyCode::Right | KeyCode::Char(' ')
+                            if expanded && focus == 4 =>
+                        {
                             without_key = !without_key;
                             if without_key {
                                 key.clear();
@@ -502,6 +672,12 @@ impl Screen {
                                 key,
                             }));
                         }
+                        _ if !expanded => {
+                            if !preset_keyless {
+                                edit(&mut key, event, false);
+                                without_key = false;
+                            }
+                        }
                         _ => match focus {
                             0 => edit(&mut name, event, false),
                             2 => {
@@ -520,19 +696,28 @@ impl Screen {
                         },
                     }
                 }
-                Event::Paste(value) => match focus {
-                    0 => paste(&mut name, &value, false),
-                    2 => {
-                        paste(&mut url, &value, false);
-                        key.clear();
-                        without_key = false;
+                Event::Paste(value) => {
+                    if !expanded {
+                        if !preset_keyless {
+                            paste(&mut key, &value, false);
+                            without_key = false;
+                        }
+                    } else {
+                        match focus {
+                            0 => paste(&mut name, &value, false),
+                            2 => {
+                                paste(&mut url, &value, false);
+                                key.clear();
+                                without_key = false;
+                            }
+                            3 => {
+                                paste(&mut key, &value, false);
+                                without_key = false;
+                            }
+                            _ => {}
+                        }
                     }
-                    3 => {
-                        paste(&mut key, &value, false);
-                        without_key = false;
-                    }
-                    _ => {}
-                },
+                }
                 _ => {}
             }
         }
@@ -1338,22 +1523,1028 @@ impl Screen {
             tr!("Модели не найдены.", "No matching models."),
         )
     }
+}
+
+fn short_protocol_badge(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::ChatCompletions => "Chat",
+        Protocol::Responses => "Responses",
+        Protocol::AnthropicMessages => "Messages",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CategoryTab {
+    All,
+    Popular,
+    Local,
+    Cloud,
+}
+
+impl CategoryTab {
+    const ALL: [Self; 4] = [Self::All, Self::Popular, Self::Local, Self::Cloud];
+
+    fn label(self, narrow: bool) -> &'static str {
+        match (self, narrow) {
+            (Self::All, _) => tr!("Все", "All"),
+            (Self::Popular, false) => tr!("Популярные", "Popular"),
+            (Self::Popular, true) => tr!("Попул.", "Top"),
+            (Self::Local, false) => tr!("Локальные", "Local"),
+            (Self::Local, true) => tr!("Лок.", "Local"),
+            (Self::Cloud, false) => tr!("Облако / Шлюзы", "Cloud / Gateways"),
+            (Self::Cloud, true) => tr!("Облако", "Cloud"),
+        }
+    }
+
+    fn matches(self, category: Category) -> bool {
+        match self {
+            Self::All => true,
+            Self::Popular => category == Category::Popular,
+            Self::Local => category == Category::Local,
+            Self::Cloud => category == Category::Cloud,
+        }
+    }
+
+    fn next(self, back: bool) -> Self {
+        let idx = Self::ALL.iter().position(|&tab| tab == self).unwrap_or(0);
+        Self::ALL[cycle_index(Self::ALL.len(), idx, back)]
+    }
+}
+
+/// Bidirectional RU ЙЦУКЕН ↔ EN QWERTY layout converter for mistyped search queries.
+fn flip_keyboard_layout(input: &str) -> String {
+    const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,.`QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>~";
+    const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбюёЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮЁ";
+    let en: Vec<char> = EN.chars().collect();
+    let ru: Vec<char> = RU.chars().collect();
+    input
+        .chars()
+        .map(|ch| {
+            if let Some(pos) = ru.iter().position(|&c| c == ch) {
+                en[pos]
+            } else if let Some(pos) = en.iter().position(|&c| c == ch) {
+                ru[pos]
+            } else {
+                ch
+            }
+        })
+        .collect()
+}
+
+fn find_highlight_range(name: &str, tokens: &[String]) -> Option<(usize, usize)> {
+    let chars: Vec<(usize, char)> = name.char_indices().collect();
+    let lowered: Vec<char> = chars
+        .iter()
+        .map(|&(_, c)| c.to_lowercase().next().unwrap_or(c))
+        .collect();
+    for token in tokens {
+        let needle: Vec<char> = token.chars().collect();
+        if needle.is_empty() || needle.len() > lowered.len() {
+            continue;
+        }
+        for start in 0..=lowered.len() - needle.len() {
+            if lowered[start..start + needle.len()] == needle[..] {
+                let byte_start = chars[start].0;
+                let byte_end = if start + needle.len() < chars.len() {
+                    chars[start + needle.len()].0
+                } else {
+                    name.len()
+                };
+                return Some((byte_start, byte_end));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FilteredProvider {
+    index: usize,
+    rank: u8,
+    highlight: Option<(usize, usize)>,
+}
+
+fn score_tokens(entry: &ProviderEntry, full: &str, tokens: &[String]) -> Option<u8> {
+    if tokens.is_empty() {
+        return Some(0);
+    }
+    let name_lc = entry.name.to_lowercase();
+    let aliases_lc = entry.aliases.to_lowercase();
+    let meta_lc = format!(
+        "{} {} {} {}",
+        entry.host, entry.base_url, entry.protocols, entry.badge
+    )
+    .to_lowercase();
+    if name_lc == full || name_lc.starts_with(full) {
+        return Some(0);
+    }
+    let mut worst = 0u8;
+    for token in tokens {
+        let rank = if name_lc == *token || name_lc.starts_with(token.as_str()) {
+            0
+        } else if name_lc.contains(token.as_str()) {
+            1
+        } else if aliases_lc.contains(token.as_str()) {
+            2
+        } else if meta_lc.contains(token.as_str()) {
+            3
+        } else {
+            return None;
+        };
+        worst = worst.max(rank);
+    }
+    Some(worst)
+}
+
+fn filter_providers(
+    entries: &[ProviderEntry],
+    tab: CategoryTab,
+    query: &str,
+) -> Vec<FilteredProvider> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| tab.matches(entry.category))
+            .map(|(index, _)| FilteredProvider {
+                index,
+                rank: 0,
+                highlight: None,
+            })
+            .collect();
+    }
+    let orig_full = trimmed.to_lowercase();
+    let orig_tokens: Vec<String> = orig_full.split_whitespace().map(str::to_owned).collect();
+    let flipped = flip_keyboard_layout(trimmed);
+    let flipped_full = flipped.to_lowercase();
+    let use_flipped = flipped_full != orig_full;
+    let flipped_tokens: Vec<String> = if use_flipped {
+        flipped_full.split_whitespace().map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut out = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        if !tab.matches(entry.category) {
+            continue;
+        }
+        let orig_score = score_tokens(entry, &orig_full, &orig_tokens);
+        let flip_score = if use_flipped {
+            score_tokens(entry, &flipped_full, &flipped_tokens)
+        } else {
+            None
+        };
+        let best = match (orig_score, flip_score) {
+            (Some(a), Some(b)) if b < a => Some((b, &flipped_tokens)),
+            (Some(a), _) => Some((a, &orig_tokens)),
+            (None, Some(b)) => Some((b, &flipped_tokens)),
+            (None, None) => None,
+        };
+        if let Some((rank, winning_tokens)) = best {
+            out.push(FilteredProvider {
+                index,
+                rank,
+                highlight: find_highlight_range(&entry.name, winning_tokens),
+            });
+        }
+    }
+    out.sort_by_key(|item| (item.rank, item.index));
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PickerRow {
+    Custom {
+        label: String,
+        prefill_name: Option<String>,
+        prefill_url: Option<String>,
+    },
+    Preset {
+        index: usize,
+        highlight: Option<(usize, usize)>,
+    },
+}
+
+fn build_provider_rows(
+    entries: &[ProviderEntry],
+    tab: CategoryTab,
+    query: &str,
+) -> (Vec<PickerRow>, usize) {
+    let trimmed = query.trim();
+    let matches = filter_providers(entries, tab, trimmed);
+    let match_count = matches.len();
+    let mut rows = Vec::with_capacity(match_count + 1);
+    if trimmed.is_empty() {
+        rows.push(PickerRow::Custom {
+            label: tr!(
+                "＋ Добавить своего провайдера · вручную (Chat/Responses/Msg)",
+                "＋ Add custom provider · manual (Chat/Responses/Msg)"
+            )
+            .into(),
+            prefill_name: None,
+            prefill_url: None,
+        });
+        rows.extend(matches.into_iter().map(|m| PickerRow::Preset {
+            index: m.index,
+            highlight: m.highlight,
+        }));
+    } else if let Some(url) = detect_custom_url(trimmed) {
+        rows.push(PickerRow::Custom {
+            label: trf!(
+                "＋ Добавить свой провайдер · {url}",
+                "＋ Add custom provider · {url}"
+            ),
+            prefill_name: None,
+            prefill_url: Some(url),
+        });
+        rows.extend(matches.into_iter().map(|m| PickerRow::Preset {
+            index: m.index,
+            highlight: m.highlight,
+        }));
+    } else if !matches.is_empty() {
+        rows.extend(matches.into_iter().map(|m| PickerRow::Preset {
+            index: m.index,
+            highlight: m.highlight,
+        }));
+        rows.push(PickerRow::Custom {
+            label: trf!(
+                "＋ Добавить свой провайдер «{trimmed}»",
+                "＋ Add custom provider \"{trimmed}\""
+            ),
+            prefill_name: Some(trimmed.to_owned()),
+            prefill_url: None,
+        });
+    } else {
+        rows.push(PickerRow::Custom {
+            label: trf!(
+                "＋ Добавить свой провайдер «{trimmed}»",
+                "＋ Add custom provider \"{trimmed}\""
+            ),
+            prefill_name: Some(trimmed.to_owned()),
+            prefill_url: None,
+        });
+    }
+    (rows, match_count)
+}
+
+fn scrollbar_thumb(total: usize, visible: usize, scroll: usize) -> Option<usize> {
+    if total <= visible || visible == 0 {
+        return None;
+    }
+    if visible == 1 {
+        return Some(0);
+    }
+    let range = total - visible;
+    let thumb = ((visible - 1) * scroll + range / 2) / range;
+    Some(thumb.min(visible - 1))
+}
+
+fn push_highlighted_name(
+    line: &mut Line,
+    name: &str,
+    highlight: Option<(usize, usize)>,
+    max_width: usize,
+    base: Style,
+    match_style: Style,
+) {
+    let Some((start, end)) = highlight.filter(|&(s, e)| s < e && e <= name.len()) else {
+        line.push(clip(name, max_width), base);
+        return;
+    };
+    let mut temp = Line::new();
+    if start > 0 {
+        temp.push(&name[..start], base);
+    }
+    temp.push(&name[start..end], match_style);
+    if end < name.len() {
+        temp.push(&name[end..], base);
+    }
+    if temp.width() > max_width && max_width > 1 {
+        let mut truncated = temp.truncate(max_width - 1);
+        truncated.push("…", base);
+        line.extend(truncated);
+    } else {
+        line.extend(temp.truncate(max_width));
+    }
+}
+
+fn render_provider_row(
+    row: &PickerRow,
+    entries: &[ProviderEntry],
+    selected: bool,
+    width: usize,
+) -> Line {
+    let row_bg = selected.then_some(render::CHIP_BG);
+    let fill = match row_bg {
+        Some(bg) => Style::plain().with_bg(bg),
+        None => Style::plain(),
+    };
+    let mut line = match row {
+        PickerRow::Custom { label, .. } => {
+            let prefix = if selected { " › " } else { "   " };
+            let style = if selected {
+                Style::brand().with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::brand().bold()
+            };
+            let mut l = Line::of(prefix, style);
+            l.push(clip(label, width.saturating_sub(3)), style);
+            l
+        }
+        PickerRow::Preset { index, highlight } => {
+            let entry = &entries[*index];
+            let prefix = if selected { " › " } else { "   " };
+            let prefix_style = if selected {
+                Style::brand().with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::plain()
+            };
+            let name_style = if selected {
+                Style::brand().with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::fg(render::FG)
+            };
+            let match_style = if selected {
+                Style::fg(render::INPUT_FG).with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::brand().bold()
+            };
+            let badge_style = if selected {
+                Style::fg(render::FG).with_bg(render::CHIP_BG)
+            } else if entry.keyless {
+                Style::fg(render::ADD)
+            } else {
+                Style::dim()
+            };
+            let host_style = if selected {
+                Style::dim().with_bg(render::CHIP_BG)
+            } else {
+                Style::dim()
+            };
+
+            let mut l = Line::of(prefix, prefix_style);
+            let badge = format!("[{}]", entry.badge);
+            let show_host = width >= 54;
+            let host_w = if show_host {
+                width.saturating_sub(38).clamp(12, 26)
+            } else {
+                0
+            };
+            let badge_w = badge.width().max(10);
+            let name_w = if show_host {
+                width.saturating_sub(3 + badge_w + host_w + 3).max(12)
+            } else {
+                width.saturating_sub(3 + badge_w + 2).max(10)
+            };
+            push_highlighted_name(
+                &mut l,
+                &entry.name,
+                *highlight,
+                name_w,
+                name_style,
+                match_style,
+            );
+            l.pad_to(3 + name_w + 1, fill);
+            l.push(&badge, badge_style);
+            if show_host {
+                l.pad_to(3 + name_w + 1 + badge_w + 1, fill);
+                l.push(clip(&entry.host, host_w), host_style);
+            }
+            l
+        }
+    };
+    if line.width() > width {
+        line = line.truncate(width);
+    }
+    line.pad_to(width, fill);
+    line
+}
+
+impl Screen {
+    pub(in crate::native) fn providers(
+        &mut self,
+        connections: &[Connection],
+        models: &[SavedModel],
+        active_connection: Option<u32>,
+        initial_selected: usize,
+    ) -> Result<(ProviderAction, usize)> {
+        let total = connections.len() + 1;
+        let mut selected = initial_selected.min(total.saturating_sub(1));
+        let mut scroll = 0usize;
+        let mut click = PanelClick::default();
+        loop {
+            let inner_w = self.panel_inner_width()?;
+            let mut lines = Vec::new();
+            let mut row_items: Vec<Option<usize>> = Vec::new();
+            let mut focus_line = 0usize;
+
+            let add_label = tr!("＋ Добавить провайдера", "＋ Add provider");
+            let add_line = if selected == 0 {
+                let st = Style::brand().with_bg(render::CHIP_BG).bold();
+                let mut l = Line::of(" › ", st);
+                l.push(add_label, st);
+                l
+            } else {
+                let mut l = Line::of("   ", Style::plain());
+                l.push(add_label, Style::brand().bold());
+                l
+            };
+            lines.push(add_line);
+            row_items.push(Some(0));
+
+            if connections.is_empty() {
+                lines.push(Line::of(
+                    tr!(
+                        "   Enter / A — выбрать из каталога · N — сразу свой провайдер",
+                        "   Enter / A — pick from catalog · N — custom provider"
+                    ),
+                    Style::dim(),
+                ));
+                row_items.push(None);
+            } else {
+                for (idx, connection) in connections.iter().enumerate() {
+                    let item_index = idx + 1;
+                    let is_sel = selected == item_index;
+                    if is_sel {
+                        focus_line = lines.len();
+                    }
+                    let bg = is_sel.then_some(render::CHIP_BG);
+                    let fill = match bg {
+                        Some(c) => Style::plain().with_bg(c),
+                        None => Style::plain(),
+                    };
+                    let active = Some(connection.id) == active_connection;
+                    let mark = if active { "●" } else { " " };
+                    let count = models
+                        .iter()
+                        .filter(|m| m.connection == connection.id)
+                        .count();
+                    let proto = short_protocol_badge(connection.protocol);
+                    let auth = if connection.key.is_empty() {
+                        tr!("без ключа", "no key")
+                    } else {
+                        tr!("ключ", "key")
+                    };
+                    let mods = trf!("{count} мод.", "{count} mod.");
+                    let meta = format!("[{proto}] {auth} · {mods}");
+
+                    let name = connection.display_name(connections);
+                    let prefix_st = if is_sel {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else if active {
+                        Style::brand().bold()
+                    } else {
+                        Style::plain()
+                    };
+                    let name_st = if is_sel {
+                        Style::brand().with_bg(render::CHIP_BG).bold()
+                    } else {
+                        Style::fg(render::FG)
+                    };
+                    let meta_st = if is_sel {
+                        Style::fg(render::FG).with_bg(render::CHIP_BG)
+                    } else {
+                        Style::dim()
+                    };
+                    let url_st = if is_sel {
+                        Style::dim().with_bg(render::CHIP_BG)
+                    } else {
+                        Style::dim()
+                    };
+
+                    let mut row = Line::of(if is_sel { " › " } else { "   " }, prefix_st);
+                    row.push(format!("{mark} "), prefix_st);
+                    let name_budget = (inner_w / 3).clamp(12, 24);
+                    row.push(clip(&name, name_budget), name_st);
+                    if inner_w >= 44 {
+                        row.push("  ", fill);
+                        row.push(&meta, meta_st);
+                    }
+                    let used = row.width();
+                    if inner_w > used + 8 {
+                        row.push("  ", fill);
+                        let url_budget = inner_w.saturating_sub(row.width());
+                        row.push(clip(&connection.url, url_budget), url_st);
+                    }
+                    row.pad_to(inner_w, fill);
+                    lines.push(row);
+                    row_items.push(Some(item_index));
+                }
+            }
+
+            let visible_cap = self.panel_visible_cap()?;
+            scroll = scroll_to(focus_line, scroll, lines.len(), visible_cap);
+            let panel = self.draw_panel(
+                tr!("Провайдеры", "Providers"),
+                tr!(
+                    "Enter/E править · A каталог · N свой · T тест · Del удалить · Esc",
+                    "Enter/E edit · A catalog · N custom · T test · Del delete · Esc"
+                ),
+                &lines,
+                scroll,
+                None,
+            )?;
+            match self.read_panel_event(&panel)? {
+                Event::Key(event) if event.kind != KeyEventKind::Release => {
+                    let event = normalize_key(event);
+                    match event.code {
+                        KeyCode::Up => selected = cycle_index(total, selected, true),
+                        KeyCode::Down => selected = cycle_index(total, selected, false),
+                        KeyCode::PageUp => {
+                            selected = selected.saturating_sub(panel.visible.max(1));
+                        }
+                        KeyCode::PageDown => {
+                            selected = (selected + panel.visible.max(1)).min(total - 1);
+                        }
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = total - 1,
+                        KeyCode::Esc => return Ok((ProviderAction::Close, selected)),
+                        KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
+                            return Ok((ProviderAction::Close, selected));
+                        }
+                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => {
+                            return Ok((ProviderAction::AddCatalog, selected));
+                        }
+                        KeyCode::Char('n' | 'N' | 'т' | 'Т') => {
+                            return Ok((ProviderAction::AddCustom, selected));
+                        }
+                        KeyCode::Enter => {
+                            if selected == 0 {
+                                return Ok((ProviderAction::AddCatalog, selected));
+                            }
+                            return Ok((ProviderAction::Edit(selected - 1), selected));
+                        }
+                        code if selected > 0 => {
+                            let idx = selected - 1;
+                            match code {
+                                KeyCode::Char('e' | 'E' | 'у' | 'У') => {
+                                    return Ok((ProviderAction::Edit(idx), selected));
+                                }
+                                KeyCode::Delete | KeyCode::Char('d' | 'D' | 'в' | 'В') => {
+                                    return Ok((ProviderAction::Delete(idx), selected));
+                                }
+                                KeyCode::Char('t' | 'T' | 'е' | 'Е') => {
+                                    return Ok((ProviderAction::Test(idx), selected));
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => selected = (selected + 1).min(total - 1),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row)
+                            && let Some(Some(item_idx)) = row_items.get(hit)
+                        {
+                            selected = *item_idx;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close | PanelTarget::Outside) => {
+                                return Ok((ProviderAction::Close, selected));
+                            }
+                            Some(PanelTarget::Row(hit)) => {
+                                if let Some(Some(item_idx)) = row_items.get(hit) {
+                                    selected = *item_idx;
+                                    if selected == 0 {
+                                        return Ok((ProviderAction::AddCatalog, selected));
+                                    }
+                                    return Ok((ProviderAction::Edit(selected - 1), selected));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
+                _ => {}
+            }
+        }
+    }
 
     pub(in crate::native) fn provider_picker(
         &mut self,
         title: &str,
-        rows: &[(String, String)],
-    ) -> Result<Option<usize>> {
-        Ok(self
-            .searchable_catalog(
-                title,
-                rows,
-                false,
-                tr!("Провайдеры не найдены.", "No matching providers."),
-            )?
-            .and_then(|indices| indices.first().copied()))
-    }
+        entries: &[ProviderEntry],
+        onboarding: bool,
+    ) -> Result<Option<ProviderPick>> {
+        let mut query = Editor::new();
+        let mut tab = CategoryTab::All;
+        let mut selected = 0usize;
+        let mut scroll = 0usize;
+        let mut click = PanelClick::default();
 
+        loop {
+            let inner_w = self.panel_inner_width()?;
+            let visible_cap = self.panel_visible_cap()?;
+            let raw_query = query.text();
+            let (rows, match_count) = build_provider_rows(entries, tab, &raw_query);
+            let category_total = entries.iter().filter(|e| tab.matches(e.category)).count();
+            selected = selected.min(rows.len().saturating_sub(1));
+
+            // Row 0: high-contrast search bar on INPUT_BG with ⌕ icon, placeholder and N / M counter
+            let input_bg = Style::plain().with_bg(render::INPUT_BG);
+            let counter_text = format!(" {match_count} / {category_total} ");
+            let prefix = " ⌕ ";
+            let prefix_w = prefix.width();
+            let counter_w = counter_text.width();
+            let input_budget = inner_w.saturating_sub(prefix_w + counter_w + 1).max(4);
+            let (shown_query, caret) = query.view(input_budget);
+            let mut search_row = Line::of(prefix, Style::brand().with_bg(render::INPUT_BG).bold());
+            if query.is_empty() {
+                let placeholder = tr!(
+                    "Введи имя, модель (gpt/claude) или URL…",
+                    "Type name, model (gpt/claude) or URL…"
+                );
+                search_row.push(
+                    clip(placeholder, input_budget),
+                    Style::dim().with_bg(render::INPUT_BG),
+                );
+            } else {
+                search_row.push(
+                    shown_query,
+                    Style::fg(render::INPUT_FG).with_bg(render::INPUT_BG),
+                );
+            }
+            let counter_start = inner_w.saturating_sub(counter_w);
+            if search_row.width() > counter_start {
+                search_row = search_row.truncate(counter_start);
+            }
+            search_row.pad_to(counter_start, input_bg);
+            let counter_style = if !query.is_empty() && match_count > 0 {
+                Style::brand().with_bg(render::INPUT_BG)
+            } else {
+                Style::dim().with_bg(render::INPUT_BG)
+            };
+            search_row.push(counter_text, counter_style);
+            search_row.pad_to(inner_w, input_bg);
+
+            // Row 1: Category tabs with recorded column hit spans
+            let narrow_tabs = inner_w < 54;
+            let mut tab_row = Line::of(" ", Style::plain());
+            let mut tab_spans = [(0usize, 0usize); 4];
+            for (i, candidate) in CategoryTab::ALL.iter().enumerate() {
+                let start = tab_row.width();
+                let label = candidate.label(narrow_tabs);
+                if *candidate == tab {
+                    tab_row.push(
+                        format!(" {label} "),
+                        Style::brand().with_bg(render::CHIP_BG).bold(),
+                    );
+                } else {
+                    tab_row.push(format!(" {label} "), Style::dim());
+                }
+                let end = tab_row.width();
+                tab_spans[i] = (start, end);
+                if i + 1 < CategoryTab::ALL.len() {
+                    tab_row.push(" ", Style::plain());
+                }
+            }
+
+            // Row 2: Divider
+            let divider = Line::of("─".repeat(inner_w), Style::fg(render::DIVIDER));
+
+            // Preview area (1-2 lines below bottom divider)
+            let preview_lines =
+                build_preview_lines(rows.get(selected), entries, inner_w, visible_cap >= 11);
+            let chrome_rows = 3 + 1 + preview_lines.len();
+            let list_visible = visible_cap.saturating_sub(chrome_rows).max(2);
+            scroll = scroll_to(selected, scroll, rows.len(), list_visible);
+
+            let thumb = scrollbar_thumb(rows.len(), list_visible, scroll);
+            let has_bar = thumb.is_some();
+            let item_w = inner_w.saturating_sub(usize::from(has_bar) * 2).max(8);
+
+            let mut lines = Vec::with_capacity(chrome_rows + list_visible);
+            lines.push(search_row);
+            lines.push(tab_row);
+            lines.push(divider.clone());
+
+            let list_start_row = lines.len();
+            for vis_idx in 0..list_visible {
+                let abs_idx = scroll + vis_idx;
+                let mut line = if let Some(row) = rows.get(abs_idx) {
+                    render_provider_row(row, entries, abs_idx == selected, item_w)
+                } else {
+                    Line::of(" ".repeat(item_w), Style::plain())
+                };
+                if has_bar {
+                    if thumb == Some(vis_idx) {
+                        line.push(" ┃", Style::brand());
+                    } else {
+                        line.push(" │", Style::fg(render::DIVIDER));
+                    }
+                }
+                lines.push(line);
+            }
+
+            lines.push(divider);
+            lines.extend(preview_lines);
+
+            let (footer_hint, footer_action) = if onboarding {
+                (
+                    tr!(
+                        "Текст поиск · Tab категория · Enter далее",
+                        "Type search · Tab category · Enter next"
+                    ),
+                    Some(tr!("[ Пропустить · Esc ]", "[ Skip · Esc ]")),
+                )
+            } else {
+                (
+                    tr!(
+                        "Текст поиск · Tab категория · F2 свой · Enter далее · Esc",
+                        "Type search · Tab category · F2 custom · Enter next · Esc"
+                    ),
+                    None,
+                )
+            };
+
+            let panel = self.draw_panel_with_action(
+                title,
+                footer_hint,
+                footer_action,
+                &lines,
+                0,
+                Some((0, prefix_w + caret)),
+            )?;
+
+            match self.read_panel_event(&panel)? {
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => {
+                        selected = (selected + 1).min(rows.len().saturating_sub(1));
+                    }
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row)
+                            && let Some(offset) = hit.checked_sub(list_start_row)
+                            && offset < list_visible
+                            && scroll + offset < rows.len()
+                        {
+                            selected = scroll + offset;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Close) => return Ok(None),
+                            Some(PanelTarget::FooterAction) if onboarding => {
+                                return Ok(Some(ProviderPick::Skip));
+                            }
+                            Some(PanelTarget::Row(1)) => {
+                                let col = usize::from(mouse.column).saturating_sub(panel.left + 2);
+                                if let Some((idx, _)) = tab_spans
+                                    .iter()
+                                    .enumerate()
+                                    .find(|&(_, &(s, e))| col >= s && col < e)
+                                {
+                                    tab = CategoryTab::ALL[idx];
+                                    selected = 0;
+                                    scroll = 0;
+                                }
+                            }
+                            Some(PanelTarget::Row(hit)) => {
+                                if let Some(offset) = hit.checked_sub(list_start_row)
+                                    && offset < list_visible
+                                    && let Some(row) = rows.get(scroll + offset)
+                                {
+                                    return Ok(Some(pick_from_row(row)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
+                Event::Key(event) if event.kind != KeyEventKind::Release => {
+                    let event = normalize_key(event);
+                    match event.code {
+                        KeyCode::Up if !rows.is_empty() => {
+                            selected = cycle_index(rows.len(), selected, true);
+                        }
+                        KeyCode::Down if !rows.is_empty() => {
+                            selected = cycle_index(rows.len(), selected, false);
+                        }
+                        KeyCode::PageUp => {
+                            selected = selected.saturating_sub(list_visible);
+                        }
+                        KeyCode::PageDown => {
+                            selected = (selected + list_visible).min(rows.len().saturating_sub(1));
+                        }
+                        KeyCode::Home if query.is_empty() => selected = 0,
+                        KeyCode::End if query.is_empty() => {
+                            selected = rows.len().saturating_sub(1);
+                        }
+                        KeyCode::Tab => {
+                            tab = tab.next(false);
+                            selected = 0;
+                            scroll = 0;
+                        }
+                        KeyCode::BackTab => {
+                            tab = tab.next(true);
+                            selected = 0;
+                            scroll = 0;
+                        }
+                        KeyCode::Left if query.is_empty() => {
+                            tab = tab.next(true);
+                            selected = 0;
+                            scroll = 0;
+                        }
+                        KeyCode::Right if query.is_empty() => {
+                            tab = tab.next(false);
+                            selected = 0;
+                            scroll = 0;
+                        }
+                        KeyCode::F(2) => {
+                            let trimmed = raw_query.trim();
+                            let prefill_url = detect_custom_url(trimmed);
+                            let prefill_name = (!trimmed.is_empty() && prefill_url.is_none())
+                                .then(|| trimmed.to_owned());
+                            return Ok(Some(ProviderPick::Custom {
+                                prefill_name,
+                                prefill_url,
+                            }));
+                        }
+                        KeyCode::F(10) if onboarding => {
+                            return Ok(Some(ProviderPick::Skip));
+                        }
+                        KeyCode::Enter => {
+                            if let Some(row) = rows.get(selected) {
+                                return Ok(Some(pick_from_row(row)));
+                            }
+                        }
+                        KeyCode::Esc => {
+                            if !query.is_empty() {
+                                query.clear();
+                                selected = 0;
+                                scroll = 0;
+                            } else if onboarding {
+                                return Ok(Some(ProviderPick::Skip));
+                            } else {
+                                return Ok(None);
+                            }
+                        }
+                        KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
+                        _ => {
+                            let before = query.text();
+                            edit(&mut query, event, false);
+                            if query.text() != before {
+                                selected = 0;
+                                scroll = 0;
+                            }
+                        }
+                    }
+                }
+                Event::Paste(value) => {
+                    paste(&mut query, &value, false);
+                    selected = 0;
+                    scroll = 0;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn pick_from_row(row: &PickerRow) -> ProviderPick {
+    match row {
+        PickerRow::Custom {
+            prefill_name,
+            prefill_url,
+            ..
+        } => ProviderPick::Custom {
+            prefill_name: prefill_name.clone(),
+            prefill_url: prefill_url.clone(),
+        },
+        PickerRow::Preset { index, .. } => ProviderPick::Preset(*index),
+    }
+}
+
+fn build_preview_lines(
+    selected: Option<&PickerRow>,
+    entries: &[ProviderEntry],
+    width: usize,
+    two_lines: bool,
+) -> Vec<Line> {
+    let mut out = Vec::new();
+    match selected {
+        Some(PickerRow::Custom {
+            prefill_url: Some(url),
+            ..
+        }) => {
+            let auth = if is_loopback_url(url) {
+                tr!(" · локально, без ключа", " · local, keyless")
+            } else {
+                ""
+            };
+            let first = format!(
+                " URL: {url}{auth} · {}: Chat, Responses, Messages",
+                tr!("Протоколы", "Protocols")
+            );
+            out.push(Line::of(clip(&first, width), Style::dim()));
+            if two_lines {
+                out.push(Line::of(
+                    clip(
+                        tr!(
+                            " Нажми Enter — откроется форма с подставленным Base URL.",
+                            " Press Enter to open the form with Base URL prefilled."
+                        ),
+                        width,
+                    ),
+                    Style::brand(),
+                ));
+            }
+        }
+        Some(PickerRow::Custom { prefill_name, .. }) => {
+            let first = if let Some(name) = prefill_name {
+                trf!(
+                    " Свой провайдер «{name}» · Протоколы: Chat, Responses, Messages",
+                    " Custom provider \"{name}\" · Protocols: Chat, Responses, Messages"
+                )
+            } else {
+                tr!(
+                    " Ручная настройка · любой OpenAI- или Anthropic-совместимый API",
+                    " Manual setup · any OpenAI- or Anthropic-compatible API"
+                )
+                .into()
+            };
+            out.push(Line::of(clip(&first, width), Style::dim()));
+            if two_lines {
+                out.push(Line::of(
+                    clip(
+                        tr!(
+                            " Совет: вставь URL прямо в поиск (https://… или 127.0.0.1:порт/v1).",
+                            " Tip: paste any URL right into search (https://… or 127.0.0.1:port/v1)."
+                        ),
+                        width,
+                    ),
+                    Style::dim(),
+                ));
+            }
+        }
+        Some(PickerRow::Preset { index, .. }) => {
+            let entry = &entries[*index];
+            let keyless = if entry.keyless {
+                tr!(" · без ключа", " · no key")
+            } else {
+                ""
+            };
+            let first = format!(
+                " URL: {} · {}: {}{}",
+                entry.base_url,
+                tr!("Протоколы", "Protocols"),
+                entry.protocols,
+                keyless
+            );
+            out.push(Line::of(clip(&first, width), Style::dim()));
+            if two_lines {
+                if let Some(note) = entry.note {
+                    out.push(Line::of(clip(&format!(" {note}"), width), Style::brand()));
+                } else {
+                    out.push(Line::of(
+                        clip(
+                            tr!(
+                                " Введите любой URL в поиск или нажмите F2 для своего провайдера.",
+                                " Type any URL in search or press F2 for a custom provider."
+                            ),
+                            width,
+                        ),
+                        Style::dim(),
+                    ));
+                }
+            }
+        }
+        None => {
+            out.push(Line::new());
+            if two_lines {
+                out.push(Line::new());
+            }
+        }
+    }
+    out
+}
+
+impl Screen {
     fn searchable_catalog(
         &mut self,
         title: &str,
@@ -1559,5 +2750,149 @@ mod tests {
         );
         form.output = Editor::from("128000");
         assert_eq!(form.entry(false).unwrap().output, 128_000);
+    }
+
+    #[test]
+    fn keyboard_layout_flip_converts_ru_and_en_queries() {
+        assert_eq!(flip_keyboard_layout("щзутфш"), "openai");
+        assert_eq!(flip_keyboard_layout("вуузыуул"), "deepseek");
+        assert_eq!(flip_keyboard_layout("щддфьф"), "ollama");
+        assert_eq!(flip_keyboard_layout("фтеркщзшс"), "anthropic");
+        assert_eq!(flip_keyboard_layout("пзе"), "gpt");
+        assert_eq!(flip_keyboard_layout("сдфгву"), "claude");
+        assert_eq!(flip_keyboard_layout("kjr"), "лок");
+        assert_eq!(flip_keyboard_layout("123-45"), "123-45");
+    }
+
+    fn sample_entries() -> Vec<ProviderEntry> {
+        vec![
+            ProviderEntry {
+                name: "OpenAI".into(),
+                badge: "Responses".into(),
+                host: "api.openai.com".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                protocols: "Responses, Chat".into(),
+                aliases: "gpt codex OpenAI Responses".into(),
+                category: Category::Popular,
+                note: None,
+                keyless: false,
+            },
+            ProviderEntry {
+                name: "DeepSeek".into(),
+                badge: "Chat".into(),
+                host: "api.deepseek.com".into(),
+                base_url: "https://api.deepseek.com/v1".into(),
+                protocols: "Chat, Responses, Messages".into(),
+                aliases: "r1 v3 OpenAI Chat Completions".into(),
+                category: Category::Popular,
+                note: None,
+                keyless: false,
+            },
+            ProviderEntry {
+                name: "Ollama".into(),
+                badge: "Local".into(),
+                host: "127.0.0.1:11434".into(),
+                base_url: "http://127.0.0.1:11434/v1".into(),
+                protocols: "Chat, Responses".into(),
+                aliases: "local локальный llama".into(),
+                category: Category::Local,
+                note: None,
+                keyless: true,
+            },
+            ProviderEntry {
+                name: "OpenRouter".into(),
+                badge: "Chat".into(),
+                host: "openrouter.ai".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                protocols: "Chat, Responses, Messages".into(),
+                aliases: "router gateway claude gpt".into(),
+                category: Category::Popular,
+                note: None,
+                keyless: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn provider_search_ranks_name_before_aliases_and_supports_flipped_layout() {
+        let entries = sample_entries();
+
+        // Prefix name match ("openai") beats alias match ("gpt" on OpenRouter)
+        let by_gpt = filter_providers(&entries, CategoryTab::All, "gpt");
+        assert_eq!(by_gpt.len(), 2);
+        assert_eq!(by_gpt[0].index, 0);
+
+        // Mistyped Russian layout finds DeepSeek & Ollama with highlight on name
+        let deepseek = filter_providers(&entries, CategoryTab::All, "вуузыуул");
+        assert_eq!(deepseek.len(), 1);
+        assert_eq!(deepseek[0].index, 1);
+        assert_eq!(deepseek[0].rank, 0);
+        assert_eq!(deepseek[0].highlight, Some((0, "DeepSeek".len())));
+
+        let ollama = filter_providers(&entries, CategoryTab::Local, "щддфьф");
+        assert_eq!(ollama.len(), 1);
+        assert_eq!(ollama[0].index, 2);
+
+        // Substring highlight inside name
+        let sub = filter_providers(&entries, CategoryTab::All, "seek");
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].rank, 1);
+        assert_eq!(sub[0].highlight, Some((4, 8)));
+    }
+
+    #[test]
+    fn provider_rows_pin_custom_first_on_empty_url_and_zero_matches() {
+        let entries = sample_entries();
+
+        // Empty query -> Custom provider is pinned at index 0
+        let (rows, count) = build_provider_rows(&entries, CategoryTab::All, "");
+        assert_eq!(count, entries.len());
+        assert!(matches!(
+            rows[0],
+            PickerRow::Custom {
+                prefill_name: None,
+                prefill_url: None,
+                ..
+            }
+        ));
+        assert_eq!(rows.len(), entries.len() + 1);
+
+        // URL query -> Custom provider with prefilled URL is pinned at index 0
+        let (url_rows, _) =
+            build_provider_rows(&entries, CategoryTab::All, "https://my-proxy.local/v1");
+        assert!(matches!(
+            &url_rows[0],
+            PickerRow::Custom {
+                prefill_name: None,
+                prefill_url: Some(url),
+                ..
+            } if url == "https://my-proxy.local/v1"
+        ));
+
+        // Normal match -> Best matching preset is at index 0, custom fallback at bottom
+        let (match_rows, count) = build_provider_rows(&entries, CategoryTab::All, "deepseek");
+        assert_eq!(count, 1);
+        assert!(matches!(match_rows[0], PickerRow::Preset { index: 1, .. }));
+        assert!(matches!(
+            match_rows.last(),
+            Some(PickerRow::Custom {
+                prefill_name: Some(name),
+                prefill_url: None,
+                ..
+            }) if name == "deepseek"
+        ));
+
+        // Zero matches -> Selectable custom row with query prefilled as name
+        let (zero_rows, count) = build_provider_rows(&entries, CategoryTab::All, "MyInternalLLM");
+        assert_eq!(count, 0);
+        assert_eq!(zero_rows.len(), 1);
+        assert!(matches!(
+            &zero_rows[0],
+            PickerRow::Custom {
+                prefill_name: Some(name),
+                prefill_url: None,
+                ..
+            } if name == "MyInternalLLM"
+        ));
     }
 }

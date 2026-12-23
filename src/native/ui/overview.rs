@@ -255,6 +255,15 @@ pub(in crate::native) fn context_bar_steps(percent: Option<u64>, bar_w: usize) -
     (steps / 2, steps % 2 == 1)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct TaskAnimRow {
+    pub idx: usize,
+    pub y: u16,
+    pub style: Style,
+    pub marquee: bool,
+    pub active_pulse: bool,
+}
+
 /// Renders the right-hand overview rail (`28` columns on wide screens) into `out`
 /// and registers hit targets for toggling, workspace files/folders, tasks, changes, and context.
 #[allow(clippy::too_many_arguments)]
@@ -269,7 +278,8 @@ pub(in crate::native) fn draw_rail(
     hovered_id: Option<u64>,
     hits: &mut HitMap,
     tick: u128,
-    scroll_rows: &mut Vec<(usize, u16, Style)>,
+    animate_active: bool,
+    scroll_rows: &mut Vec<TaskAnimRow>,
 ) -> io::Result<()> {
     if rail.w < 12 || rail.h < 6 {
         return Ok(());
@@ -430,15 +440,42 @@ pub(in crate::native) fn draw_rail(
                 let (glyph, glyph_style, title_style) = if step.done {
                     ("✓", add, dim)
                 } else if step.active {
-                    ("◉", focus, fg.bold())
+                    if animate_active {
+                        let p = super::theme::raw_palette();
+                        let (g, color) = super::motion::task_spinner(tick as u64, &p);
+                        let st = if super::theme::detect_color_depth()
+                            == super::theme::ColorDepth::Ansi16
+                        {
+                            focus.bold()
+                        } else {
+                            Style {
+                                fg: Some(color),
+                                bg: Some(p.surface),
+                                bold: true,
+                                reversed: false,
+                                literal_colors: true,
+                            }
+                        };
+                        (g, st, fg.bold())
+                    } else {
+                        ("◉", focus, fg.bold())
+                    }
                 } else {
                     ("○", dim, dim)
                 };
                 let mut row = Line::of(glyph, glyph_style);
                 row.push("  ", surf);
                 let width = inner_w.saturating_sub(3);
-                if step.title.width() > width {
-                    scroll_rows.push((idx, cursor_y, title_style));
+                let marquee = step.title.width() > width;
+                let active_pulse = animate_active && !step.done && step.active;
+                if marquee || active_pulse {
+                    scroll_rows.push(TaskAnimRow {
+                        idx,
+                        y: cursor_y,
+                        style: title_style,
+                        marquee,
+                        active_pulse,
+                    });
                 }
                 row.push(task_label(&step.title, width, tick), title_style);
                 put_line(

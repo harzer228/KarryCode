@@ -246,7 +246,10 @@ pub(in crate::native) fn request_with_timeout(
     let request = provider.connection.authorize_chat(
         agent
             .post(&format!("{}/{}", provider.connection.url, plan.suffix))
-            .set("Content-Type", "application/json"),
+            .set("Content-Type", "application/json")
+            .set("Accept", "text/event-stream")
+            .set("Accept-Encoding", "identity")
+            .set("Cache-Control", "no-cache"),
         plan.session_id,
     )?;
     let send_once = |body: &Value| {

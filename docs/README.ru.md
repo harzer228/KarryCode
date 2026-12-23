@@ -23,29 +23,29 @@
 В ролике показаны установка через PowerShell, переход в проект через `/cd`, выбор модели и локальный предпросмотр сайта. Используется тестовая модель, ожидание сокращено. [Смотреть со звуком](https://harzer228.github.io/KarryCode/demo/ru.html) · [Watch in English](https://harzer228.github.io/KarryCode/demo/)
 (Видео актуально на момент версии KarryCode 1.3-beta)
 
-## Установка предварительной версии 1.0-pre.221201
+## Установка предварительной версии 1.0-pre.241201
 
 **Windows x64** (Windows PowerShell 5.1 или PowerShell 7)
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.ps1))) -Version v1.0-pre.221201
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.ps1))) -Version v1.0-pre.241201
 karrycode
 ```
 
 **Linux x64** (Ubuntu или Arch)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.sh | sh -s -- --version v1.0-pre.221201
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.sh | sh -s -- --version v1.0-pre.241201
 ~/.local/bin/karrycode
 ```
 
 **Cargo** (сборка из тега GitHub на Rust 1.100.0)
 
 ```sh
-cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.221201 --locked
+cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.241201 --locked
 ```
 
-Скрипты сверяют SHA-256 скачанных файлов с контрольными суммами релиза. Эти команды устанавливают конкретный пре-релиз. Для установки последней стабильной версии запусти скрипт без параметра версии. В Windows установщик добавляет `karrycode` в пользовательский PATH. В Linux можно добавить `~/.local/bin` в PATH для короткого вызова. [Релизы и контрольные суммы](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.221201)
+Скрипты сверяют SHA-256 скачанных файлов с контрольными суммами релиза. Эти команды устанавливают конкретный пре-релиз. Для установки последней стабильной версии запусти скрипт без параметра версии. В Windows установщик добавляет `karrycode` в пользовательский PATH. В Linux можно добавить `~/.local/bin` в PATH для короткого вызова. [Релизы и контрольные суммы](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.241201)
 
 ## Сборка из main
 
@@ -53,7 +53,7 @@ cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.221201
 
 ## Первый проект
 
-1. Запусти `karrycode` в папке проекта или передай путь после команды. Чтобы сменить папку в том же чате, используй `/cd`.
+1. Запусти `karrycode` в папке проекта или передай путь после команды. Пустые вкладки открываются со стартовым экраном «Фокус-студия» — живым знаком `K—`, папкой и git-веткой, статусом среды и чипами быстрых действий (`/plan`, `/provider`, `/plugins`, `/sessions`). Чтобы сменить папку в том же чате, используй `/cd`.
 2. В мастере выбери провайдера, подтверди URL и выбери модель. Если каталог недоступен, введи ID модели и нажми `F5`. Вернуться к настройкам можно через `/provider` и `/model`.
 3. Опиши задачу, проверь предлагаемые действия и открой ссылку предпросмотра, если проект содержит статический сайт.
 
@@ -77,7 +77,7 @@ cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.221201
 | `/computer` | Посмотреть и отозвать разрешения Windows, поставить управление на паузу или возобновить |
 | `/creator`, `/extensions` | Создать, протестировать и подключить расширение |
 | `/theme`, `/panels` | Тема, язык, пакеты оформления и пользовательские панели |
-| `/setting` | Язык, тема, метрики под ответом (`Compact`/`Detailed`/`Full`/`Off`), рабочий стол и лимиты параллельных запросов |
+| `/setting` | Язык, тема, анимации (`Full`/`Subtle`/`Off`), метрики под ответом (`Compact`/`Detailed`/`Full`/`Off`), рабочий стол и лимиты параллельных запросов |
 | `/skills` и `/mcp` | Скиллы и серверы MCP |
 | `/temporary`, `/overview`, `/header` | Временный чат, панель «Обзор» и компактная шапка |
 | `/undo`, `/cd`, `/sessions` | Откат последнего пакета правок, смена папки проекта и список сессий |
@@ -231,7 +231,7 @@ Get-Content -Raw task.md | karrycode -p -
 ```
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.sh | sh -s -- --uninstall
 ```
 
 Зашифрованный профиль сохраняется после удаления.

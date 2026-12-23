@@ -9,6 +9,12 @@ pub(super) struct View {
     click: PanelClick,
 }
 
+impl View {
+    pub(super) fn is_open(&self) -> bool {
+        self.panel.is_some()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct HintFrame {
     pub offset: usize,
@@ -164,9 +170,21 @@ impl Screen {
     // The provider loop already checks for events at least every 8 ms. A quiet
     // connection therefore needs neither an extra thread nor a full frame.
     pub(super) fn spinner_phase(&self) -> u64 {
+        let anim = self.effective_animations();
+        self.turn.as_ref().map_or(0, |t| {
+            let elapsed = t.started.elapsed();
+            if anim == super::super::settings::AnimationMode::Off {
+                elapsed.as_secs()
+            } else {
+                phase_for_ms(elapsed, 80)
+            }
+        })
+    }
+
+    pub(super) fn turn_elapsed_secs(&self) -> u64 {
         self.turn
             .as_ref()
-            .map_or(0, |t| phase_for(t.started.elapsed()))
+            .map_or(0, |t| t.started.elapsed().as_secs())
     }
 
     pub(super) fn refresh_wait_line(&mut self) -> Result<()> {
@@ -495,13 +513,21 @@ fn measured(n: u32, estimated: bool) -> String {
     }
 }
 
+fn phase_for_ms(elapsed: Duration, step_ms: u128) -> u64 {
+    (elapsed.as_millis() / step_ms.max(1)) as u64
+}
+
+#[cfg(test)]
 fn phase_for(elapsed: Duration) -> u64 {
-    (elapsed.as_millis() / 100) as u64
+    phase_for_ms(elapsed, 100)
 }
 
 #[test]
 fn idle_spinner_skips_missed_ticks_after_a_pause() {
     for (millis, expected) in [(0, 0), (99, 0), (100, 1), (1000, 10), (63488, 634)] {
         assert_eq!(phase_for(Duration::from_millis(millis)), expected);
+    }
+    for (millis, expected) in [(0, 0), (79, 0), (80, 1), (800, 10)] {
+        assert_eq!(phase_for_ms(Duration::from_millis(millis), 80), expected);
     }
 }

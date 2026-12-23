@@ -415,7 +415,7 @@ def seed_profile(exe: Path, temp_dir: Path, endpoint: str, size: tuple[int, int]
     term = ScenarioTerminal([str(exe)], workspace, env, size)
     try:
         term.wait(r"First launch|Первый запуск")
-        term.write("\x1b[B\x1b[B\r")
+        term.write("\r")
         term.wait("2/3")
         term.write(f"{endpoint}/v1\tfixture-key\r")
         term.wait("3/3")

@@ -86,6 +86,7 @@ pub(in crate::native) enum HitTarget {
     ConfirmAction { key: OpKey, accept: bool },
     PanelItem(usize),
     PanelClose,
+    StartAction(&'static str),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -7,6 +7,11 @@ use super::commands::{
 use super::*;
 
 pub(super) const MAX_TOOL_ROUNDS: usize = 96;
+const MAX_STREAM_RETRIES: usize = 2;
+
+fn can_retry_interrupted_stream(interrupted: bool, stream_retries: usize, output: &str) -> bool {
+    interrupted && stream_retries < MAX_STREAM_RETRIES && output.is_empty()
+}
 
 pub(super) fn save_partial_reply(history: &mut Vec<Message>, output: String) {
     let partial = output.trim_start();
@@ -689,16 +694,32 @@ impl Agent<'_> {
                         true,
                         reply_started.elapsed().as_secs_f32(),
                     );
-                    if interrupted
-                        && stream_retries == 0
-                        && output.is_empty()
-                        && reasoning.is_empty()
-                    {
+                    if can_retry_interrupted_stream(interrupted, stream_retries, &output) {
                         stream_retries += 1;
-                        self.screen.notice(tr!(
-                            "Поток оборвался. Повторяю текущий запрос…",
-                            "The stream disconnected. Retrying the current request…"
+                        let delay_ms = if stream_retries == 1 { 400 } else { 1200 };
+                        self.screen.notice(&trf!(
+                            "Поток оборвался. Повторяю текущий запрос ({}/{})…",
+                            "The stream disconnected. Retrying the current request ({}/{})…",
+                            stream_retries,
+                            MAX_STREAM_RETRIES
                         ));
+                        self.screen.track("", "");
+                        for _ in 0..(delay_ms / 25) {
+                            if self.screen.drain_pending_stop()? {
+                                turn_canceled = true;
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
+                        if turn_canceled {
+                            self.images.clear();
+                            self.resume_turn = true;
+                            self.screen.notice(tr!(
+                                "Запрос остановлен. /continue — продолжить.",
+                                "Request stopped. Use /continue to resume."
+                            ));
+                            break;
+                        }
                         continue;
                     }
                     save_partial_reply(&mut self.history, output);
@@ -855,6 +876,10 @@ impl Agent<'_> {
                 chat_error(&mut self.history, "OpenCode", error);
                 break;
             }
+            if self.screen.has_after_step_queued() {
+                succeeded = true;
+                break;
+            }
             step += 1;
             if step == MAX_TOOL_ROUNDS {
                 self.resume_turn = true;
@@ -870,5 +895,23 @@ impl Agent<'_> {
             settings_changed,
             succeeded,
         })
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_stream_retries_bounded_even_when_reasoning_was_streamed() {
+        assert!(can_retry_interrupted_stream(true, 0, ""));
+        assert!(can_retry_interrupted_stream(true, 1, ""));
+        assert!(!can_retry_interrupted_stream(true, 2, ""));
+        assert!(!can_retry_interrupted_stream(false, 0, ""));
+        assert!(!can_retry_interrupted_stream(
+            true,
+            0,
+            "partial visible text"
+        ));
     }
 }

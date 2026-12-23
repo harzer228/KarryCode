@@ -168,18 +168,22 @@ pub(in crate::native) fn decode_stream_mode(
     // has no `data:` lines; keep a capped copy so its error text can be shown.
     let mut plain = String::new();
     let mut saw_event = false;
+    let mut pending_data = String::new();
+    let mut first_line = true;
+    let mut io_failure: Option<std::io::ErrorKind> = None;
+    let mut cut_mid_line = false;
     loop {
         if canceled.load(Ordering::Relaxed) {
             bail!("Canceled");
         }
         ensure!(
-            started.elapsed() < Duration::from_secs(300),
-            "Provider response exceeded five minutes"
+            started.elapsed() < Duration::from_secs(900),
+            "Provider response exceeded 15 minutes"
         );
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) => break,
-            Ok(_) => {}
+        let eof = match reader.read_until(b'\n', &mut line) {
+            Ok(0) => true,
+            Ok(_) => false,
             Err(error)
                 if matches!(
                     error.kind(),
@@ -191,38 +195,132 @@ pub(in crate::native) fn decode_stream_mode(
                         | std::io::ErrorKind::BrokenPipe
                 ) =>
             {
+                io_failure = Some(error.kind());
                 break;
             }
             Err(error) => return Err(error.into()),
-        }
-        let line = match std::str::from_utf8(&line) {
-            Ok(line) => line,
-            Err(error) if error.error_len().is_none() => break,
-            Err(error) => {
-                return Err(anyhow::Error::new(error).context(tr!(
-                    "Некорректная кодировка UTF-8 в потоке провайдера",
-                    "Invalid UTF-8 in provider stream"
-                )));
-            }
         };
-        let Some(data) = line.strip_prefix("data:") else {
-            if plain.len() < 8192 {
-                plain.push_str(line);
+        let event = if eof {
+            let trimmed = pending_data.trim();
+            if trimmed.is_empty() {
+                break;
             }
-            continue;
-        };
-        if data.trim() == "[DONE]" {
-            complete = true;
-            break;
-        }
-        let event: Value = match serde_json::from_str(data.trim()) {
-            Ok(event) => event,
-            Err(error) if error.is_eof() || !line.ends_with('\n') => break,
-            Err(error) => {
-                return Err(anyhow::Error::new(error).context(tr!(
-                    "Некорректное событие в потоке провайдера",
-                    "Invalid provider stream event"
-                )));
+            if trimmed == "[DONE]" {
+                complete = true;
+                break;
+            }
+            match serde_json::from_str::<Value>(trimmed) {
+                Ok(event) => {
+                    pending_data.clear();
+                    event
+                }
+                Err(_) => {
+                    cut_mid_line = true;
+                    break;
+                }
+            }
+        } else {
+            let raw_line = match std::str::from_utf8(&line) {
+                Ok(line) => line,
+                Err(error) if error.error_len().is_none() => {
+                    cut_mid_line = true;
+                    break;
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(error).context(tr!(
+                        "Некорректная кодировка UTF-8 в потоке провайдера",
+                        "Invalid UTF-8 in provider stream"
+                    )));
+                }
+            };
+            let raw_line = if first_line {
+                first_line = false;
+                raw_line.strip_prefix('\u{feff}').unwrap_or(raw_line)
+            } else {
+                raw_line
+            };
+            let ended_with_newline = raw_line.ends_with('\n');
+            let stripped = raw_line.trim_end_matches(['\r', '\n']);
+            if stripped.is_empty() {
+                if pending_data.is_empty() {
+                    continue;
+                }
+                let trimmed = pending_data.trim();
+                let parsed = if trimmed == "[DONE]" {
+                    complete = true;
+                    break;
+                } else {
+                    serde_json::from_str::<Value>(trimmed)
+                };
+                pending_data.clear();
+                match parsed {
+                    Ok(event) => event,
+                    Err(error) if error.is_eof() => {
+                        cut_mid_line = true;
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error).context(tr!(
+                            "Некорректное событие в потоке провайдера",
+                            "Invalid provider stream event"
+                        )));
+                    }
+                }
+            } else if stripped.starts_with(':')
+                || stripped.starts_with("event:")
+                || stripped.starts_with("id:")
+                || stripped.starts_with("retry:")
+            {
+                continue;
+            } else if let Some(data) = stripped.strip_prefix("data:") {
+                let payload = data.strip_prefix(' ').unwrap_or(data);
+                let trimmed = payload.trim();
+                if pending_data.is_empty() {
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if trimmed == "[DONE]" {
+                        complete = true;
+                        break;
+                    }
+                } else {
+                    pending_data.push('\n');
+                }
+                if pending_data.len() + payload.len() > 4 * 1024 * 1024 {
+                    return Err(anyhow::anyhow!(tr!(
+                        "Событие в потоке провайдера превысило допустимый размер.",
+                        "A provider stream event exceeded the maximum size."
+                    )));
+                }
+                pending_data.push_str(payload);
+                match serde_json::from_str::<Value>(pending_data.trim()) {
+                    Ok(event) => {
+                        pending_data.clear();
+                        event
+                    }
+                    Err(error) if error.is_eof() => {
+                        if !ended_with_newline {
+                            cut_mid_line = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) if !ended_with_newline => {
+                        cut_mid_line = true;
+                        break;
+                    }
+                    Err(error) => {
+                        return Err(anyhow::Error::new(error).context(tr!(
+                            "Некорректное событие в потоке провайдера",
+                            "Invalid provider stream event"
+                        )));
+                    }
+                }
+            } else {
+                if !saw_event && plain.len() < 8192 {
+                    plain.push_str(raw_line);
+                }
+                continue;
             }
         };
         saw_event = true;
@@ -235,10 +333,17 @@ pub(in crate::native) fn decode_stream_mode(
                 .or(error.as_str())
                 .unwrap_or("Provider returned a stream error");
             if provider_stream_closed(detail) {
-                return Err(InterruptedStream(None).into());
+                let short = detail.chars().take(200).collect::<String>();
+                return Err(InterruptedStream(Some(trf!(
+                    "Провайдер закрыл поток ответа: {short}",
+                    "Provider closed the response stream: {short}"
+                )))
+                .into());
             }
             let detail = detail.chars().take(1200).collect::<String>();
-            if let Some(error) = subagents::ConcurrencyError::parse(data, detail.clone()) {
+            if let Some(error) =
+                subagents::ConcurrencyError::parse(&event.to_string(), detail.clone())
+            {
                 return Err(error.into());
             }
             bail!("{detail}");
@@ -253,9 +358,19 @@ pub(in crate::native) fn decode_stream_mode(
         }
         // The last Chat Completions event can also contain the final text delta.
         // Publish the text, but never return a truncated tool call as a Reply.
+        let finish_reason = event["choices"][0]["finish_reason"]
+            .as_str()
+            .map(str::to_ascii_lowercase);
+        let finish_reason = finish_reason.as_deref();
         let truncated = event["delta"]["stop_reason"] == "max_tokens"
-            || event["choices"][0]["finish_reason"] == "length";
-        if event["type"] == "message_stop" {
+            || matches!(finish_reason, Some("length" | "max_tokens"));
+        if event["type"] == "message_stop"
+            || (event["type"] == "message_delta"
+                && matches!(
+                    event["delta"]["stop_reason"].as_str(),
+                    Some("end_turn" | "tool_use" | "stop_sequence")
+                ))
+        {
             complete = true;
         }
         if responses {
@@ -386,8 +501,16 @@ pub(in crate::native) fn decode_stream_mode(
             }
         } else {
             if matches!(
-                event["choices"][0]["finish_reason"].as_str(),
-                Some("stop" | "tool_calls" | "function_call")
+                finish_reason,
+                Some(
+                    "stop"
+                        | "tool_calls"
+                        | "tool_use"
+                        | "function_call"
+                        | "end_turn"
+                        | "stop_sequence"
+                        | "eos"
+                )
             ) {
                 complete = true;
             }
@@ -395,7 +518,7 @@ pub(in crate::native) fn decode_stream_mode(
                 for delta in calls {
                     let index = delta["index"].as_u64().unwrap_or(0);
                     let call = tools.entry(index).or_default();
-                    if let Some(id) = delta["id"].as_str() {
+                    if let Some(id) = delta["id"].as_str().filter(|id| !id.is_empty()) {
                         call.id = id.to_owned();
                     }
                     if let Some(name) = delta["function"]["name"].as_str() {
@@ -418,9 +541,31 @@ pub(in crate::native) fn decode_stream_mode(
                 output.push_str(text);
                 let _ = sender.send(Delta::Content(text.to_owned()));
             }
+            if finish_reason == Some("content_filter") {
+                bail!(
+                    "{}",
+                    tr!(
+                        "Провайдер прервал ответ фильтром содержимого.",
+                        "The provider stopped the response due to a content filter."
+                    )
+                );
+            }
+            if finish_reason == Some("error") {
+                let detail = event["choices"][0]["error"]["message"]
+                    .as_str()
+                    .or_else(|| event["choices"][0]["native_finish_reason"].as_str())
+                    .unwrap_or(tr!(
+                        "Провайдер прервал генерацию с ошибкой.",
+                        "The provider stopped generation with an error."
+                    ));
+                bail!("{}", detail.chars().take(1200).collect::<String>());
+            }
         }
         if truncated {
             return Err(OutputTruncated.into());
+        }
+        if eof {
+            break;
         }
     }
     if !complete || (output.is_empty() && reasoning.is_empty() && tools.is_empty()) {
@@ -430,13 +575,58 @@ pub(in crate::native) fn decode_stream_mode(
         }
         // A finished but empty reply is retried once like a break, but after the
         // retry the user is told it finished empty instead of disconnected.
-        let detail = complete.then(|| {
-            tr!(
-                "Провайдер завершил ответ без содержимого.",
-                "The provider finished without any content."
+        let detail = if complete {
+            Some(
+                tr!(
+                    "Провайдер завершил ответ без содержимого.",
+                    "The provider finished without any content."
+                )
+                .to_owned(),
             )
-            .to_owned()
-        });
+        } else {
+            match io_failure {
+                Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => Some(
+                    tr!(
+                        "Истекло время ожидания следующей части ответа провайдера.",
+                        "Timed out waiting for the next part of the provider's response."
+                    )
+                    .to_owned(),
+                ),
+                Some(
+                    std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe,
+                ) => Some(
+                    tr!(
+                        "Провайдер сбросил соединение во время передачи ответа.",
+                        "The provider reset the connection while streaming the response."
+                    )
+                    .to_owned(),
+                ),
+                Some(std::io::ErrorKind::UnexpectedEof) => Some(
+                    tr!(
+                        "Провайдер неожиданно закрыл TLS-соединение до завершения ответа.",
+                        "The provider closed the TLS connection unexpectedly before finishing."
+                    )
+                    .to_owned(),
+                ),
+                None if cut_mid_line => Some(
+                    tr!(
+                        "Поток ответа провайдера оборвался посреди события SSE.",
+                        "The provider's response stream ended mid-SSE event."
+                    )
+                    .to_owned(),
+                ),
+                None if saw_event => Some(
+                    tr!(
+                        "Провайдер закрыл поток до маркера завершения ответа.",
+                        "The provider closed the stream before sending a completion marker."
+                    )
+                    .to_owned(),
+                ),
+                _ => None,
+            }
+        };
         return Err(InterruptedStream(detail).into());
     }
     ensure!(
@@ -451,7 +641,14 @@ pub(in crate::native) fn decode_stream_mode(
         );
         let Some(action) = tools::decode(&call.name, &call.arguments) else {
             if serde_json::from_str::<Value>(&call.arguments).is_err_and(|error| error.is_eof()) {
-                return Err(InterruptedStream(None).into());
+                return Err(InterruptedStream(Some(
+                    tr!(
+                        "Поток оборвался посреди аргументов вызова инструмента.",
+                        "The stream ended mid-tool-call arguments."
+                    )
+                    .to_owned(),
+                ))
+                .into());
             }
             bail!(tr!(
                 "Провайдер вернул некорректные аргументы инструмента",
@@ -668,5 +865,128 @@ mod tests {
         assert_eq!(anthropic.output, Some(120));
         assert_eq!(anthropic.cached, Some(400));
         assert_eq!(anthropic.reasoning, None);
+    }
+
+    #[test]
+    fn empty_data_keepalives_and_multiline_sse_json_do_not_disconnect() -> Result<()> {
+        let sse = concat!(
+            "\u{feff}: OPENROUTER PROCESSING\n",
+            "data:\n",
+            "data:   \r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n",
+            "data: \n",
+            "data: {\"choices\":[{\"delta\":\n",
+            "data: {\"content\":\"world!\"},\"finish_reason\":\"end_turn\"}]}\n\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(
+            std::io::Cursor::new(sse),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )?;
+        assert_eq!(reply.content, "Hello world!");
+        Ok(())
+    }
+
+    #[test]
+    fn io_timeout_and_reset_report_specific_interruption_reason() {
+        struct FailAfterChunk {
+            sent: bool,
+            kind: std::io::ErrorKind,
+        }
+        impl std::io::Read for FailAfterChunk {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n";
+                    buf[..chunk.len()].copy_from_slice(chunk);
+                    return Ok(chunk.len());
+                }
+                Err(std::io::Error::new(self.kind, "simulated"))
+            }
+        }
+        for (kind, expected_ru, expected_en) in [
+            (std::io::ErrorKind::TimedOut, "время ожидания", "Timed out"),
+            (
+                std::io::ErrorKind::ConnectionReset,
+                "сбросил соединение",
+                "reset the connection",
+            ),
+            (
+                std::io::ErrorKind::UnexpectedEof,
+                "TLS-соединение",
+                "TLS connection unexpectedly",
+            ),
+        ] {
+            let (tx, _rx) = mpsc::channel();
+            let err = decode_stream_mode(
+                std::io::BufReader::new(FailAfterChunk { sent: false, kind }),
+                false,
+                false,
+                &AtomicBool::new(false),
+                tx,
+            )
+            .unwrap_err();
+            assert!(err.is::<InterruptedStream>());
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_ru) || msg.contains(expected_en),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn case_insensitive_finish_reason_tool_use_and_empty_delta_id_succeed() -> Result<()> {
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\",\"function\":{\"arguments\":\"\\\"a.rs\\\"}\"}}]},\"finish_reason\":\"TOOL_USE\"}]}\n\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(
+            std::io::Cursor::new(sse),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )?;
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].id, "call_1");
+        assert_eq!(reply.calls[0].name, "read");
+        Ok(())
+    }
+
+    #[test]
+    fn premature_eof_and_truncated_tool_args_report_specific_reasons() {
+        let premature =
+            b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n";
+        let (tx, _rx) = mpsc::channel();
+        let err = decode_stream_mode(&premature[..], false, false, &AtomicBool::new(false), tx)
+            .unwrap_err();
+        assert!(err.is::<InterruptedStream>());
+        let msg = err.to_string();
+        assert!(
+            msg.contains("маркера завершения") || msg.contains("completion marker"),
+            "{msg}"
+        );
+
+        let cut_args = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_2\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let (tx, _rx) = mpsc::channel();
+        let err = decode_stream_mode(
+            std::io::Cursor::new(cut_args),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )
+        .unwrap_err();
+        assert!(err.is::<InterruptedStream>());
+        let msg = err.to_string();
+        assert!(
+            msg.contains("аргументов") || msg.contains("tool-call arguments"),
+            "{msg}"
+        );
     }
 }

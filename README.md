@@ -23,29 +23,29 @@
 The demo shows a PowerShell install, `/cd`, model selection, and a local site preview. It uses a test model and compresses waiting time. [Play with sound](https://harzer228.github.io/KarryCode/demo/) · [Смотреть на русском](https://harzer228.github.io/KarryCode/demo/ru.html)
 (Video is current as of KarryCode 1.3-beta.)
 
-## Install the 1.0-pre.221201 preview
+## Install the 1.0-pre.241201 preview
 
 **Windows x64** (Windows PowerShell 5.1 or PowerShell 7)
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.ps1))) -Version v1.0-pre.221201
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.ps1))) -Version v1.0-pre.241201
 karrycode
 ```
 
 **Linux x64** (Ubuntu or Arch)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.sh | sh -s -- --version v1.0-pre.221201
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.sh | sh -s -- --version v1.0-pre.241201
 ~/.local/bin/karrycode
 ```
 
 **Cargo** (build from a GitHub release tag with Rust 1.100.0)
 
 ```sh
-cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.221201 --locked
+cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.241201 --locked
 ```
 
-The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.221201)
+The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.241201)
 
 ## Development build
 
@@ -53,7 +53,7 @@ From a checkout of `main`, build with `cargo build --locked`. The executable is 
 
 ## Start a project
 
-1. Run `karrycode` from a project folder or pass its path as the first argument. Use `/cd` to switch folders in the same conversation.
+1. Run `karrycode` from a project folder or pass its path as the first argument. Empty tabs open with the Focus Studio start screen showing the animated `K—` mark, current folder and git branch, active environment summary, and quick-action chips (`/plan`, `/provider`, `/plugins`, `/sessions`). Use `/cd` to switch folders in the same conversation.
 2. Choose a provider and a default model in the setup wizard. If the catalog is unavailable, enter the model ID and press `F5` to fill missing settings. You can also configure them later in `/provider` and `/model`.
 3. Ask for a change, review the proposed actions, and open the preview link for a static web project.
 
@@ -77,7 +77,7 @@ Configure search separately in `/search`. Choose Mwmbl, SearXNG, Brave Search, E
 | `/computer` | Inspect, pause, resume or revoke Windows control for this chat |
 | `/creator`, `/extensions` | Build, test, review and manage local extensions |
 | `/theme`, `/panels` | Switch theme, language, appearance packs and custom panels |
-| `/setting` | Change language, theme, reply metrics (`Compact`/`Detailed`/`Full`/`Off`), desktop access, subagent limit and parallel requests per connection |
+| `/setting` | Change language, theme, animations (`Full`/`Subtle`/`Off`), reply metrics (`Compact`/`Detailed`/`Full`/`Off`), desktop access, subagent limit and parallel requests per connection |
 | `/skills` and `/mcp` | Discover skills and manage MCP servers |
 | `/temporary`, `/overview`, `/header` | Toggle temporary chat, Overview rail, or compact header |
 | `/undo`, `/cd`, `/sessions` | Revert the latest change batch, switch project folders, or switch chats |
@@ -247,7 +247,7 @@ On Windows, run:
 On Linux, run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.221201/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.sh | sh -s -- --uninstall
 ```
 
 Uninstalling keeps the encrypted profile for a later install.

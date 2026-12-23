@@ -84,6 +84,41 @@ fn receive(path: &Path) -> Result<Option<Value>> {
     fs::remove_file(path)?;
     Ok(Some(value))
 }
+fn plugins_call_requires_review(mode: super::super::permissions::Mode) -> bool {
+    mode == super::super::permissions::Mode::Ask
+}
+
+fn permission_allowed(
+    allowed: bool,
+    method: &str,
+    called_tool: Option<&str>,
+    req_params: &Value,
+    request_id: &str,
+    tool_asserted: &mut bool,
+    registered: &[&str],
+) -> bool {
+    if !allowed || method != "execute" {
+        return false;
+    }
+    let Some(called) = called_tool else {
+        return false;
+    };
+    if !registered.contains(&called) {
+        return false;
+    }
+    let action = req_params["action"]
+        .as_str()
+        .or_else(|| req_params["permission"].as_str())
+        .unwrap_or_default();
+    if action == called {
+        *tool_asserted = true;
+        return true;
+    }
+    let source_matches = req_params["source"]["type"].as_str() == Some("tool")
+        && req_params["source"]["messageID"].as_str() == Some(request_id);
+    matches!(action, "shell" | "bash" | "read" | "webfetch") && (*tool_asserted || source_matches)
+}
+
 impl Host {
     fn start(dir: &Path, grant: &Grant, sid: u128, cancel: &AtomicBool) -> Result<Self> {
         let workspace = sandbox::Workspace::extension(HOST, "host.mjs", &BTreeMap::new())?;
@@ -179,6 +214,8 @@ impl Host {
             &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
         )?;
         let response = self.work.join(format!("response-{id}"));
+        let id_str = id.to_string();
+        let mut tool_asserted = false;
         loop {
             if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
                 let _ = send(&self.work, &format!("cancel-{id}"), &Value::Null);
@@ -221,14 +258,20 @@ impl Host {
                     "Invalid plugin callback"
                 );
                 self.callback = next;
-                // The user approved only this invocation in the isolated workspace.
-                let action = req["params"]["action"].as_str().unwrap_or_default();
-                let ok = allowed
-                    && method == "execute"
-                    && self
-                        .tools
-                        .iter()
-                        .any(|(name, _)| name == action && params["name"] == *name);
+                // The user (or active permission mode) approved only this invocation in the
+                // isolated workspace. Allow the invoked tool itself plus scoped capability
+                // sub-assertions (e.g. context-mode's read/shell/webfetch) tied to this call.
+                let registered: Vec<&str> =
+                    self.tools.iter().map(|(name, _)| name.as_str()).collect();
+                let ok = permission_allowed(
+                    allowed,
+                    method,
+                    params["name"].as_str(),
+                    &req["params"],
+                    &id_str,
+                    &mut tool_asserted,
+                    &registered,
+                );
                 send(
                     &self.work,
                     &format!("decision-{next}"),
@@ -272,6 +315,13 @@ pub(in crate::native) fn tool_summaries<'a>(
     selected(grants, workspace)
         .into_iter()
         .flat_map(|g| &g.current.tools)
+}
+
+pub(in crate::native) fn enabled_ids(grants: &[Grant], workspace: &Path) -> Vec<String> {
+    selected(grants, workspace)
+        .into_iter()
+        .map(|g| g.id.clone())
+        .collect()
 }
 
 impl Session {
@@ -382,18 +432,24 @@ impl Session {
                 Some((h, raw))
             })
             .context("Plugin unavailable")?;
-        ensure!(
-            self.active
-                && screen.review(
-                    tr!(
-                        "Вызвать инструмент плагина в изоляции?",
-                        "Run isolated plugin tool?"
-                    ),
-                    &format!("{name}\n{input}")
-                )?,
-            "{}",
-            tr!("Вызов отклонён.", "Call declined.")
-        );
+        ensure!(self.active, "Plugin unavailable");
+        if plugins_call_requires_review(screen.permission_mode()) {
+            match screen.review_in_turn(
+                tr!(
+                    "Вызвать инструмент плагина в изоляции?",
+                    "Run isolated plugin tool?"
+                ),
+                &format!("{name}\n{input}"),
+            )? {
+                super::super::ui::ReviewOutcome::Confirm => {}
+                super::super::ui::ReviewOutcome::DeclineStep => {
+                    bail!("{}", tr!("Вызов отклонён.", "Call declined."));
+                }
+                super::super::ui::ReviewOutcome::StopTurn => {
+                    return Err(Canceled.into());
+                }
+            }
+        }
         let cancel = AtomicBool::new(false);
         let value = thread::scope(|s| {
             let worker =
@@ -401,5 +457,99 @@ impl Session {
             screen.wait_for_tool(name, &cancel, worker)
         })??;
         Ok(value.as_str().unwrap_or_default().into())
+    }
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+    use crate::native::permissions::Mode;
+
+    #[test]
+    fn isolated_plugin_review_only_prompts_in_ask_mode() {
+        assert!(plugins_call_requires_review(Mode::Ask));
+        assert!(!plugins_call_requires_review(Mode::Auto));
+        assert!(!plugins_call_requires_review(Mode::Full));
+    }
+
+    #[test]
+    fn permission_assert_allows_tool_and_scoped_subactions_but_blocks_unrelated_or_hooks() {
+        let registered = ["ctx_execute", "ctx_index", "ctx_batch", "check"];
+
+        // Context-mode sequence: primary tool assertion followed by shell/read sub-assertions
+        let mut tool_asserted = false;
+        assert!(permission_allowed(
+            true,
+            "execute",
+            Some("ctx_execute"),
+            &json!({"action": "ctx_execute", "source": {"type": "tool", "messageID": "7", "id": "c1"}}),
+            "7",
+            &mut tool_asserted,
+            &registered,
+        ));
+        assert!(tool_asserted);
+        assert!(permission_allowed(
+            true,
+            "execute",
+            Some("ctx_execute"),
+            &json!({"action": "shell", "source": {"type": "tool", "messageID": "7", "id": "c1"}}),
+            "7",
+            &mut tool_asserted,
+            &registered,
+        ));
+        assert!(permission_allowed(
+            true,
+            "execute",
+            Some("ctx_execute"),
+            &json!({"action": "read", "source": {"type": "tool", "messageID": "7", "id": "c1"}}),
+            "7",
+            &mut tool_asserted,
+            &registered,
+        ));
+
+        // Legacy OpenCode 1.x `permission` field works too
+        let mut legacy_asserted = false;
+        assert!(permission_allowed(
+            true,
+            "execute",
+            Some("ctx_index"),
+            &json!({"permission": "ctx_index"}),
+            "8",
+            &mut legacy_asserted,
+            &registered,
+        ));
+        assert!(permission_allowed(
+            true,
+            "execute",
+            Some("ctx_index"),
+            &json!({"permission": "webfetch"}),
+            "8",
+            &mut legacy_asserted,
+            &registered,
+        ));
+
+        // Unrelated raw `shell` assertion without prior tool assertion or matching source is denied
+        let mut raw_asserted = false;
+        assert!(!permission_allowed(
+            true,
+            "execute",
+            Some("check"),
+            &json!({"action": "shell"}),
+            "9",
+            &mut raw_asserted,
+            &registered,
+        ));
+
+        // Non-execute hooks or unapproved calls are always denied
+        let mut hook_asserted = false;
+        assert!(!permission_allowed(
+            false,
+            "before",
+            Some("ctx_execute"),
+            &json!({"action": "ctx_execute"}),
+            "10",
+            &mut hook_asserted,
+            &registered,
+        ));
     }
 }

@@ -162,7 +162,7 @@ class Regressions(unittest.TestCase):
         self.send("\r", "Built-in providers")
         self.send("kimi\r", "New provider")
         self.assertIn("api.moonshot.ai/v1", self.term.display())
-        self.send("fixture-only-key\x1b[A\x1b[A\x1b[C", "api.moonshot.ai/anthropic/v1")
+        self.send("fixture-only-key\x1bOQ\x1b[A\x1b[A\x1b[C", "api.moonshot.ai/anthropic/v1")
         self.send("\r", "Enter a key for this endpoint")
         self.send("\x1b", READY_RE)
         self.send("/provider\r", "Add provider")
@@ -418,6 +418,69 @@ class Regressions(unittest.TestCase):
         self.wait("Fixture OK response")
         self.assertEqual([chat[-1]["content"] for chat in self.srv.observed_chats],
                          ["Original", "SecondQueued"])
+
+    def test_after_step_sends_immediately(self):
+        self.srv.native_round = [("read", {"path": "sample.txt"})]
+        self.srv.block = True
+        self.srv.received.clear()
+        self.srv.release.clear()
+        self.srv.scripted_replies = ["native_round", "SteeredReply"]
+        self.send("StartWork\r")
+        self.assertTrue(self.srv.received.wait(7))
+        self.wait("Thinking")
+        self.send("StopAndPivot\r", "Send right after current step")
+        self.send("\x1b[B\r", "After step:.*StopAndPivot")
+        self.srv.block = False
+        self.srv.release.set()
+        self.wait("SteeredReply")
+        self.assertEqual(len(self.srv.requests), 2)
+        self.assertEqual(self.srv.observed_chats[-1][-1]["content"], "StopAndPivot")
+        self.assertTrue(
+            any("Skipped because the user sent a new message" in str(m.get("content", ""))
+                for m in self.srv.observed_chats[-1]),
+            self.srv.observed_chats[-1],
+        )
+
+    def test_start_screen_and_transition(self):
+        # 1. Empty chat opens with Focus Studio start screen: KarryCode hero + centered composer + chips
+        screen = self.term.display()
+        lines = screen.splitlines()
+        self.assertIn("KarryCode", screen)
+        self.assertIn("/plan", screen)
+        self.assertIn("/provider", screen)
+        composer_top = next(i for i, ln in enumerate(lines) if "╭" in ln and "╮" in ln)
+        self.assertLess(composer_top, 20, screen)
+
+        # 2. Opening slash picker hides chips and keeps composer Y completely stable
+        self.send("/", "/model")
+        picker_lines = self.term.display().splitlines()
+        picker_top = next(i for i, ln in enumerate(picker_lines) if "╭" in ln and "╮" in ln)
+        self.assertEqual(composer_top, picker_top, self.term.display())
+        self.send("\x1b", "/provider")
+
+        # 3. Clicking /plan chip toggles Plan mode and swaps /plan chip -> /plan cancel chip
+        self.click("/plan")
+        self.wait("/plan cancel")
+        self.assertNotIn("/plugins", self.term.display())
+        self.click("/plan cancel")
+        self.wait("/plugins")
+
+        # 4. Clicking /provider opens the provider menu cleanly and Esc returns to start screen
+        self.click("/provider")
+        self.wait("Add provider")
+        self.send("\x1b", "/provider")
+
+        # 5. Sending first message transitions smoothly to bottom-anchored active chat
+        self.send("StartCheck\r", "Fixture OK response")
+        active_lines = self.term.display().splitlines()
+        active_top = next(i for i, ln in enumerate(active_lines) if "╭" in ln and "╮" in ln)
+        self.assertGreaterEqual(active_top, 20, self.term.display())
+        self.assertNotIn("/provider", self.term.display())
+
+        # 6. Opening a new tab shows the Focus Studio start screen again
+        self.new()
+        self.wait("/provider")
+        self.assertIn("KarryCode", self.term.display())
 
     def test_queue_in_background(self):
         self.new()

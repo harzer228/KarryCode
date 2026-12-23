@@ -358,7 +358,7 @@ fn map_color(color: Color, p: &Palette) -> Color {
     }
 }
 
-pub(in crate::native) fn palette() -> Palette {
+pub(super) fn raw_palette() -> Palette {
     let mut p = CURRENT.get().palette();
     let overlay = OVERLAY.get();
     if let Some(c) = overlay[0] {
@@ -382,6 +382,11 @@ pub(in crate::native) fn palette() -> Palette {
     if let Some(c) = overlay[6] {
         p.warn = c;
     }
+    p
+}
+
+pub(in crate::native) fn palette() -> Palette {
+    let p = raw_palette();
     let depth = detect_color_depth();
     Palette {
         bg: quantize(p.bg, depth),
