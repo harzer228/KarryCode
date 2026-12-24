@@ -35,7 +35,7 @@ pub(super) fn project_read(
     directory: &Path,
     action: &Value,
     baseline: &mut writes::Baseline,
-    results: &project_tools::Results,
+    results: &mut project_tools::Results,
 ) -> Result<String> {
     match field(action, "action") {
         "read" => {
@@ -163,21 +163,35 @@ impl Agent<'_> {
             answer
                 .calls
                 .iter()
-                .filter_map(|call| {
-                    parse_action(&call.arguments)
-                        .map(|action| (Some(&call.id), Some(&call.arguments), action))
+                .map(|call| {
+                    let action = parse_action(&call.arguments).unwrap_or_else(|| {
+                        let fallback = if call.name.is_empty() {
+                            tools::LEGACY_TOOL
+                        } else {
+                            call.name.as_str()
+                        };
+                        json!({"action": fallback})
+                    });
+                    (
+                        Some(&call.id),
+                        Some(&call.arguments),
+                        call.malformed_error.as_deref(),
+                        action,
+                    )
                 })
                 .collect()
         } else {
             parse_action(&answer.content)
                 .into_iter()
-                .map(|action| (None, None, action))
+                .map(|action| (None, None, None, action))
                 .collect()
         };
         let mut switch = None;
         let mut canceled_tool = false;
         let current_turn = self.keys.turn();
-        for (index, (call_id, arguments, mut action)) in actions.into_iter().enumerate().skip(next)
+        let total_actions = actions.len();
+        for (index, (call_id, arguments, malformed_error, mut action)) in
+            actions.into_iter().enumerate().skip(next)
         {
             if let Some(arguments) = arguments
                 && !(resuming && index == next)
@@ -221,6 +235,36 @@ impl Agent<'_> {
                 self.history.push(Message {
                     role: "user".into(),
                     content: "Tool result\nSkipped because the user sent a new message".into(),
+                    reasoning: None,
+                    ..Default::default()
+                });
+                continue;
+            }
+            if let Some(reason) = malformed_error {
+                let tool_name = field(&action, "action");
+                let detail = format!(
+                    "Invalid JSON arguments for tool '{tool_name}': {reason}. Re-emit the tool call with valid JSON."
+                );
+                // Keep first-pass model JSON self-correction inside Details without
+                // cluttering the chat; surface a visible error only if it repeats.
+                let mut hidden = Vec::new();
+                let repeated = repeated_failure
+                    .as_ref()
+                    .is_some_and(|(prev, err)| prev == tool_name && err == &detail);
+                let text = record_tool_failure(&mut hidden, repeated_failure, tool_name, &detail);
+                if repeated {
+                    let visible = trf!(
+                        "Модель повторно передала некорректный JSON для инструмента «{tool_name}».",
+                        "The model repeatedly sent invalid JSON arguments for '{tool_name}'."
+                    );
+                    if !errors.iter().any(|e| e == &visible) {
+                        errors.push(visible);
+                    }
+                }
+                self.history.push(Message {
+                    role: "user".into(),
+                    content: format!("Tool result (project error)\n{text}"),
+                    tool_failed: Some(true),
                     reasoning: None,
                     ..Default::default()
                 });
@@ -371,7 +415,7 @@ impl Agent<'_> {
                     res
                 }
                 "read" | "read_many" | "read_tool_result" => {
-                    project_read(directory, &action, &mut self.baseline, &self.results)
+                    project_read(directory, &action, &mut self.baseline, &mut self.results)
                 }
                 "extension_author" => self
                     .creator
@@ -580,9 +624,10 @@ impl Agent<'_> {
                         }
                         ui::ReviewOutcome::Confirm => {
                             let url = field(&action, "url").to_owned();
+                            let web_settings = self.state.web.clone();
                             match self.screen.wait_for_web(
                                 tr!("Читаю страницу…", "Reading the page…"),
-                                move |cancel| web::fetch(&url, cancel),
+                                move |cancel| web::fetch_with_settings(&web_settings, &url, cancel),
                             )? {
                                 Some(result) => result,
                                 None => {
@@ -1100,7 +1145,7 @@ impl Agent<'_> {
             let recoverable = result.is_err()
                 && matches!(
                     field(&action, "action"),
-                    "read" | "list" | "stat" | "glob" | "search"
+                    "read" | "read_tool_result" | "list" | "stat" | "glob" | "search"
                 );
             let prefix = if recoverable {
                 "Tool result (project error)"
@@ -1170,6 +1215,14 @@ impl Agent<'_> {
                 reasoning: None,
                 ..Default::default()
             });
+            if !canceled_tool
+                && switch.is_none()
+                && index + 1 < total_actions
+                && let Some(cmd) = self.pending_tab_cmd.take()
+            {
+                switch = Some((cmd, index + 1));
+                break;
+            }
         }
         if let Some((cmd, next)) = switch {
             let progress = RoundProgress {
@@ -1317,6 +1370,10 @@ impl Agent<'_> {
         redraw: bool,
         dirty: &mut bool,
     ) -> Result<()> {
+        if self.poll_background_turns()? {
+            self.sync_tab_bar();
+            *dirty = true;
+        }
         match self.screen.streaming_step(
             &self.history,
             "",
@@ -1332,40 +1389,86 @@ impl Agent<'_> {
             }
             ui::StreamControl::Command(cmd) => {
                 *dirty = true;
-                if tabs::parse_control(&cmd).is_some() {
-                    self.screen.notice(tr!(
-                        "Дождись завершения инструмента или нажми Esc.",
-                        "Wait for the tool or press Esc."
-                    ));
-                } else if cmd == "/status" {
-                    self.screen.status_panel(label, &self.directory)?;
-                } else if matches!(
-                    catalog::route(
-                        &cmd,
-                        catalog::Scope::for_screen(
-                            self.recovery,
-                            self.planning,
-                            catalog::Source::Streaming
-                        )
-                    ),
-                    Some((
-                        "/theme"
-                            | "/setting"
-                            | "/help"
-                            | "/overview"
-                            | "/header"
-                            | "/status"
-                            | "/tasks"
-                            | "/permissions"
-                            | "/computer",
-                        ""
-                    ))
-                ) || cmd == desktop::STOP_COMMAND
-                    || cmd == desktop::PAUSE_COMMAND
-                {
-                    self.command(&cmd, label, Some(connection))?;
+                if let Some(tab_cmd) = tabs::parse_control(&cmd) {
+                    match tab_cmd {
+                        tabs::TabCommand::PollBg => {}
+                        tabs::TabCommand::CloseActive => {
+                            self.close_after_turn = true;
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        tabs::TabCommand::Close(idx) => {
+                            if let Some(id) = self.tabs.order().get(idx).copied()
+                                && id != self.session_id
+                            {
+                                if self.tabs.is_busy(id) {
+                                    self.screen.notice(tr!(
+                                        "В этой вкладке выполняется ход. Переключись на неё, чтобы остановить.",
+                                        "A turn is running in that tab. Switch to it to stop it."
+                                    ));
+                                } else {
+                                    self.tabs.close_idle(id);
+                                    self.sync_tab_bar();
+                                }
+                            }
+                        }
+                        tabs::TabCommand::New
+                        | tabs::TabCommand::Restore
+                        | tabs::TabCommand::Switch(_)
+                        | tabs::TabCommand::Step(_)
+                        | tabs::TabCommand::SelectSlot(_) => {
+                            let options = [
+                                tr!(
+                                    "Остановить инструмент и переключиться сейчас",
+                                    "Stop tool and switch now"
+                                )
+                                .to_owned(),
+                                tr!(
+                                    "Переключиться после завершения инструмента",
+                                    "Switch when the tool finishes"
+                                )
+                                .to_owned(),
+                            ];
+                            match self.screen.choose(
+                                tr!("Инструмент выполняется", "Tool is running"),
+                                &options,
+                            )? {
+                                Some(0) => {
+                                    self.pending_tab_cmd = Some(tab_cmd);
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                                Some(1) => {
+                                    self.pending_tab_cmd = Some(tab_cmd);
+                                    self.screen.notice(tr!(
+                                        "Переключение вкладок выполнится сразу после инструмента.",
+                                        "Tab switch will run right after the tool finishes."
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 } else {
-                    self.screen.defer_command(cmd);
+                    let directory = self.directory.clone();
+                    let mut settings_changed = false;
+                    if self.handle_live_command(
+                        &cmd,
+                        label,
+                        connection,
+                        &directory,
+                        &mut settings_changed,
+                    )? {
+                        if settings_changed && !self.recovery {
+                            if !self.temporary {
+                                let idx = self.sync_session_index();
+                                self.state.sessions[idx].model = self.choice.clone();
+                                self.state.sessions[idx].efforts = self.efforts.clone();
+                            }
+                            save(self.profile.work.path(), &self.state)?;
+                            self.profile.save_background()?;
+                        }
+                    } else {
+                        self.screen.defer_command(cmd);
+                    }
                 }
             }
         }

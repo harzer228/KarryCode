@@ -209,7 +209,7 @@ impl Screen {
         self.frame_out.clear();
         queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
         if let Some((x, y, width)) = self.activity_row
-            && self.selection.is_none()
+            && self.selection.as_ref().is_none_or(Selection::is_empty)
         {
             let line = self.activity_line(width);
             put_line(&mut self.frame_out, x, y, &line, width)?;

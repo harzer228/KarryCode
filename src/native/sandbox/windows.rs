@@ -324,6 +324,8 @@ fn env_block(
         ));
         vars.push(("PATH", shell_path(runtime_dirs)));
         vars.push(("PATHEXT", OsString::from(".COM;.EXE;.BAT;.CMD")));
+        vars.push(("GIT_TERMINAL_PROMPT", OsString::from("0")));
+        vars.push(("GCM_INTERACTIVE", OsString::from("never")));
         if let Some(letter) = drive {
             vars.push(("KARRY_DRIVE", letter.to_owned()));
             vars.push(("KARRY_STAGE", work.as_os_str().to_owned()));

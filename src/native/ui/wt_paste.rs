@@ -10,6 +10,7 @@ struct State {
     held: bool,
     lost_focus: bool,
     image: Option<(Instant, bool, u32)>,
+    chord_at: Option<Instant>,
     terminal: bool,
 }
 thread_local! { static STATE: RefCell<State> = RefCell::new(State {
@@ -46,6 +47,7 @@ impl State {
             Event::FocusLost => {
                 self.window = 0;
                 self.image = None;
+                self.chord_at = None;
                 self.held = true;
                 self.lost_focus = true;
             }
@@ -60,6 +62,7 @@ impl State {
                 }
                 if matches!(event,Event::Key(k) if super::is_composer_paste_key(*k)) {
                     self.held = true;
+                    self.chord_at = Some(Instant::now());
                 }
             }
             Event::Paste(_) => self.held = true,
@@ -100,6 +103,46 @@ fn down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key)) < 0 }
 }
 
+fn paste_chord_down() -> bool {
+    let ctrl_v = down(VK_CONTROL)
+        && down(VK_V)
+        && ![VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(down);
+    let ctrl_shift_v = down(VK_CONTROL)
+        && down(VK_SHIFT)
+        && down(VK_V)
+        && ![VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down);
+    let shift_insert = down(VK_SHIFT)
+        && down(VK_INSERT)
+        && ![VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+            .into_iter()
+            .any(down);
+    ctrl_v || ctrl_shift_v || shift_insert
+}
+
+pub(super) fn note_paste_chord() {
+    STATE.with_borrow_mut(|s| {
+        if s.lost_focus {
+            return;
+        }
+        if s.terminal {
+            if s.window == 0 {
+                s.window = foreground();
+            }
+            if s.window == 0 || s.window != foreground() {
+                return;
+            }
+        }
+        if paste_chord_down() {
+            s.chord_at = Some(Instant::now());
+        }
+    });
+}
+
+pub(super) fn paste_chord_recent(window: Duration) -> bool {
+    note_paste_chord();
+    STATE.with_borrow(|s| !s.lost_focus && s.chord_at.is_some_and(|at| at.elapsed() < window))
+}
+
 pub(super) fn pressed() -> bool {
     STATE.with_borrow_mut(|s| {
         if !s.terminal || s.window == 0 || s.window != foreground() {
@@ -109,6 +152,9 @@ pub(super) fn pressed() -> bool {
             && down(VK_V)
             && ![VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(down);
         let previous = std::mem::replace(&mut s.held, chord);
+        if chord {
+            s.chord_at = Some(Instant::now());
+        }
         chord && !previous
     })
 }

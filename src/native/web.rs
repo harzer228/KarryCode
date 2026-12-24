@@ -12,6 +12,7 @@ use url::Url;
 pub const LOCAL_SEARX: &str = "http://127.0.0.1:8080";
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 const MWMBL_SEARCH: &str = "https://api.mwmbl.org/api/v2/search/";
+const KEENABLE_MCP: &str = "https://api.keenable.ai/mcp";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
@@ -21,6 +22,10 @@ pub struct Settings {
     exa_key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tavily_key: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    keenable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    keenable_key: Option<String>,
     #[serde(default)]
     mwmbl: bool,
 }
@@ -54,11 +59,28 @@ impl Settings {
         }
     }
 
+    pub fn keenable(key: Option<String>) -> Self {
+        let key = key.and_then(|k| {
+            let trimmed = k.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        Self {
+            keenable: true,
+            keenable_key: key,
+            ..Self::default()
+        }
+    }
+
+    pub fn uses_keenable(&self) -> bool {
+        self.keenable || self.keenable_key.is_some()
+    }
+
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         [
             self.brave_key.as_deref(),
             self.exa_key.as_deref(),
             self.tavily_key.as_deref(),
+            self.keenable_key.as_deref(),
         ]
         .into_iter()
         .flatten()
@@ -72,7 +94,7 @@ impl Settings {
     }
 
     pub fn enabled(&self) -> bool {
-        self.searx.is_some() || self.keys().next().is_some() || self.mwmbl
+        self.searx.is_some() || self.keys().next().is_some() || self.mwmbl || self.keenable
     }
 }
 
@@ -82,6 +104,7 @@ enum SearchSource {
     Brave,
     Exa,
     Tavily,
+    Keenable,
     Mwmbl,
 }
 
@@ -103,6 +126,9 @@ pub fn search(settings: &Settings, query: &str) -> Result<String> {
             && !query.contains(['\n', '\r', '\0']),
         "Expected a single search query of up to 500 characters"
     );
+    if settings.uses_keenable() {
+        return search_keenable_at(KEENABLE_MCP, settings.keenable_key.as_deref(), query);
+    }
     let agent = client().build();
     let (response, source) = if let Some(base) = &settings.searx {
         (
@@ -191,9 +217,11 @@ pub fn search(settings: &Settings, query: &str) -> Result<String> {
 
 fn format_results(value: &Value, source: SearchSource) -> Result<String> {
     let results = match source {
-        SearchSource::Searx | SearchSource::Mwmbl | SearchSource::Exa | SearchSource::Tavily => {
-            &value["results"]
-        }
+        SearchSource::Searx
+        | SearchSource::Mwmbl
+        | SearchSource::Exa
+        | SearchSource::Tavily
+        | SearchSource::Keenable => &value["results"],
         SearchSource::Brave => &value["grounding"]["generic"],
     };
     let items = results.as_array().context(tr!(
@@ -222,6 +250,12 @@ fn format_results(value: &Value, source: SearchSource) -> Result<String> {
                 .unwrap_or_default()
         } else if source == SearchSource::Exa {
             item["text"].as_str().unwrap_or("").to_owned()
+        } else if source == SearchSource::Keenable {
+            item["snippet"]
+                .as_str()
+                .or_else(|| item["content"].as_str())
+                .unwrap_or("")
+                .to_owned()
         } else {
             item["content"].as_str().unwrap_or("").to_owned()
         };
@@ -328,9 +362,206 @@ fn public_resolver(host: &str) -> std::io::Result<Vec<SocketAddr>> {
     Ok(addresses)
 }
 
+fn parse_mcp_http_json(body: &str) -> Result<Value> {
+    let trimmed = body.trim();
+    if let Ok(value) = serde_json::from_str::<Value>(trimmed) {
+        return Ok(value);
+    }
+    // Streamable HTTP MCP servers may wrap the JSON-RPC envelope in SSE `data:` frames.
+    let mut last_json = None;
+    for line in trimmed.lines() {
+        if let Some(payload) = line.strip_prefix("data:") {
+            let payload = payload.trim();
+            if !payload.is_empty()
+                && let Ok(value) = serde_json::from_str::<Value>(payload)
+            {
+                last_json = Some(value);
+            }
+        }
+    }
+    last_json.context(tr!(
+        "Keenable не вернул JSON",
+        "Keenable did not return JSON"
+    ))
+}
+
+fn call_keenable_tool(
+    endpoint: &str,
+    key: Option<&str>,
+    tool_name: &str,
+    arguments: Value,
+    timeout: Duration,
+) -> Result<String> {
+    let agent = client().timeout(timeout).build();
+    let payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments,
+        }
+    });
+    let mut req = agent
+        .post(endpoint)
+        .set("Content-Type", "application/json")
+        .set("Accept", "application/json, text/event-stream");
+    if let Some(key) = key.map(str::trim).filter(|k| !k.is_empty()) {
+        req = req.set("Authorization", &format!("Bearer {key}"));
+    }
+    let response = req
+        .send_string(&payload.to_string())
+        .map_err(|error| match error {
+            ureq::Error::Status(401 | 403, _) => anyhow::anyhow!(tr!(
+                "Keenable отклонил запрос (HTTP 401/403). Проверь API-ключ в /search.",
+                "Keenable denied the request (HTTP 401/403). Check your API key in /search."
+            )),
+            ureq::Error::Status(429, _) => anyhow::anyhow!(tr!(
+                "Keenable ограничил частоту запросов (HTTP 429). Повтори чуть позже или добавь API-ключ в /search.",
+                "Keenable rate-limited this request (HTTP 429). Try again shortly or add an API key in /search."
+            )),
+            other => anyhow::anyhow!("Keenable: {}", network_error(other)),
+        })?;
+    let body = bounded(response, 1024 * 1024)?;
+    let envelope = parse_mcp_http_json(&body)?;
+    if let Some(err) = envelope.get("error") {
+        let message = err["message"]
+            .as_str()
+            .map(|m| clean(m, 240))
+            .unwrap_or_else(|| "MCP error".into());
+        bail!("Keenable: {message}");
+    }
+    let result = envelope.get("result").context(tr!(
+        "Неожиданный ответ Keenable",
+        "Unexpected Keenable response"
+    ))?;
+    let text = result["content"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    if result["isError"].as_bool() == Some(true) {
+        let message = clean(text.trim(), 240);
+        bail!(
+            "Keenable: {}",
+            if message.is_empty() {
+                "tool error"
+            } else {
+                &message
+            }
+        );
+    }
+    Ok(text)
+}
+
+fn search_keenable_at(endpoint: &str, key: Option<&str>, query: &str) -> Result<String> {
+    let raw = call_keenable_tool(
+        endpoint,
+        key,
+        "search_web_pages",
+        serde_json::json!({
+            "query": query,
+            "max_results": 8,
+            "output_format": "json"
+        }),
+        TIMEOUT,
+    )?;
+    let parsed: Value = serde_json::from_str(&raw).context(tr!(
+        "Keenable вернул некорректный формат результатов поиска",
+        "Keenable returned an unexpected search result format"
+    ))?;
+    format_results(&parsed, SearchSource::Keenable)
+}
+
+fn fetch_keenable_at(
+    endpoint: &str,
+    key: Option<&str>,
+    url: &str,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    ensure!(!cancel.load(Ordering::Relaxed), "Page request stopped");
+    let content = call_keenable_tool(
+        endpoint,
+        key,
+        "fetch_page_content",
+        serde_json::json!({
+            "urls": [url],
+            "max_chars": 16000,
+            "output_format": "text"
+        }),
+        TIMEOUT,
+    )?;
+    ensure!(!cancel.load(Ordering::Relaxed), "Page request stopped");
+    let cleaned: String = content
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .take(16_400)
+        .collect();
+    ensure!(
+        !cleaned.trim().is_empty(),
+        "Keenable returned empty page content"
+    );
+    Ok(format!("Source: {url}\n{cleaned}"))
+}
+
+pub fn fetch_with_settings(
+    settings: &Settings,
+    address: &str,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    let url = public_url(address)?;
+    if settings.uses_keenable() {
+        match fetch_keenable_at(
+            KEENABLE_MCP,
+            settings.keenable_key.as_deref(),
+            url.as_str(),
+            cancel,
+        ) {
+            Ok(text) => return Ok(text),
+            Err(_) if cancel.load(Ordering::Relaxed) => bail!("Page request stopped"),
+            Err(_) => {}
+        }
+    }
+    fetch(address, cancel)
+}
+
+const FETCH_ACCEPT: &str = "text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,application/xml;q=0.8,*/*;q=0.1";
+
+fn is_supported_text_type(kind: &str) -> bool {
+    kind.starts_with("text/")
+        || matches!(
+            kind,
+            "application/json"
+                | "application/xhtml+xml"
+                | "application/xml"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/ecmascript"
+                | "application/yaml"
+                | "application/x-yaml"
+                | "application/toml"
+        )
+        || kind.ends_with("+json")
+        || kind.ends_with("+xml")
+}
+
 pub fn fetch(address: &str, cancel: &AtomicBool) -> Result<String> {
-    let mut url = public_url(address)?;
+    let url = public_url(address)?;
     let agent = client().resolver(public_resolver).build();
+    fetch_with_agent(&agent, url, true, cancel)
+}
+
+fn fetch_with_agent(
+    agent: &ureq::Agent,
+    mut url: Url,
+    require_public_redirects: bool,
+    cancel: &AtomicBool,
+) -> Result<String> {
     let started = Instant::now();
     for _ in 0..4 {
         let remaining = TIMEOUT.saturating_sub(started.elapsed());
@@ -338,18 +569,38 @@ pub fn fetch(address: &str, cancel: &AtomicBool) -> Result<String> {
             !cancel.load(Ordering::Relaxed) && !remaining.is_zero(),
             "Page request stopped"
         );
-        let response = agent
+        let response = match agent
             .get(url.as_str())
             .timeout(remaining)
-            .set("Accept", "text/html,text/plain,text/markdown")
+            .set("Accept", FETCH_ACCEPT)
             .call()
-            .map_err(network_error)?;
+        {
+            Ok(resp) => resp,
+            Err(ureq::Error::Status(406 | 415, _)) => {
+                let remaining = TIMEOUT.saturating_sub(started.elapsed());
+                ensure!(
+                    !cancel.load(Ordering::Relaxed) && !remaining.is_zero(),
+                    "Page request stopped"
+                );
+                agent
+                    .get(url.as_str())
+                    .timeout(remaining)
+                    .set("Accept", "*/*")
+                    .call()
+                    .map_err(network_error)?
+            }
+            Err(error) => return Err(network_error(error)),
+        };
         if (300..400).contains(&response.status()) {
             let next = url.join(response.header("location").context(tr!(
                 "У перенаправления нет адреса назначения",
                 "Redirect has no destination"
             ))?)?;
-            url = public_url(next.as_str())?;
+            url = if require_public_redirects {
+                public_url(next.as_str())?
+            } else {
+                next
+            };
             continue;
         }
         let kind = response
@@ -361,11 +612,11 @@ pub fn fetch(address: &str, cancel: &AtomicBool) -> Result<String> {
             .trim()
             .to_ascii_lowercase();
         ensure!(
-            matches!(kind.as_str(), "text/html" | "text/plain" | "text/markdown"),
+            is_supported_text_type(&kind),
             "This URL did not return a supported text page"
         );
         let body = bounded(response, 1024 * 1024)?;
-        let body = if kind == "text/html" {
+        let body = if matches!(kind.as_str(), "text/html" | "application/xhtml+xml") {
             html_text(&body)
         } else {
             body
@@ -560,5 +811,206 @@ mod tests {
             html_text("<p>Hello</p><script>private</script><p>&lt;world&gt;</p>"),
             "Hello <world>"
         );
+    }
+
+    #[test]
+    fn keenable_settings_mask_key_and_support_keyless_mode() -> Result<()> {
+        let with_key = Settings::keenable(Some("keen_test_secret".into()));
+        assert!(with_key.enabled() && with_key.uses_keenable());
+        assert_eq!(with_key.keys().collect::<Vec<_>>(), ["keen_test_secret"]);
+        let rt: Settings = serde_json::from_str(&serde_json::to_string(&with_key)?)?;
+        assert!(rt.uses_keenable());
+        assert_eq!(rt.keys().collect::<Vec<_>>(), ["keen_test_secret"]);
+
+        let keyless = Settings::keenable(Some("   ".into()));
+        assert!(keyless.enabled() && keyless.uses_keenable());
+        assert!(keyless.keys().next().is_none());
+        let rt_keyless: Settings = serde_json::from_str(&serde_json::to_string(&keyless)?)?;
+        assert!(rt_keyless.enabled() && rt_keyless.uses_keenable());
+        assert!(rt_keyless.keys().next().is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn keenable_loopback_search_and_fetch_parse_mcp_envelopes() -> Result<()> {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut content_len = 0usize;
+                let mut auth_ok = false;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(v) = lower.strip_prefix("content-length:") {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                    if lower.starts_with("authorization: bearer synth-keen-key") {
+                        auth_ok = true;
+                    }
+                }
+                let mut body = vec![0u8; content_len];
+                let _ = reader.read_exact(&mut body);
+                let req: Value = serde_json::from_slice(&body).unwrap_or_default();
+                let tool = req["params"]["name"].as_str().unwrap_or("");
+                let resp = if !auth_ok {
+                    serde_json::json!({"jsonrpc":"2.0","id":1,"error":{"message":"unauthorized"}})
+                } else if tool == "search_web_pages" {
+                    let inner = serde_json::json!({
+                        "results": [
+                            {"title":"Rust Lang","url":"https://www.rust-lang.org","snippet":"A systems language."},
+                            {"title":"Local Leak","url":"http://127.0.0.1/admin","snippet":"private"}
+                        ]
+                    })
+                    .to_string();
+                    serde_json::json!({
+                        "jsonrpc":"2.0",
+                        "id":1,
+                        "result":{"content":[{"type":"text","text":inner}]}
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc":"2.0",
+                        "id":1,
+                        "result":{"content":[{"type":"text","text":"# Clean Markdown\nBody text."}]}
+                    })
+                };
+                let bytes = resp.to_string().into_bytes();
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&bytes);
+            }
+        });
+
+        let endpoint = format!("http://{addr}/mcp");
+        let results = search_keenable_at(&endpoint, Some("synth-keen-key"), "rust")?;
+        assert!(results.contains("Rust Lang\nhttps://www.rust-lang.org\nA systems language."));
+        assert!(!results.contains("Local Leak"));
+
+        let page = fetch_keenable_at(
+            &endpoint,
+            Some("synth-keen-key"),
+            "https://example.com",
+            &AtomicBool::new(false),
+        )?;
+        assert!(page.contains("Source: https://example.com"));
+        assert!(page.contains("# Clean Markdown"));
+
+        let _ = server.join();
+        Ok(())
+    }
+
+    #[test]
+    fn fetch_accepts_json_xhtml_retries_http_415_and_rejects_binary() -> Result<()> {
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+            thread,
+        };
+
+        assert!(is_supported_text_type("text/html"));
+        assert!(is_supported_text_type("application/json"));
+        assert!(is_supported_text_type("application/vnd.github+json"));
+        assert!(is_supported_text_type("application/xhtml+xml"));
+        assert!(is_supported_text_type("application/javascript"));
+        assert!(!is_supported_text_type("application/octet-stream"));
+        assert!(!is_supported_text_type("image/png"));
+        assert!(!is_supported_text_type("application/pdf"));
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut path = String::new();
+                let mut accept = String::new();
+                let mut first = true;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if first {
+                        first = false;
+                        path = line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    } else if let Some(val) = line.to_ascii_lowercase().strip_prefix("accept:") {
+                        accept = val.trim().to_owned();
+                    }
+                }
+                let (status, ct, body) = match path.as_str() {
+                    "/strict" if accept != "*/*" => (
+                        "415 Unsupported Media Type",
+                        "application/json",
+                        r#"{"message":"unsupported media type"}"#,
+                    ),
+                    "/strict" => (
+                        "200 OK",
+                        "application/vnd.github+json; charset=utf-8",
+                        r#"{"name":"KarryCode"}"#,
+                    ),
+                    "/xhtml" => (
+                        "200 OK",
+                        "application/xhtml+xml",
+                        "<html><body><h1>Title</h1><p>Body</p></body></html>",
+                    ),
+                    _ => ("200 OK", "application/octet-stream", "binary"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ct}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let agent = client().build();
+        let cancel = AtomicBool::new(false);
+
+        let strict = fetch_with_agent(
+            &agent,
+            Url::parse(&format!("http://{addr}/strict"))?,
+            false,
+            &cancel,
+        )?;
+        assert!(strict.contains(r#"{"name":"KarryCode"}"#), "{strict}");
+
+        let xhtml = fetch_with_agent(
+            &agent,
+            Url::parse(&format!("http://{addr}/xhtml"))?,
+            false,
+            &cancel,
+        )?;
+        assert!(xhtml.contains("Title Body"), "{xhtml}");
+
+        let binary_err = fetch_with_agent(
+            &agent,
+            Url::parse(&format!("http://{addr}/bin"))?,
+            false,
+            &cancel,
+        )
+        .unwrap_err();
+        assert!(binary_err.to_string().contains("supported text page"));
+
+        let _ = server.join();
+        Ok(())
     }
 }

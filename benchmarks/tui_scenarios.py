@@ -262,6 +262,8 @@ class ScenarioServer(ThreadingHTTPServer):
         self.stream_delay = stream_delay
         self.requests: list[dict] = []
         self.scripted_replies: list[str] = []
+        self.scripted_reasoning: list[str] = []
+        self.scripted_title: str | None = None
         self.on_reply_sent = None
         self.scripted_usage: list[dict] = []
         self.status_in_request = False
@@ -315,6 +317,29 @@ class ScenarioHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": {"message": "Unsupported model requested"}})
             return
 
+        messages = body.get("messages", [])
+        sys_text = messages[0].get("content", "") if messages and messages[0].get("role") == "system" else ""
+        if not body.get("stream") and isinstance(sys_text, str) and "tab title" in sys_text.lower():
+            title_reply = srv.scripted_title or "Short AI Title"
+            model = body.get("model", MODEL)
+            self._json(
+                200,
+                {
+                    "id": "chatcmpl-title",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": title_reply},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+            return
+
         if srv.scripted_replies:
             reply_text = srv.scripted_replies.pop(0)
             if srv.on_reply_sent:
@@ -322,7 +347,6 @@ class ScenarioHandler(BaseHTTPRequestHandler):
             chunks = [reply_text]
             delay = 0.0
         else:
-            messages = body.get("messages", [])
             last = json.dumps(messages[-1]["content"]) if messages else ""
             if PROMPT in last:
                 chunks = [*LINES, END]
@@ -362,6 +386,9 @@ class ScenarioHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             self._chunk(model, {"role": "assistant"})
+            if srv.scripted_reasoning:
+                reasoning_text = srv.scripted_reasoning.pop(0)
+                self._chunk(model, {"reasoning_content": reasoning_text})
             for piece in chunks:
                 if delay > 0:
                     time.sleep(delay)
@@ -390,6 +417,8 @@ class ScenarioHandler(BaseHTTPRequestHandler):
 def isolated_env(temp_dir: Path, endpoint: str | None = None) -> dict[str, str]:
     if windows_cli is not None:
         env = windows_cli.isolated_environment(temp_dir, endpoint or "http://127.0.0.1:1")
+        env["KARRYCODE_NO_UPDATE_CHECK"] = "1"
+        env["KARRYCODE_NO_AUTO_TITLE"] = "1"
         if endpoint is None:
             for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
                 env.pop(k, None)
@@ -403,7 +432,13 @@ def isolated_env(temp_dir: Path, endpoint: str | None = None) -> dict[str, str]:
         p = temp_dir / key.lower()
         p.mkdir(exist_ok=True)
         env[key] = str(p)
-    env.update(TERM="xterm-256color", COLORTERM="truecolor", NO_PROXY="localhost,127.0.0.1")
+    env.update(
+        TERM="xterm-256color",
+        COLORTERM="truecolor",
+        NO_PROXY="localhost,127.0.0.1",
+        KARRYCODE_NO_UPDATE_CHECK="1",
+        KARRYCODE_NO_AUTO_TITLE="1",
+    )
     return env
 
 

@@ -312,12 +312,12 @@ fn windows_shell() -> (&'static Path, bool) {
 pub(super) fn shell_guidance() -> &'static str {
     #[cfg(windows)]
     if windows_shell().1 {
-        return "The shell is Windows PowerShell 5.1. Separate independent commands with ;. Use if ($?) for conditional chaining. Bash syntax is unavailable.";
+        return "The shell is Windows PowerShell 5.1. Separate independent commands with ;. Use if ($?) for conditional chaining. Bash syntax is unavailable. Isolated shell has no network access (use web_fetch for URLs) and Windows AppContainer blocks git's /dev/null (use git_status/git_diff instead of git in shell).";
     }
     #[cfg(windows)]
-    return "The shell is PowerShell 7. Use PowerShell syntax.";
+    return "The shell is PowerShell 7. Use PowerShell syntax. Isolated shell has no network access (use web_fetch for URLs) and Windows AppContainer blocks git's /dev/null (use git_status/git_diff instead of git in shell).";
     #[cfg(unix)]
-    return "The shell is Bash.";
+    return "The shell is Bash. Isolated shell has no network access (use web_fetch for URLs).";
 }
 
 #[cfg(any(windows, test))]
@@ -550,12 +550,16 @@ impl LiveStreams {
         self.record_and_send(true, tail_out);
         let tail_err = self.err_scrubber.finish();
         self.record_and_send(false, tail_err);
+        let timed_out = matches!(status, Err("time limit reached"));
+        let output_limited = matches!(status, Err("16 MiB output limit reached"));
         let _ = self.sink.sender.send((
             self.sink.key,
             super::events::CommandEvent::Done {
                 code,
                 ms,
                 cancelled,
+                timed_out,
+                output_limited,
             },
         ));
         let mut stdout = self.collected_out;
@@ -567,6 +571,12 @@ impl LiveStreams {
             stderr.push_str("\n[output truncated]");
         }
         append_platform_hints(&mut stderr, code_u32);
+        if timed_out {
+            stderr.push_str(tr!(
+                "\nКоманда превысила таймаут. Учти, что в изолированной песочнице нет доступа к сети — для URL используй web_fetch.",
+                "\nCommand timed out. Note that isolated commands have no network access — use web_fetch for URLs."
+            ));
+        }
         let status_text =
             super::output::scrub_text(&status.unwrap_or_else(str::to_owned), &self.sink.secrets);
         Ok(Output {
@@ -621,6 +631,8 @@ pub(super) fn execute_streamed(
     let (mut streams, out_write, err_write) = LiveStreams::create(sink)?;
     child
         .current_dir(directory)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         .stdin(Stdio::null())
         .stdout(Stdio::from(out_write))
         .stderr(Stdio::from(err_write));
@@ -694,6 +706,8 @@ fn execute_inner(
     let stderr = tempfile::tempfile()?;
     child
         .current_dir(directory)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
         .stdin(match payload {
             Some(value) => Stdio::from(stdin_file(value)?),
             None => Stdio::null(),
@@ -1156,6 +1170,7 @@ mod tests {
                         code,
                         ms,
                         cancelled,
+                        ..
                     },
                 )) => {
                     assert_eq!(k, key);

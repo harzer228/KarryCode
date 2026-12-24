@@ -5,6 +5,10 @@ use std::{collections::VecDeque, fs, io::Read, path::Path};
 
 const INLINE: usize = 6 * 1024;
 const RESULT_BYTES: usize = 1024 * 1024;
+const RESULTS_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const RESULTS_MAX_ENTRIES: usize = 64;
+const PERSISTED_RESULTS_BYTES: usize = 256 * 1024;
+const PERSISTED_RESULTS_ENTRIES: usize = 6;
 const RANGE_CHUNK_BYTES: usize = 8 * 1024;
 
 fn utf8_start(text: &str, mut index: usize) -> usize {
@@ -297,7 +301,56 @@ pub(super) struct Results {
     bytes: usize,
 }
 
+fn normalize_result_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("Result ")
+        .or_else(|| trimmed.strip_prefix("result "))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
 impl Results {
+    pub fn from_persisted(items: &[(String, String)]) -> Self {
+        let mut out = Self::default();
+        for (id, text) in items {
+            if id.is_empty() || text.is_empty() || text.len() > RESULT_BYTES {
+                continue;
+            }
+            if out.entries.iter().any(|(existing, _)| existing == id) {
+                continue;
+            }
+            while out.bytes + text.len() > RESULTS_CACHE_BYTES
+                || out.entries.len() >= RESULTS_MAX_ENTRIES
+            {
+                let Some((_, removed)) = out.entries.pop_front() else {
+                    break;
+                };
+                out.bytes -= removed.len();
+            }
+            out.bytes += text.len();
+            out.entries.push_back((id.clone(), text.clone()));
+        }
+        out
+    }
+
+    pub fn to_persisted(&self) -> Vec<(String, String)> {
+        let mut kept = Vec::new();
+        let mut total = 0usize;
+        for (id, text) in self.entries.iter().rev() {
+            if kept.len() >= PERSISTED_RESULTS_ENTRIES {
+                break;
+            }
+            if total + text.len() > PERSISTED_RESULTS_BYTES {
+                continue;
+            }
+            total += text.len();
+            kept.push((id.clone(), text.clone()));
+        }
+        kept.reverse();
+        kept
+    }
+
     pub fn inline(&mut self, mut text: String) -> String {
         if text.len() <= INLINE {
             return text;
@@ -311,11 +364,18 @@ impl Results {
             text.len(),
             if truncated { ", capped at 1 MiB" } else { "" },
         );
-        if !self.entries.iter().any(|(current, _)| current == &id) {
-            while self.bytes + text.len() > RESULT_BYTES {
-                if let Some((_, removed)) = self.entries.pop_front() {
-                    self.bytes -= removed.len();
-                }
+        if let Some(pos) = self.entries.iter().position(|(current, _)| current == &id) {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        } else {
+            while self.bytes + text.len() > RESULTS_CACHE_BYTES
+                || self.entries.len() >= RESULTS_MAX_ENTRIES
+            {
+                let Some((_, removed)) = self.entries.pop_front() else {
+                    break;
+                };
+                self.bytes -= removed.len();
             }
             self.bytes += text.len();
             self.entries.push_back((id, text));
@@ -323,11 +383,32 @@ impl Results {
         preview
     }
 
-    pub fn read(&self, arguments: &Value) -> Result<String> {
-        let id = field(arguments, "id");
-        let (_, text) = self.entries.iter().find(|(key, _)| key == id).context(
-            "Result expired or is unavailable in this chat. Rerun the source tool if appropriate.",
-        )?;
+    pub fn read(&mut self, arguments: &Value) -> Result<String> {
+        let raw_id = normalize_result_id(field(arguments, "id"));
+        let pos = self
+            .entries
+            .iter()
+            .position(|(key, _)| key == raw_id)
+            .or_else(|| {
+                if raw_id.len() < 8 {
+                    return None;
+                }
+                let mut matches = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (key, _))| key.starts_with(raw_id));
+                let (idx, _) = matches.next()?;
+                matches.next().is_none().then_some(idx)
+            })
+            .context(
+                "Result expired or is unavailable in this chat. Rerun the source tool if appropriate.",
+            )?;
+        // Refresh LRU recency on every successful page read.
+        if let Some(entry) = self.entries.remove(pos) {
+            self.entries.push_back(entry);
+        }
+        let (id, text) = self.entries.back().expect("just reinserted");
         let offset = arguments["offset"]
             .as_u64()
             .unwrap_or(0)
@@ -374,6 +455,36 @@ mod tests {
         assert!(cache.inline(data.clone()).contains(&id[..16]));
         let tail = cache.read(&json!({"id": &id[..16], "offset":3_001, "limit":7}))?;
         assert!(tail.ends_with(&data[3_000..3_008]));
+        // Normalized "Result <prefix>" lookup works too.
+        let prefixed =
+            cache.read(&json!({"id": format!("Result {}", &id[..10]), "offset":0, "limit":4}))?;
+        assert!(prefixed.contains(&id[..16]));
+        // Multiple large entries (> 1 MiB combined) stay cached without evicting each other.
+        let big_a = "a".repeat(700 * 1024);
+        let id_a = model_config::hash(big_a.as_bytes())[..16].to_owned();
+        let big_b = "b".repeat(700 * 1024);
+        let id_b = model_config::hash(big_b.as_bytes())[..16].to_owned();
+        cache.inline(big_a);
+        cache.inline(big_b);
+        assert!(
+            cache
+                .read(&json!({"id": id_a, "offset": 0, "limit": 8}))
+                .is_ok()
+        );
+        assert!(
+            cache
+                .read(&json!({"id": id_b, "offset": 0, "limit": 8}))
+                .is_ok()
+        );
+        // Compact persistence restores recent moderate entries across restarts.
+        let persisted = cache.to_persisted();
+        assert!(persisted.iter().any(|(k, _)| k == &id[..16]));
+        let mut restored = Results::from_persisted(&persisted);
+        assert!(
+            restored
+                .read(&json!({"id": &id[..16], "offset": 0, "limit": 8}))
+                .is_ok()
+        );
         Ok(())
     }
 

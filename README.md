@@ -12,9 +12,10 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-76a987"></a>
   <a href="#requirements"><img alt="Windows and Linux x64" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20x64-39443f"></a>
   <a href="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://t.me/KarryCode"><img alt="Telegram" src="https://img.shields.io/badge/Telegram-@KarryCode-26A5E4?logo=telegram&logoColor=white"></a>
 </p>
 
-<p align="center"><strong>English</strong> · <a href="docs/README.ru.md">Русский</a> · <a href="#windows-resource-use">Benchmark</a></p>
+<p align="center"><strong>English</strong> · <a href="docs/README.ru.md">Русский</a> · <a href="https://t.me/KarryCode">Telegram</a> · <a href="#windows-resource-use">Benchmark</a></p>
 
 ## Quick demo
 
@@ -23,29 +24,29 @@
 The demo shows a PowerShell install, `/cd`, model selection, and a local site preview. It uses a test model and compresses waiting time. [Play with sound](https://harzer228.github.io/KarryCode/demo/) · [Смотреть на русском](https://harzer228.github.io/KarryCode/demo/ru.html)
 (Video is current as of KarryCode 1.3-beta.)
 
-## Install the 1.0-pre.241201 preview
+## Install the 1.0-pre.251201 preview
 
 **Windows x64** (Windows PowerShell 5.1 or PowerShell 7)
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.ps1))) -Version v1.0-pre.241201
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.ps1))) -Version v1.0-pre.251201
 karrycode
 ```
 
 **Linux x64** (Ubuntu or Arch)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.sh | sh -s -- --version v1.0-pre.241201
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.sh | sh -s -- --version v1.0-pre.251201
 ~/.local/bin/karrycode
 ```
 
 **Cargo** (build from a GitHub release tag with Rust 1.100.0)
 
 ```sh
-cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.241201 --locked
+cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.251201 --locked
 ```
 
-The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.241201)
+The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.251201)
 
 ## Development build
 
@@ -65,7 +66,7 @@ On first launch or in `/provider` → **Add provider**, type a name, alias or ho
 - For Claude on CommandCode, choose **Anthropic Messages** before entering the key. Use separate connections for different protocols.
 - Use the deployment name as the model ID for Azure OpenAI. For Modal, paste the deployment URL with or without `/v1`. For AWS Bedrock, use the region, a Bedrock API key and a manual model ID. Vertex AI uses a project ID, region and manually renewed OAuth token.
 
-Configure search separately in `/search`. Choose Mwmbl, SearXNG, Brave Search, Exa or Tavily.
+Configure search separately in `/search`. Choose Mwmbl, SearXNG, Brave Search, Exa, Tavily or Keenable (with an API key or keyless).
 
 | Command | What it does |
 | --- | --- |
@@ -73,14 +74,15 @@ Configure search separately in `/search`. Choose Mwmbl, SearXNG, Brave Search, E
 | `/plan`, `/code`, `/tasks` | Prepare and approve a plan, then track steps and verification |
 | `/compact` | Summarize older messages to free context |
 | `/config` | Review profile and project model configuration |
-| `/plugins` | Install, check or roll back an OpenCode server plugin or KarryCode package |
+| `/plugins` | Install, check or roll back OpenCode plugins, import OpenCode MCP servers, or manage KarryCode packages |
 | `/computer` | Inspect, pause, resume or revoke Windows control for this chat |
+| `/update` | Check GitHub Releases and install a SHA-256 verified update |
 | `/creator`, `/extensions` | Build, test, review and manage local extensions |
-| `/theme`, `/panels` | Switch theme, language, appearance packs and custom panels |
+| `/theme`, `/panels` | Switch among 12 built-in themes, appearance packs and custom panels |
 | `/setting` | Change language, theme, animations (`Full`/`Subtle`/`Off`), reply metrics (`Compact`/`Detailed`/`Full`/`Off`), desktop access, subagent limit and parallel requests per connection |
 | `/skills` and `/mcp` | Discover skills and manage MCP servers |
 | `/temporary`, `/overview`, `/header` | Toggle temporary chat, Overview rail, or compact header |
-| `/undo`, `/cd`, `/sessions` | Revert the latest change batch, switch project folders, or switch chats |
+| `/undo`, `/cd`, `/sessions`, `/archive` | Revert the latest change batch, switch project folders, browse timestamped chats (`/session`), or archive/unarchive chats |
 | `/help` | List chat commands and key bindings |
 
 ### Interactive workspace, tabs, and shortcuts
@@ -89,10 +91,12 @@ The interactive TUI uses a unified two-column workspace: conversation feed and c
 
 - **Commands and mentions:** Press `Ctrl+P` (or `/` on an empty prompt) to search commands without erasing your current draft. Type `@` to attach project files, folders, skills (`✦`), built-in tools (`⚙`), or MCP tools as inline chips; click a chip to remove it.
 - **Workspace explorer and Tasks:** Always-visible **Tasks** progress tracker in **Overview** automatically collapses a large **Workspace** file tree when tasks need room (or renders a compact `Tasks` dock in chat when `Workspace` is expanded or `Overview` is hidden). Expand folders, click `+` or a file to attach it to the chat (text, folders, images, or binary file references), and right-click any entry to open it in the system file explorer.
-- **Sessions and parallel tabs.** Open tabs with `Alt+N` (or `+`), switch with `Alt+Left`/`Alt+Right` or `Alt+1`–`Alt+9`, close with `Alt+W`, and restore closed tabs with `Alt+T`. Active and background tabs show an animated `⠋` while working, `?` for a decision, `!` for a version conflict and `✓` when done. You can switch away from a question and return to finish it. Permitted project reads can continue in the background. Use `/clear` to clear the conversation and plan after confirmation.
+- **Rich Markdown chat replies.** Assistant replies render Unicode box-drawing tables (auto-fitted and wrapped with column alignment), GitHub callouts (`> [!NOTE]` / `> [!TIP]` / `> [!WARNING]` / `> [!CAUTION]`) and blockquotes, task checklists (`☑`/`☐`), nested and numbered lists, horizontal rules, diff-highlighted code blocks, `*italic*`, and `~~strikethrough~~`.
+- **Sessions, archive and parallel tabs.** Open tabs with `Alt+N` (or `+`), switch with `Alt+Left`/`Alt+Right` or `Alt+1`–`Alt+9`, close with `Alt+W`, and restore closed tabs with `Alt+T`. After your first substantive message, KarryCode automatically generates a short AI tab title in the background (saved with the session; set `KARRYCODE_NO_AUTO_TITLE=1` to disable). Browse saved project chats with date and time in `/sessions` (alias `/session`), and archive or restore conversations anytime in `/archive`. Active and background tabs show an animated `⠋` while working, `?` for a decision, `!` for a version conflict and `✓` when done. You can switch away from a question and return to finish it. Permitted project reads can continue in the background. Use `/clear` to clear the conversation and plan after confirmation.
+- **Built-in updates and themes.** When a newer release is available for your channel (pre-release or stable), KarryCode highlights a clickable `/update` notice on both the start screen and active chat footer; `/update` verifies SHA-256 and `--version` before replacing the binary (set `KARRYCODE_NO_UPDATE_CHECK=1` to skip background checks). `/theme` includes 12 built-in themes with inline color previews (Neutral, KarryCode Sage, Claude Code Inspired, Midnight, High Contrast, Catppuccin Mocha, Cappuccino, Everforest, Tokyo Night, Dracula, Gruvbox, and Nord).
 - **Next message.** Press `Enter` during a reply to queue one message. Replacing it requires confirmation. Click the queue banner to bring it back above any newer text in the editor. If a reply finishes in another tab, `↳ Queued` means the next message will be sent when you return to that tab.
 - **Context and last request.** Click the context indicator or use `/status` for a local breakdown of the system prompt, tools, history, attachments, draft and overhead. Even an empty chat includes instructions and tool definitions. `≈` marks an estimate. Cache reads and writes refer to the last model request and are already included in its input. `—` means the provider supplied no value. Press `Esc` to return to your draft.
-- **Views, metrics, and controls:** Every AI reply displays a compact metrics footer (`duration · tok/s · tokens`, customizable in `/setting`), and `/compact` shows a live animated progress banner above the composer. Use left-hand shortcuts with `F`-key aliases: `Alt+D` (`F2`) details, `Alt+E` (`F3`) tools, `Alt+R` reasoning summary, `Alt+S` (`F4`) Overview/Feed, `Alt+A` (`F6`) Access mode (`Ask` / `Approve for me` / `Full Access`, press `Space` to set the default), `Space` in `/model` for default model, `Esc` twice to stop a turn, `Ctrl+A` to select all text, and `Ctrl+V` / `Alt+V` / `Shift+Insert` / `F7` to paste text in dialogs and text/images in the chat composer on Windows.
+- **Views, metrics, and controls:** Every AI reply displays a compact metrics footer (`duration · tok/s · tokens`, customizable in `/setting`), models that emit reasoning show a compact live preview while thinking and a collapsible `Details → Reasoning` section (`Alt+R`, omitted cleanly for non-reasoning models), and `/compact` shows a live animated progress banner above the composer. Use left-hand shortcuts with `F`-key aliases: `Alt+D` (`F2`) details, `Alt+E` (`F3`) tools, `Alt+R` reasoning, `Alt+S` (`F4`) Overview/Feed, `Alt+A` (`F6`) Access mode (`Ask` / `Approve for me` / `Full Access`, press `Space` to set the default), `Space` in `/model` for default model, `Esc` twice to stop a turn, `Ctrl+A` to select all text, and `Ctrl+V` / `Alt+V` / `Shift+Insert` / `F7` to paste text in dialogs and text/images in the chat composer on Windows without auto-submitting pasted newlines.
 - **Conflict safety and process boundaries:** Edits check read-time file identity and SHA-256 versions before writing and present a three-way conflict review (`Compare`, `Refresh edit`, `Cancel`) rather than silently overwriting — even in `Full Access`. Write coordination and direct-process leases apply within a single KarryCode instance; external editors and separate KarryCode processes are not locked by the coordinator.
 - **Legacy command aliases:** Previous slash names (such as `/providers`, `/models`, `/settings`, `/mode`, `/browser`, `/tools`) continue to work alongside the unified command catalog.
 
@@ -247,9 +251,9 @@ On Windows, run:
 On Linux, run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.241201/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.sh | sh -s -- --uninstall
 ```
 
 Uninstalling keeps the encrypted profile for a later install.
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Telegram](https://t.me/KarryCode) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)

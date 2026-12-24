@@ -204,13 +204,28 @@ const DEFS: &[Def] = &[
     },
     Def {
         key: "/sessions",
-        aliases: &[],
+        aliases: &["/session"],
         category_ru: "Сессия",
         category_en: "Session",
         label_ru: "Сессии",
         label_en: "Sessions",
         hint_ru: "Сохранённые диалоги этого проекта",
         hint_en: "Saved conversations for this project",
+        shortcut: None,
+        arg_rule: ArgRule::None,
+        plan_allowed: true,
+        recovery_allowed: false,
+        hidden_in_picker: false,
+    },
+    Def {
+        key: "/archive",
+        aliases: &[],
+        category_ru: "Сессия",
+        category_en: "Session",
+        label_ru: "Архив чатов",
+        label_en: "Archive chats",
+        hint_ru: "Архивировать и возвращать диалоги",
+        hint_en: "Archive and restore conversations",
         shortcut: None,
         arg_rule: ArgRule::None,
         plan_allowed: true,
@@ -518,6 +533,21 @@ const DEFS: &[Def] = &[
         hidden_in_picker: false,
     },
     Def {
+        key: "/update",
+        aliases: &["/upgrade"],
+        category_ru: "Система",
+        category_en: "System",
+        label_ru: "Обновление",
+        label_en: "Update",
+        hint_ru: "Проверить и установить новую версию",
+        hint_en: "Check and install a newer release",
+        shortcut: None,
+        arg_rule: ArgRule::None,
+        plan_allowed: true,
+        recovery_allowed: false,
+        hidden_in_picker: false,
+    },
+    Def {
         key: "/plugins",
         aliases: &[],
         category_ru: "Расширения",
@@ -818,8 +848,14 @@ mod tests {
         assert_eq!(parse("/quit"), Some(("/exit", "")));
         assert_eq!(parse("/cd Папка A"), Some(("/cd", "Папка A")));
         assert_eq!(parse("/settings"), Some(("/setting", "")));
+        assert_eq!(parse("/session"), Some(("/sessions", "")));
+        assert_eq!(parse("/archive"), Some(("/archive", "")));
+        assert_eq!(parse("/update"), Some(("/update", "")));
+        assert_eq!(parse("/upgrade"), Some(("/update", "")));
         assert_eq!(find("/quit", Scope::normal()).len(), 1);
         assert!(find("/mcp", Scope::recovery()).is_empty());
+        assert!(find("/archive", Scope::recovery()).is_empty());
+        assert!(find("/update", Scope::recovery()).is_empty());
         assert!(parse("/modelX").is_none());
     }
 

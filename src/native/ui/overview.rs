@@ -85,12 +85,23 @@ pub(in crate::native) struct RailPlan {
     pub tasks_overflow: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) struct McpOverviewItem {
+    pub name: String,
+    pub running: bool,
+    pub tools: usize,
+    pub pending: bool,
+    pub error: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(in crate::native) struct OverviewData {
     pub project: String,
     pub goal: String,
     pub steps: Vec<StepSummary>,
     pub changes: Vec<(PathBuf, Option<(usize, usize)>)>,
+    pub mcp: Vec<McpOverviewItem>,
+    pub mcp_open: bool,
     pub files: Vec<ExplorerEntry>,
     pub files_scroll: usize,
 }
@@ -109,12 +120,23 @@ pub(in crate::native) fn plan_rail(
     } else {
         1 + data.changes.len().min(4) + 1
     };
+    let mcp_rows = if data.mcp_open {
+        2 + data.mcp.len().clamp(1, 8)
+    } else {
+        0
+    };
     let ws_expanded_rows = 4 + data.files.len().clamp(1, 6);
     let ws_collapsed_rows = 2usize;
 
     let total_steps = data.steps.len();
     if total_steps == 0 {
-        let workspace_collapsed = fold == WorkspaceFold::ManualCollapsed;
+        let workspace_collapsed = match fold {
+            WorkspaceFold::ManualCollapsed => true,
+            WorkspaceFold::ManualExpanded => false,
+            WorkspaceFold::Auto => {
+                data.mcp_open && (3 + changes_rows + mcp_rows + ws_expanded_rows > avail)
+            }
+        };
         return RailPlan {
             workspace_collapsed,
             tasks_dense: false,
@@ -125,13 +147,14 @@ pub(in crate::native) fn plan_rail(
 
     let spaced_rows = 4 + total_steps.saturating_mul(2).saturating_sub(1);
     let dense_rows = 4 + total_steps;
-    let tasks_dense = total_steps >= 5 || spaced_rows + changes_rows + ws_expanded_rows > avail;
+    let tasks_dense =
+        total_steps >= 5 || spaced_rows + changes_rows + mcp_rows + ws_expanded_rows > avail;
     let tasks_full_rows = if tasks_dense { dense_rows } else { spaced_rows };
 
     let workspace_collapsed = match fold {
         WorkspaceFold::ManualCollapsed => true,
         WorkspaceFold::ManualExpanded => false,
-        WorkspaceFold::Auto => tasks_full_rows + changes_rows + ws_expanded_rows > avail,
+        WorkspaceFold::Auto => tasks_full_rows + changes_rows + mcp_rows + ws_expanded_rows > avail,
     };
 
     let ws_reserved = if workspace_collapsed {
@@ -140,7 +163,7 @@ pub(in crate::native) fn plan_rail(
         // Guarantee room for Workspace + files when user keeps it expanded.
         ws_expanded_rows.min(avail.saturating_mul(3) / 5).max(5)
     };
-    let tasks_budget = avail.saturating_sub(ws_reserved + changes_rows);
+    let tasks_budget = avail.saturating_sub(ws_reserved + changes_rows + mcp_rows);
     let step_budget = tasks_budget.saturating_sub(4);
     let max_steps = if tasks_dense {
         step_budget
@@ -452,8 +475,8 @@ pub(in crate::native) fn draw_rail(
                                 fg: Some(color),
                                 bg: Some(p.surface),
                                 bold: true,
-                                reversed: false,
                                 literal_colors: true,
+                                ..Style::plain()
                             }
                         };
                         (g, st, fg.bold())
@@ -584,6 +607,149 @@ pub(in crate::native) fn draw_rail(
                 HitTarget::OverviewChanges,
             );
             cursor_y += 1;
+        }
+        cursor_y += 1;
+    }
+
+    // Connected MCP servers section (opened by clicking the MCP status button).
+    if data.mcp_open && cursor_y + 1 < footer_top {
+        let header_hov = hovered_id == Some(4092);
+        let running = data.mcp.iter().filter(|m| m.running).count();
+        let total = data.mcp.len();
+        let has_issue = data.mcp.iter().any(|m| m.error || m.pending);
+        let counter = format!("{running}/{total}");
+        let mut head = Line::of("MCP ", if header_hov { hover_brand } else { fg.bold() });
+        head.push("▾", if header_hov { hover_brand } else { dim });
+        head.pad_to(
+            inner_w.saturating_sub(counter.width()),
+            if header_hov { hover_bg } else { surf },
+        );
+        head.push(
+            counter,
+            if header_hov {
+                hover_brand
+            } else if has_issue {
+                warn
+            } else if running > 0 {
+                add
+            } else {
+                dim
+            },
+        );
+        put_line(
+            out,
+            usize::from(inner_x),
+            usize::from(cursor_y),
+            &head,
+            inner_w,
+        )?;
+        hits.push(
+            Rect::new(rail.x, cursor_y, rail.w, 1),
+            4092,
+            HitTarget::OverviewToggleMcp,
+        );
+        cursor_y += 1;
+
+        if data.mcp.is_empty() {
+            if cursor_y < footer_top {
+                put_line(
+                    out,
+                    usize::from(inner_x),
+                    usize::from(cursor_y),
+                    &Line::of(
+                        clip(tr!("Нет подключённых MCP", "No connected MCP"), inner_w),
+                        dim,
+                    ),
+                    inner_w,
+                )?;
+                hits.push(
+                    Rect::new(rail.x, cursor_y, rail.w, 1),
+                    4093,
+                    HitTarget::OverviewMcp,
+                );
+                cursor_y += 1;
+            }
+        } else {
+            for (idx, item) in data.mcp.iter().take(8).enumerate() {
+                if cursor_y >= footer_top {
+                    break;
+                }
+                let hit_id = 4093 + idx as u64;
+                let row_hov = hovered_id == Some(hit_id);
+                let (dot, dot_style) = if item.running {
+                    ("● ", if row_hov { hover_brand } else { add })
+                } else if item.pending {
+                    ("◐ ", if row_hov { hover_brand } else { warn })
+                } else if item.error {
+                    ("✕ ", if row_hov { hover_brand } else { warn })
+                } else {
+                    ("○ ", if row_hov { hover_brand } else { dim })
+                };
+                let right_tag = if item.running {
+                    if item.tools > 0 {
+                        let verbose = trf!("{} инстр.", "{} tools", item.tools);
+                        if 2 + item.name.width().min(12) + 1 + verbose.width() <= inner_w {
+                            verbose
+                        } else {
+                            item.tools.to_string()
+                        }
+                    } else {
+                        String::new()
+                    }
+                } else if item.pending {
+                    tr!("согласие", "approve").to_owned()
+                } else if item.error {
+                    tr!("ошибка", "error").to_owned()
+                } else {
+                    tr!("выкл", "off").to_owned()
+                };
+                let right_w = right_tag.width();
+                let name_budget = inner_w
+                    .saturating_sub(2 + if right_w > 0 { right_w + 1 } else { 0 })
+                    .max(4);
+                let mut row = Line::of(dot, dot_style);
+                row.push(
+                    clip(&item.name, name_budget),
+                    if row_hov {
+                        hover_brand
+                    } else if item.running {
+                        fg
+                    } else {
+                        dim
+                    },
+                );
+                if right_w > 0 {
+                    row.pad_to(
+                        inner_w.saturating_sub(right_w),
+                        if row_hov { hover_bg } else { surf },
+                    );
+                    row.push(
+                        right_tag,
+                        if row_hov {
+                            Style::brand().with_bg(render::CHIP_BG)
+                        } else if item.pending || item.error {
+                            warn
+                        } else {
+                            dim
+                        },
+                    );
+                } else if row_hov {
+                    row.pad_to(inner_w, hover_bg);
+                }
+                put_line(
+                    out,
+                    usize::from(inner_x),
+                    usize::from(cursor_y),
+                    &row,
+                    inner_w,
+                )?;
+                hits.push(
+                    Rect::new(rail.x, cursor_y, rail.w, 1),
+                    hit_id,
+                    HitTarget::OverviewMcp,
+                );
+                cursor_y += 1;
+            }
         }
         cursor_y += 1;
     }
@@ -988,5 +1154,55 @@ mod tests {
         let p_huge = plan_rail(24, &huge, WorkspaceFold::Auto);
         assert!(p_huge.workspace_collapsed);
         assert!(p_huge.tasks_overflow);
+    }
+
+    #[test]
+    fn overview_renders_connected_mcp_section_when_open() {
+        let data = OverviewData {
+            project: "demo".into(),
+            mcp: vec![
+                McpOverviewItem {
+                    name: "context-mode".into(),
+                    running: true,
+                    tools: 6,
+                    pending: false,
+                    error: false,
+                },
+                McpOverviewItem {
+                    name: "colab-mcp".into(),
+                    running: true,
+                    tools: 4,
+                    pending: false,
+                    error: false,
+                },
+            ],
+            mcp_open: true,
+            ..Default::default()
+        };
+        let plan = plan_rail(30, &data, WorkspaceFold::Auto);
+        let mut out = Vec::new();
+        let mut hits = HitMap::default();
+        let mut scroll_rows = Vec::new();
+        draw_rail(
+            &mut out,
+            Rect::new(92, 0, 28, 30),
+            &data,
+            plan,
+            Some(12),
+            Some(1200),
+            false,
+            None,
+            &mut hits,
+            0,
+            false,
+            &mut scroll_rows,
+        )
+        .unwrap();
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("MCP"));
+        assert!(rendered.contains("2/2"));
+        assert!(rendered.contains("context-mode"));
+        assert!(rendered.contains("colab-mcp"));
+        assert!(hits.hit(95, 5).is_some());
     }
 }

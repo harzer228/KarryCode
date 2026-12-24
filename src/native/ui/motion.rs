@@ -122,8 +122,8 @@ fn breathing_style_with_depth(
         fg: Some(lerp_color(base, peak, t)),
         bg,
         bold: bold || t > 0.7,
-        reversed: false,
         literal_colors: true,
+        ..Style::plain()
     }
 }
 
@@ -184,10 +184,9 @@ fn shimmer_text_with_depth(
         let color = lerp_color(base, peak, k);
         let style = Style {
             fg: Some(color),
-            bg: None,
             bold: bold_peak && k > 0.65,
-            reversed: false,
             literal_colors: true,
+            ..Style::plain()
         };
         line.push(*g, style);
     }
@@ -222,10 +221,8 @@ fn progress_bar_with_depth(width: usize, phase: u64, p: &Palette, depth: ColorDe
     } else {
         Style {
             fg: Some(p.border),
-            bg: None,
-            bold: false,
-            reversed: false,
             literal_colors: true,
+            ..Style::plain()
         }
     };
     let mut line = Line::new();
@@ -255,10 +252,9 @@ fn progress_bar_with_depth(width: usize, phase: u64, p: &Palette, depth: ColorDe
                 };
                 Style {
                     fg: Some(color),
-                    bg: None,
                     bold: k > 0.78,
-                    reversed: false,
                     literal_colors: true,
+                    ..Style::plain()
                 }
             };
             line.push(glyph, style);

@@ -133,8 +133,8 @@ class Regressions(unittest.TestCase):
         self.send("demo-resource\r", "New provider")
         self.assertIn("demo-resource.openai.azure.com/openai/v1", self.term.display())
         self.send("\x1b", READY_RE)
-        for index, name in [(5, "Exa"), (6, "Tavily")]:
-            self.send("/search\r", "Tavily")
+        for index, name in [(5, "Exa"), (6, "Tavily"), (7, "Keenable")]:
+            self.send("/search\r", "Keenable")
             self.send("\x1b[B" * index + "\r", name + " API key")
             self.send("fixture-search-secret")
             self.assertNotIn("fixture-search-secret", self.term.display())
@@ -273,6 +273,14 @@ class Regressions(unittest.TestCase):
             "fixture": {"command": sys.executable, "args": ["-B", str(server)]}
         }}), encoding="utf-8")
         self.restart()
+        self.wait("MCP: 1/1")
+        # Hide Overview, then click the bottom-left MCP status button to open Overview with connected MCP list
+        self.click("Overview", top=True)
+        self.wait(r"Overview ▸|Обзор ▸")
+        self.click("MCP: 1/1")
+        frame = self.wait(r"● fixture")
+        self.assertRegex(frame, r"MCP ▾\s+1/1")
+        self.click("MCP ▾")
         self.srv.native_round = [("mcp", {"server": "fixture", "tool": "pause", "arguments": {}})] * 2
         self.srv.scripted_replies = ["native_round", "McpDone"]
         self.send("Run MCP fixture\r", "MCP: fixture.pause")
@@ -595,6 +603,231 @@ class Regressions(unittest.TestCase):
         self.assertIn("alpha", self.srv.observed_chats[-1][-1]["content"])
         self.send("\x1b2", "ReadDone")
         self.assertEqual(len(self.srv.requests), 2)
+
+    def test_sessions_timestamps_and_archive(self):
+        self.send("ArchiveMePrompt\r", "Fixture OK response")
+        # /session alias opens Conversations with local DD.MM HH:MM timestamp
+        screen = self.send("/session\r", r"ArchiveMePrompt.*\d{2}\.\d{2} \d{2}:\d{2}")
+        self.assertRegex(screen, r"ArchiveMePrompt.*\d{2}\.\d{2} \d{2}:\d{2}")
+        self.send("\x1b", "ArchiveMePrompt")
+
+        # Archive current chat via /archive
+        self.send("/archive\r", r"Archive current chat|Архивировать текущий чат")
+        self.send("\r", r"archived|перенесён в архив")
+
+        # Archived chat must not appear in /sessions and must not auto-open after restart
+        self.restart()
+        self.assertNotIn("ArchiveMePrompt", self.term.display())
+        screen = self.send("/sessions\r", r"Archive \(1\)|Архив \(1\)")
+        self.assertNotIn("ArchiveMePrompt", screen)
+        self.send("\x1b", READY_RE)
+
+        # Unarchive and reopen from /archive
+        self.send("/archive\r", r"ArchiveMePrompt.*\d{2}\.\d{2} \d{2}:\d{2}")
+        self.send("\x1b[B\r", r"Unarchive and open|Разархивировать и открыть")
+        self.send("\r", "ArchiveMePrompt")
+
+    def test_new_themes_picker(self):
+        self.send("/theme\r", r"Agent theme|Тема агента")
+        # Scroll to Cappuccino (index 6 in Theme::ALL) and apply
+        self.send("\x1b[B" * 6, r"Cappuccino|Капучино")
+        self.send("\r", READY_RE)
+        screen = self.send("/theme\r", r"●\s*(Cappuccino|Капучино)")
+        self.assertRegex(screen, r"●\s*(Cappuccino|Капучино)")
+        self.send("\x1b", READY_RE)
+
+    def test_plugins_import_lists_opencode_mcp(self):
+        opencode_dir = self.workspace / ".opencode"
+        opencode_dir.mkdir(exist_ok=True)
+        (opencode_dir / "opencode.jsonc").write_text(
+            """{
+  // Nested OpenCode MCP servers block with trailing commas
+  "mcp": {
+    "servers": {
+      "colab-mcp": {
+        "command": ["node", "server.mjs"],
+        "timeout": { "startup": 60000 },
+      },
+    },
+  },
+}
+""",
+            encoding="utf-8",
+        )
+        self.send("/plugins\r", r"Import from OpenCode|Импорт из OpenCode")
+        self.send("\x1b[B\r", r"colab-mcp · (OpenCode MCP|MCP OpenCode)")
+        self.send("\r", r"Import MCP server|Импортировать MCP-сервер")
+        self.assertIn("server.mjs", self.term.display())
+        self.send("\x1b", READY_RE)
+
+    def test_update_banner_and_command(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        asset = (
+            "karrycode-9.9-pre.251201-windows-x64.exe"
+            if sys.platform == "win32"
+            else "karrycode-9.9-pre.251201-linux-x64.tar.gz"
+        )
+        sums = "SHA256SUMS-9.9-pre.251201"
+
+        class UpdateHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                port = self.server.server_port
+                payload = json.dumps(
+                    [
+                        {
+                            "tag_name": "v9.9-pre.251201",
+                            "prerelease": True,
+                            "draft": False,
+                            "published_at": "2026-12-25T10:00:00Z",
+                            "body": "Loopback test update release notes.",
+                            "assets": [
+                                {
+                                    "name": asset,
+                                    "browser_download_url": f"http://127.0.0.1:{port}/dl/{asset}",
+                                },
+                                {
+                                    "name": sums,
+                                    "browser_download_url": f"http://127.0.0.1:{port}/dl/{sums}",
+                                },
+                            ],
+                        }
+                    ]
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upd_srv = ThreadingHTTPServer(("127.0.0.1", 0), UpdateHandler)
+        threading.Thread(target=upd_srv.serve_forever, daemon=True).start()
+        self.addCleanup(upd_srv.server_close)
+        self.addCleanup(upd_srv.shutdown)
+
+        self.assertTrue(self.term.exit_cleanly(timeout=10))
+        self.term.close()
+        env = dict(self.env)
+        env.pop("KARRYCODE_NO_UPDATE_CHECK", None)
+        env["KARRYCODE_UPDATE_API"] = f"http://127.0.0.1:{upd_srv.server_port}"
+        self.term = ScenarioTerminal([str(exe)], self.workspace, env, (120, 30))
+        # Start screen shows distinct colored update notice mentioning /update
+        frame = self.wait(r"9\.9-pre\.251201.*\/update")
+        self.assertIn("/update", frame)
+        # Verify the update notice cells use a non-default accent color
+        found_colored = False
+        for row_idx, row in self.term.screen.buffer.items():
+            line_text = "".join(row[c].data for c in range(self.term.cols))
+            pos = line_text.find("9.9-pre.251201")
+            if pos >= 0:
+                fg = row[pos].fg
+                if fg not in ("default", "white", "e1e5eb"):
+                    found_colored = True
+                    break
+        self.assertTrue(found_colored, f"Expected distinct color for start screen update notice\n{frame}")
+
+        # Transition into active chat and verify update notice stays visible in chat footer
+        chat_frame = self.send("HelloUpdateBanner\r", "Fixture OK response")
+        self.assertRegex(chat_frame, r"9\.9-pre\.251201.*\/update|↑\s*/update")
+
+        # Invoke /update and verify release review card + explicit second confirmation
+        review = self.send("/update\r", r"Install KarryCode 9\.9-pre\.251201|Установить KarryCode 9\.9-pre\.251201")
+        self.assertIn("Loopback test update release notes.", review)
+        confirm = self.send(
+            "\r",
+            r"Confirm updating KarryCode to 9\.9-pre\.251201|Точно обновить KarryCode до 9\.9-pre\.251201",
+        )
+        self.assertRegex(confirm, r"Yes, download and install 9\.9-pre\.251201|Да, скачать и установить 9\.9-pre\.251201")
+        # Default selection on step 2 is Cancel -> pressing Enter safely aborts without downloading
+        self.send("\r", r"Update canceled|Обновление отменено")
+
+    def test_long_tab_title_marquee_scrolls(self):
+        prompt = "VeryLongTabTitleEndTail"
+        self.send(prompt + "\r", "Fixture OK response")
+        # Record fixed close-button position on row 0 and wait for the marquee to glide to EndTail
+        first_row = self.term.lines()[0]
+        close_col = first_row.index("×")
+        seen_tail = False
+        seen_positions = {close_col}
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            row0 = self.term.lines()[0]
+            if "×" in row0:
+                seen_positions.add(row0.index("×"))
+            if "EndTail" in row0:
+                seen_tail = True
+                break
+            time.sleep(0.08)
+        self.assertTrue(seen_tail, f"Expected tab title marquee to reveal EndTail on row 0:\n{self.term.lines()[0]!r}")
+        self.assertEqual(len(seen_positions), 1, f"Tab close button shifted during marquee: {seen_positions}")
+
+    def test_markdown_table_callout_and_checklist_render(self):
+        self.srv.scripted_replies = [
+            "| ColA | ColB |\n|---|---:|\n| alpha | 42 |\n\n> [!TIP] Quick check\n> Use *italic* and ~~old~~\n\n- [x] DoneItem\n- [ ] TodoItem"
+        ]
+        frame = self.send("Show rich markdown\r", "TodoItem")
+        self.assertIn("┌", frame)
+        self.assertIn("└", frame)
+        self.assertIn("alpha", frame)
+        self.assertIn("42", frame)
+        self.assertIn("✦", frame)
+        self.assertIn("☑ DoneItem", frame)
+        self.assertIn("☐ TodoItem", frame)
+
+    def test_ai_tab_title_updates_tab_and_persists(self):
+        self.assertTrue(self.term.exit_cleanly(timeout=10))
+        self.term.close()
+        env = dict(self.env)
+        env["KARRYCODE_NO_AUTO_TITLE"] = "0"
+        self.srv.scripted_title = "HTML Landing"
+        self.srv.scripted_replies = ["Page built."]
+        self.term = ScenarioTerminal([str(exe)], self.workspace, env, (120, 30))
+        self.wait(READY_RE)
+        self.send("Please create a single page HTML website with clean styling\r", "Page built.")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and "HTML Landing" not in self.term.lines()[0]:
+            time.sleep(0.08)
+        self.assertIn("HTML Landing", self.term.lines()[0])
+        # Persists across restart
+        self.assertTrue(self.term.exit_cleanly(timeout=10))
+        self.term.close()
+        self.term = ScenarioTerminal([str(exe)], self.workspace, env, (120, 30))
+        self.wait(READY_RE)
+        self.assertIn("HTML Landing", self.term.lines()[0])
+
+    def test_reasoning_renders_when_present_and_omits_for_plain_models(self):
+        # 1. Reasoning model (e.g. DeepSeek reasoning_content) -> Details + Alt+R reveals reasoning
+        self.srv.scripted_reasoning = ["Checked grid columns carefully.\nVerified layout width."]
+        self.srv.scripted_replies = ["Reasoning reply done."]
+        frame = self.send("Explain layout\r", "Reasoning reply done.")
+        self.assertRegex(frame, r"Details|Подробности")
+        self.assertNotIn("Checked grid columns carefully.", frame)
+        # Toggle reasoning via Alt+R (or click Details then Reasoning)
+        self.click("Details" if "Details" in frame else "Подробности")
+        expanded = self.wait(r"Reasoning|Рассуждения")
+        self.click("Reasoning" if "Reasoning" in expanded else "Рассуждения")
+        shown = self.wait("Checked grid columns carefully.")
+        self.assertIn("Verified layout width.", shown)
+
+        # 2. Non-reasoning model (ChatGPT / plain Gemini) -> no new Details/Reasoning block
+        self.new()
+        self.srv.scripted_replies = ["Plain non-reasoning reply."]
+        plain = self.send("Simple question\r", "Plain non-reasoning reply.")
+        self.assertNotRegex(plain, r"Reasoning|Рассуждения")
+
+    def test_multiline_paste_burst_does_not_auto_submit(self):
+        before = len(self.srv.requests)
+        self.term.write("first pasted line\rsecond pasted line")
+        time.sleep(0.35)
+        frame = self.term.display()
+        self.assertEqual(len(self.srv.requests), before, f"Multiline paste auto-submitted!\n{frame}")
+        self.assertIn("first pasted line", frame)
+        self.assertIn("second pasted line", frame)
 
 
 if __name__ == "__main__":

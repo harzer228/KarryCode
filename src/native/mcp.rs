@@ -88,6 +88,7 @@ pub struct ServerConfig {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+    pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub enabled: bool,
     pub startup_timeout: u64,
@@ -102,6 +103,7 @@ pub struct Candidate {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
+    pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub enabled: bool,
     pub startup_timeout: u64,
@@ -333,7 +335,7 @@ impl Hub {
     }
 
     /// Servers found in the other CLIs that KarryCode does not know yet.
-    pub fn candidates(&self) -> Vec<Candidate> {
+    pub fn candidates(&self, workspace: &Path) -> Vec<Candidate> {
         let configured: Vec<String> = self
             .configs
             .iter()
@@ -341,7 +343,7 @@ impl Hub {
             .map(|config| config.name.to_lowercase())
             .collect();
         let mut candidates: Vec<Candidate> = Vec::new();
-        for candidate in import_candidates() {
+        for candidate in import_candidates(Some(workspace)) {
             if configured.contains(&candidate.name.to_lowercase()) {
                 continue;
             }
@@ -354,6 +356,25 @@ impl Hub {
             candidates.push(candidate);
         }
         candidates
+    }
+
+    /// MCP servers declared in OpenCode configs along with whether KarryCode already configures them.
+    pub(in crate::native) fn opencode_import_candidates(
+        &self,
+        workspace: &Path,
+    ) -> Vec<(Candidate, bool)> {
+        let configured: Vec<String> = self
+            .configs
+            .iter()
+            .map(|config| config.name.to_lowercase())
+            .collect();
+        opencode_candidates(Some(workspace))
+            .into_iter()
+            .map(|candidate| {
+                let connected = configured.contains(&candidate.name.to_lowercase());
+                (candidate, connected)
+            })
+            .collect()
     }
 
     /// Writes chosen servers to the user config and restarts the hub.
@@ -377,17 +398,18 @@ impl Hub {
             if servers.contains_key(&candidate.name) {
                 continue;
             }
-            servers.insert(
-                candidate.name.clone(),
-                json!({
-                    "command": candidate.command,
-                    "args": candidate.args,
-                    "env": candidate.env,
-                    "enabled": candidate.enabled,
-                    "startup_timeout_sec": candidate.startup_timeout,
-                    "tool_timeout_sec": candidate.tool_timeout,
-                }),
-            );
+            let mut entry = json!({
+                "command": candidate.command,
+                "args": candidate.args,
+                "env": candidate.env,
+                "enabled": candidate.enabled,
+                "startup_timeout_sec": candidate.startup_timeout,
+                "tool_timeout_sec": candidate.tool_timeout,
+            });
+            if let Some(cwd) = &candidate.cwd {
+                entry["cwd"] = json!(cwd);
+            }
+            servers.insert(candidate.name.clone(), entry);
             added += 1;
         }
         if added > 0 {
@@ -403,34 +425,70 @@ impl Hub {
     }
 }
 
+fn redacted_args(args: &[String]) -> Vec<&str> {
+    let mut hide_next = false;
+    args.iter()
+        .map(|arg| {
+            let flag = arg.trim_start_matches('-');
+            let secret_option = arg.starts_with('-')
+                && is_secret(flag.split_once('=').map_or(flag, |(key, _)| key));
+            let hidden = std::mem::replace(&mut hide_next, secret_option && !arg.contains('='));
+            if hidden || arg.contains("://") || secret_option && arg.contains('=') {
+                tr!("<скрыто>", "<hidden>")
+            } else {
+                arg.as_str()
+            }
+        })
+        .collect()
+}
+
+impl Candidate {
+    pub(in crate::native) fn import_preview(&self) -> String {
+        let command = json!(self.command);
+        let args = json!(redacted_args(&self.args));
+        let env = json!(self.env.keys().collect::<Vec<_>>());
+        let cwd_line = self
+            .cwd
+            .as_deref()
+            .map(|cwd| {
+                trf!(
+                    "\nРабочая папка: {}",
+                    "\nWorking directory: {}",
+                    crate::folders::display(Path::new(cwd))
+                )
+            })
+            .unwrap_or_default();
+        trf!(
+            "Источник: {}\nКоманда: {command}\nАргументы: {args}{cwd_line}\nПеременные окружения (только имена): {env}",
+            "Source: {}\nCommand: {command}\nArguments: {args}{cwd_line}\nEnvironment variables (names only): {env}",
+            self.source
+        )
+    }
+}
+
 impl ServerConfig {
     pub fn approval_preview(&self) -> String {
-        let mut hide_next = false;
-        let args: Vec<_> = self
-            .args
-            .iter()
-            .map(|arg| {
-                let flag = arg.trim_start_matches('-');
-                let secret_option = arg.starts_with('-')
-                    && is_secret(flag.split_once('=').map_or(flag, |(key, _)| key));
-                let hidden = std::mem::replace(&mut hide_next, secret_option && !arg.contains('='));
-                if hidden || arg.contains("://") || secret_option && arg.contains('=') {
-                    tr!("<скрыто>", "<hidden>")
-                } else {
-                    arg.as_str()
-                }
-            })
-            .collect();
+        let args = json!(redacted_args(&self.args));
         let path = self
             .project_path
             .as_deref()
             .map_or_else(String::new, crate::folders::display);
         let command = json!(self.command);
-        let args = json!(args);
         let env = json!(self.env.keys().collect::<Vec<_>>());
+        let cwd_line = self
+            .cwd
+            .as_deref()
+            .map(|cwd| {
+                trf!(
+                    "\nРабочая папка: {}",
+                    "\nWorking directory: {}",
+                    crate::folders::display(Path::new(cwd))
+                )
+            })
+            .unwrap_or_default();
         trf!(
-            "Процесс запустится с твоими правами на текущий сеанс.\nФайл: {path}\nКоманда: {command}\nАргументы: {args}\nПеременные окружения (только имена): {env}",
-            "The process will run with your permissions for this session.\nFile: {path}\nCommand: {command}\nArguments: {args}\nEnvironment variables (names only): {env}"
+            "Процесс запустится с твоими правами на текущий сеанс.\nФайл: {path}\nКоманда: {command}\nАргументы: {args}{cwd_line}\nПеременные окружения (только имена): {env}",
+            "The process will run with your permissions for this session.\nFile: {path}\nCommand: {command}\nArguments: {args}{cwd_line}\nEnvironment variables (names only): {env}"
         )
     }
 }
@@ -610,6 +668,12 @@ fn parse_config_document(document: &Value, source: &str) -> Result<Vec<ServerCon
             name: name.clone(),
             command: command.to_owned(),
             args: string_array(&item["args"]),
+            cwd: item
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             env: string_map(item.get("env").or_else(|| item.get("environment"))),
             enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
             startup_timeout: seconds(item.get("startup_timeout_sec"), DEFAULT_STARTUP, 1, 120),
@@ -696,13 +760,13 @@ fn write_private_json(path: &Path, document: &Value) -> Result<()> {
 
 // ───────────────────────── import from other CLIs ─────────────────────────
 
-fn import_candidates() -> Vec<Candidate> {
+fn import_candidates(workspace: Option<&Path>) -> Vec<Candidate> {
     let mut candidates = Vec::new();
     if let Some(candidate) = claude_candidates() {
         candidates.extend(candidate);
     }
     candidates.extend(codex_candidates());
-    candidates.extend(opencode_candidates());
+    candidates.extend(opencode_candidates(workspace));
     candidates
 }
 
@@ -743,6 +807,12 @@ fn candidate(source: &str, name: &str, item: &Value) -> Option<Candidate> {
         name: name.to_owned(),
         command: command.to_owned(),
         args: string_array(&item["args"]),
+        cwd: item
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         env: string_map(item.get("env").or_else(|| item.get("environment"))),
         enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
         startup_timeout: DEFAULT_STARTUP,
@@ -764,46 +834,170 @@ fn codex_candidates() -> Vec<Candidate> {
         .collect()
 }
 
-fn opencode_candidates() -> Vec<Candidate> {
-    let path = crate::platform::home().join(".config/opencode/opencode.jsonc");
-    let Ok(text) = fs::read_to_string(path) else {
-        return Vec::new();
+fn opencode_config_dirs(workspace: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            dirs.push(p.join("opencode"));
+        }
+    }
+    let home = crate::platform::home();
+    for candidate in [home.join(".config/opencode"), home.join(".opencode")] {
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    if let Some(ws) = workspace {
+        for candidate in [ws.to_path_buf(), ws.join(".opencode")] {
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
+    dirs
+}
+
+fn opencode_candidates(workspace: Option<&Path>) -> Vec<Candidate> {
+    let mut found = Vec::new();
+    for dir in opencode_config_dirs(workspace) {
+        for name in ["opencode.json", "opencode.jsonc"] {
+            let path = dir.join(name);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || crate::safe_files::is_link(&meta) || meta.len() > 1024 * 1024 {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            for candidate in parse_opencode_mcp(&text) {
+                if !found
+                    .iter()
+                    .any(|existing: &Candidate| existing.name.eq_ignore_ascii_case(&candidate.name))
+                {
+                    found.push(candidate);
+                }
+            }
+        }
+    }
+    found
+}
+
+fn opencode_timeout_secs(value: Option<&Value>, default: u64, min: u64, max: u64) -> u64 {
+    let Some(number) = value.and_then(Value::as_f64) else {
+        return default;
     };
-    let text = strip_jsonc(&text);
+    let secs = if number >= 1000.0 {
+        (number / 1000.0).round() as u64
+    } else {
+        number.round().max(0.0) as u64
+    };
+    secs.clamp(min, max)
+}
+
+fn parse_opencode_mcp_entry(name: &str, item: &Value) -> Option<Candidate> {
+    if item.get("type").and_then(Value::as_str) == Some("remote") || item.get("url").is_some() {
+        return None;
+    }
+    let (program, mut args) = if let Some(array) = item.get("command").and_then(Value::as_array) {
+        let mut parts = array.iter();
+        let program = parts.next()?.as_str()?.trim();
+        if program.is_empty() {
+            return None;
+        }
+        let mut args: Vec<String> = parts.filter_map(Value::as_str).map(str::to_owned).collect();
+        args.extend(string_array(&item["args"]));
+        (program.to_owned(), args)
+    } else {
+        let program = item.get("command")?.as_str()?.trim();
+        if program.is_empty() {
+            return None;
+        }
+        (program.to_owned(), string_array(&item["args"]))
+    };
+    args.retain(|arg| !arg.is_empty());
+    let cwd = item
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let timeout_obj = item.get("timeout").and_then(Value::as_object);
+    let startup_timeout = if item.get("startup_timeout_sec").is_some() {
+        seconds(item.get("startup_timeout_sec"), DEFAULT_STARTUP, 1, 120)
+    } else if let Some(obj) = timeout_obj {
+        opencode_timeout_secs(obj.get("startup"), DEFAULT_STARTUP, 1, 120)
+    } else {
+        opencode_timeout_secs(item.get("timeout"), DEFAULT_STARTUP, 1, 120)
+    };
+    let tool_timeout = if item.get("tool_timeout_sec").is_some() {
+        seconds(item.get("tool_timeout_sec"), DEFAULT_TOOL_TIMEOUT, 1, 600)
+    } else if let Some(obj) = timeout_obj {
+        opencode_timeout_secs(
+            obj.get("tool").or_else(|| obj.get("request")),
+            DEFAULT_TOOL_TIMEOUT,
+            1,
+            600,
+        )
+    } else {
+        DEFAULT_TOOL_TIMEOUT
+    };
+    Some(Candidate {
+        source: "OpenCode".to_owned(),
+        name: name.to_owned(),
+        command: program,
+        args,
+        cwd,
+        env: string_map(item.get("environment").or_else(|| item.get("env"))),
+        enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+        startup_timeout,
+        tool_timeout,
+    })
+}
+
+fn collect_opencode_mcp_entries(
+    map: &serde_json::Map<String, Value>,
+    out: &mut Vec<Candidate>,
+    depth: u8,
+) {
+    if depth > 3 {
+        return;
+    }
+    for (name, item) in map {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        if matches!(name.as_str(), "servers" | "mcpServers")
+            && obj.get("command").is_none()
+            && obj.get("url").is_none()
+        {
+            collect_opencode_mcp_entries(obj, out, depth + 1);
+            continue;
+        }
+        if let Some(candidate) = parse_opencode_mcp_entry(name, item)
+            && !out
+                .iter()
+                .any(|existing| existing.name.eq_ignore_ascii_case(&candidate.name))
+        {
+            out.push(candidate);
+        }
+    }
+}
+
+fn parse_opencode_mcp(text: &str) -> Vec<Candidate> {
+    let text = strip_jsonc(text);
     let Ok(document) = serde_json::from_str::<Value>(&text) else {
         return Vec::new();
     };
-    let Some(map) = document.get("mcp").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    map.iter()
-        .filter_map(|(name, item)| {
-            if item.get("type").and_then(Value::as_str) == Some("remote")
-                || item.get("url").is_some()
-            {
-                return None;
-            }
-            let mut command = item.get("command")?.as_array()?.iter();
-            let program = command.next()?.as_str()?.trim();
-            if program.is_empty() {
-                return None;
-            }
-            let args = command
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
-            Some(Candidate {
-                source: "OpenCode".to_owned(),
-                name: name.clone(),
-                command: program.to_owned(),
-                args,
-                env: string_map(item.get("environment").or_else(|| item.get("env"))),
-                enabled: item.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-                startup_timeout: DEFAULT_STARTUP,
-                tool_timeout: DEFAULT_TOOL_TIMEOUT,
-            })
-        })
-        .collect()
+    let mut out = Vec::new();
+    for key in ["mcp", "mcpServers"] {
+        if let Some(map) = document.get(key).and_then(Value::as_object) {
+            collect_opencode_mcp_entries(map, &mut out, 0);
+        }
+    }
+    out
 }
 
 /// A small TOML subset for Codex `[mcp_servers.*]` tables. It is only used for
@@ -837,6 +1031,7 @@ fn parse_codex_mcp(text: &str) -> Vec<Candidate> {
             name,
             command: String::new(),
             args: Vec::new(),
+            cwd: None,
             env: BTreeMap::new(),
             enabled: true,
             startup_timeout: DEFAULT_STARTUP,
@@ -1049,7 +1244,48 @@ fn strip_jsonc(text: &str) -> String {
             _ => result.push(character),
         }
     }
-    result
+    strip_trailing_commas(&result)
+}
+
+/// Removes JSONC trailing commas before `]` or `}` outside string literals.
+fn strip_trailing_commas(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut idx = 0;
+    while idx < bytes.len() {
+        let ch = text[idx..].chars().next().unwrap();
+        let next_idx = idx + ch.len_utf8();
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            idx = next_idx;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            idx = next_idx;
+            continue;
+        }
+        if ch == ',' {
+            let rest = text[next_idx..].trim_start();
+            if rest.starts_with('}') || rest.starts_with(']') {
+                idx = next_idx;
+                continue;
+            }
+        }
+        out.push(ch);
+        idx = next_idx;
+    }
+    out
 }
 
 // ───────────────────────────── stdio client ─────────────────────────────
@@ -1067,11 +1303,17 @@ struct Client {
 impl Client {
     fn start(config: &ServerConfig, directory: &Path) -> Result<Self> {
         let (program, prefix) = resolve_program(&config.command);
+        let workdir = config
+            .cwd
+            .as_deref()
+            .map(Path::new)
+            .filter(|path| path.is_dir())
+            .unwrap_or(directory);
         let mut command = Command::new(program);
         command
             .args(prefix)
             .args(&config.args)
-            .current_dir(directory)
+            .current_dir(workdir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1668,6 +1910,67 @@ args = ['C:\Program Files\a b\x.exe', "two"]
         assert!(!text.contains("abc"));
         assert!(!text.contains("\"x\""));
         assert!(text.contains("<скрыто>"));
+    }
+
+    #[test]
+    fn opencode_mcp_parses_nested_servers_cwd_and_startup_timeout() {
+        let text = r#"{
+  // OpenCode config with plugins + nested MCP servers + trailing commas
+  "plugins": ["context-mode"],
+  "mcp": {
+    "remote-demo": {
+      "type": "remote",
+      "url": "https://example.org/mcp",
+    },
+    "flat-stdio": {
+      "command": "node",
+      "args": ["flat.mjs", "--stdio"],
+      "enabled": true,
+    },
+    "servers": {
+      "colab-mcp": {
+        "command": ["node", "server.mjs", "--flag"],
+        "cwd": "C:\\Tools\\colab",
+        "timeout": { "startup": 60000, "tool": 180000 },
+        "environment": { "LOG_LEVEL": "info" },
+      },
+    },
+  },
+}"#;
+        let servers = parse_opencode_mcp(text);
+        assert_eq!(servers.len(), 2);
+        let flat = servers
+            .iter()
+            .find(|s| s.name == "flat-stdio")
+            .expect("flat-stdio");
+        assert_eq!(flat.command, "node");
+        assert_eq!(flat.args, vec!["flat.mjs", "--stdio"]);
+        assert_eq!(flat.cwd, None);
+
+        let colab = servers
+            .iter()
+            .find(|s| s.name == "colab-mcp")
+            .expect("colab-mcp");
+        assert_eq!(colab.command, "node");
+        assert_eq!(colab.args, vec!["server.mjs", "--flag"]);
+        assert_eq!(colab.cwd.as_deref(), Some(r"C:\Tools\colab"));
+        assert_eq!(colab.startup_timeout, 60);
+        assert_eq!(colab.tool_timeout, 180);
+        assert_eq!(colab.env.get("LOG_LEVEL").map(String::as_str), Some("info"));
+    }
+
+    #[test]
+    fn config_document_preserves_cwd() {
+        let document = json!({"servers": {
+            "demo": {
+                "command": "node",
+                "args": ["index.js"],
+                "cwd": "/tmp/demo-mcp"
+            }
+        }});
+        let configs = parse_config_document(&document, "test").expect("configs");
+        assert_eq!(configs.len(), 1);
+        assert_eq!(configs[0].cwd.as_deref(), Some("/tmp/demo-mcp"));
     }
 }
 

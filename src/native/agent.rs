@@ -36,10 +36,15 @@ pub(super) struct Agent<'a> {
     pub(super) writes: writes::Writes,
     pub(super) pending_cd: Option<PathBuf>,
     pub(super) pending_new_tab_cd: Option<PathBuf>,
+    pub(super) pending_tab_cmd: Option<tabs::TabCommand>,
     pub(super) index: usize,
     pub(super) session_id: u128,
+    pub(super) title: Option<String>,
     pub(super) tabs: tabs::Tabs,
     pub(super) tab_states: std::collections::HashMap<u128, tabs::TabState>,
+    title_tx: std::sync::mpsc::Sender<(u128, Option<String>)>,
+    title_rx: std::sync::mpsc::Receiver<(u128, Option<String>)>,
+    pub(super) pending_titles: std::collections::HashSet<u128>,
     pub(super) close_after_turn: bool,
     pub(super) bundle: PathBuf,
     pub(super) directory: PathBuf,
@@ -93,6 +98,7 @@ impl<'a> Agent<'a> {
         launch: Launch,
     ) -> Result<Self> {
         crate::platform::require_standard_user()?;
+        update::cleanup_old_binary();
         let recovery = launch.recovery();
         let (mut state, recovery_warning) = load_start_state(profile.work.path(), recovery)?;
         let safe_ui = launch != Launch::Normal;
@@ -170,20 +176,29 @@ impl<'a> Agent<'a> {
             profile.save()?;
         }
         let (project, portable) = project_location(&bundle, directory);
-        let index = state
-            .sessions
-            .iter()
-            .rposition(|session| session.project == project && session.portable == portable);
+        let index = state.sessions.iter().rposition(|session| {
+            session.project == project && session.portable == portable && !session.archived
+        });
         let index = match index {
-            Some(idx) => idx,
+            Some(idx) => {
+                if state.sessions[idx].messages.is_empty()
+                    && state.sessions[idx].last_timestamp().is_none()
+                {
+                    state.sessions[idx].touch(now_unix_secs());
+                }
+                idx
+            }
             None => {
                 let id = tabs::fresh_id()?;
+                let now = now_unix_secs();
                 state.sessions.push(Session {
                     id: Some(tabs::format_id(id)),
                     project,
                     portable,
                     messages: vec![],
                     mode: DialogMode::Agent,
+                    created_at: (now > 0).then_some(now),
+                    updated_at: (now > 0).then_some(now),
                     ..Default::default()
                 });
                 state.sessions.len() - 1
@@ -227,6 +242,7 @@ impl<'a> Agent<'a> {
         }
         let diagnose = false;
         let saved = (!temporary).then(|| &state.sessions[index]);
+        let title = saved.and_then(|session| session.title.clone());
         let plan = saved.map_or_else(work_plan::WorkPlan::default, |session| session.plan.clone());
         let proposed_plan = saved.and_then(|session| session.proposal.clone());
         let planning = proposed_plan.is_some();
@@ -234,7 +250,9 @@ impl<'a> Agent<'a> {
         let efforts =
             saved.map_or_else(effort::Efforts::default, |session| session.efforts.clone());
         screen.set_planning(planning);
-        let results = project_tools::Results::default();
+        let results = saved.map_or_else(project_tools::Results::default, |session| {
+            project_tools::Results::from_persisted(&session.results)
+        });
         let creator = extensions::Creator::default();
         let authoring = false;
         let registry = if recovery {
@@ -307,10 +325,18 @@ impl<'a> Agent<'a> {
                 error,
             );
         }
+        if !recovery
+            && !safe_ui
+            && !screen.is_headless()
+            && let Some(rx) = update::spawn_background_check(profile.work.path().to_path_buf())
+        {
+            screen.attach_update_check(rx);
+        }
         let last_config_error = None;
         let last_project_warning = None;
         let mut rt = runtime::Runtime::default();
         rt.set_active_session(session_id);
+        let (title_tx, title_rx) = std::sync::mpsc::channel();
 
         Ok(Self {
             recovery,
@@ -321,6 +347,7 @@ impl<'a> Agent<'a> {
             writes,
             pending_cd: None,
             pending_new_tab_cd: None,
+            pending_tab_cmd: None,
             browser,
             browser_enabled,
             bundle,
@@ -332,8 +359,12 @@ impl<'a> Agent<'a> {
             images,
             index,
             session_id,
+            title,
             tabs: tabs_state,
             tab_states,
+            title_tx,
+            title_rx,
+            pending_titles: std::collections::HashSet::new(),
             close_after_turn: false,
             last_check,
             last_config_error,
@@ -546,6 +577,7 @@ impl<'a> Agent<'a> {
                 }
             };
             self.screen.sync_overview(&self.plan, directory);
+            self.screen.set_overview_mcp(self.hub.statuses());
             self.screen.set_start_info(ui::StartInfo {
                 plugins: if self.recovery {
                     Vec::new()
@@ -555,7 +587,9 @@ impl<'a> Agent<'a> {
                 mcp_count: self.hub.statuses().iter().filter(|s| s.running).count(),
                 skills_count: self.skills.skills.len(),
             });
-            self.screen.set_background_active(!self.bg_turns.is_empty());
+            self.screen.set_background_active(
+                !self.bg_turns.is_empty() || !self.pending_titles.is_empty(),
+            );
             self.sync_tab_bar();
             let input_opt = loop {
                 let input = self
@@ -570,7 +604,9 @@ impl<'a> Agent<'a> {
                 } else {
                     self.screen.resume_bg_poll = true;
                 }
-                self.screen.set_background_active(!self.bg_turns.is_empty());
+                self.screen.set_background_active(
+                    !self.bg_turns.is_empty() || !self.pending_titles.is_empty(),
+                );
             };
             self.flush_default_permission()?;
             let Some(mut input) = input_opt else {
@@ -872,6 +908,7 @@ impl<'a> Agent<'a> {
             self.sync_tab_bar();
             self.screen.begin_turn(submitted_at);
             self.screen.set_turn_model(&turn_provider.model);
+            self.maybe_spawn_tab_title(&turn_resolved.provider);
 
             let outcome = self.run_turn(&turn_resolved, turn_mode, &label)?;
             self.handle_turn_outcome(turn_mode, &turn_provider, outcome)?;
@@ -917,7 +954,10 @@ impl<'a> Agent<'a> {
                 }
                 self.finish_turn(turn_mode, turn_provider, settings_changed)?;
                 if std::mem::take(&mut self.close_after_turn) {
+                    self.pending_tab_cmd = None;
                     self.handle_tab_command(tabs::TabCommand::CloseActive)?;
+                } else if let Some(tab_cmd) = self.pending_tab_cmd.take() {
+                    self.handle_tab_command(tab_cmd)?;
                 } else if let Some(next_dir) = self.pending_cd.take() {
                     self.apply_directory_change(next_dir)?;
                 } else if let Some(next_dir) = self.pending_new_tab_cd.take() {
@@ -928,12 +968,93 @@ impl<'a> Agent<'a> {
         Ok(())
     }
 
+    fn maybe_spawn_tab_title(&mut self, provider: &Provider) {
+        if self.title.is_some()
+            || self.pending_titles.contains(&self.session_id)
+            || self.recovery
+            || self.screen.is_headless()
+        {
+            return;
+        }
+        if std::env::var_os("KARRYCODE_NO_AUTO_TITLE").is_some_and(|v| !v.is_empty() && v != "0") {
+            return;
+        }
+        let Some(prompt) = self
+            .history
+            .iter()
+            .rev()
+            .find(|msg| {
+                msg.role == "user" && !msg.summary && !msg.content.starts_with("Tool result")
+            })
+            .and_then(tabs::prompt_text_for_title)
+            .filter(|text| !text.is_empty() && !prompts::greeting_only(text))
+        else {
+            return;
+        };
+        let sid = self.session_id;
+        self.pending_titles.insert(sid);
+        let provider = provider.clone();
+        let tx = self.title_tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("karrycode-tab-title".into())
+            .spawn(move || {
+                let result = super::provider::http::generate_tab_title(&provider, &prompt).ok();
+                let _ = tx.send((sid, result));
+            });
+    }
+
+    fn poll_title_updates(&mut self) -> Result<bool> {
+        let mut changed = false;
+        let mut save_needed = false;
+        while let Ok((sid, maybe_title)) = self.title_rx.try_recv() {
+            self.pending_titles.remove(&sid);
+            let Some(new_title) = maybe_title else {
+                continue;
+            };
+            if sid == self.session_id {
+                if self.title.is_none() && !self.history.is_empty() {
+                    self.title = Some(new_title.clone());
+                    changed = true;
+                    if !self.temporary && !self.recovery {
+                        let idx = self.sync_session_index();
+                        self.state.sessions[idx].title = Some(new_title);
+                        save_needed = true;
+                    }
+                }
+            } else if let Some(tab) = self.tab_states.get_mut(&sid) {
+                if tab.title.is_none() && !tab.history.is_empty() {
+                    tab.title = Some(new_title.clone());
+                    changed = true;
+                    if !tab.temporary
+                        && !self.recovery
+                        && let Some(idx) = self.find_session_index(sid)
+                    {
+                        self.state.sessions[idx].title = Some(new_title);
+                        save_needed = true;
+                    }
+                }
+            } else if !self.recovery
+                && let Some(idx) = self.find_session_index(sid)
+                && self.state.sessions[idx].title.is_none()
+                && !self.state.sessions[idx].messages.is_empty()
+            {
+                self.state.sessions[idx].title = Some(new_title);
+                save_needed = true;
+            }
+        }
+        if save_needed && !self.recovery {
+            save(self.profile.work.path(), &self.state)?;
+            self.profile.save_background()?;
+        }
+        Ok(changed)
+    }
+
     pub(super) fn poll_background_turns(&mut self) -> Result<bool> {
+        let mut changed = self.poll_title_updates()?;
         if self.bg_turns.is_empty() {
-            return Ok(false);
+            return Ok(changed);
         }
         let ids: Vec<u128> = self.bg_turns.keys().copied().collect();
-        let mut changed = false;
         let mut finished: Vec<u128> = Vec::new();
         for sid in ids {
             // The foreground owns this tab's history as soon as it is activated.
@@ -1081,8 +1202,17 @@ impl<'a> Agent<'a> {
             return false;
         }
         let (project, portable) = project_location(&self.bundle, &tab.directory);
+        let existing_idx = self.find_session_index(sid);
+        let now = now_unix_secs();
+        let (created_at, archived, archived_at) = existing_idx
+            .map(|idx| {
+                let prev = &self.state.sessions[idx];
+                (prev.created_at, prev.archived, prev.archived_at)
+            })
+            .unwrap_or((None, false, None));
         let session = Session {
             id: Some(tabs::format_id(sid)),
+            title: tab.title.clone(),
             project,
             portable,
             messages: tab.history.clone(),
@@ -1091,8 +1221,13 @@ impl<'a> Agent<'a> {
             model: tab.choice.clone(),
             efforts: tab.efforts.clone(),
             proposal: tab.proposed_plan.clone(),
+            created_at: created_at.or((now > 0).then_some(now)),
+            updated_at: (now > 0).then_some(now),
+            archived,
+            archived_at,
+            results: tab.results.to_persisted(),
         };
-        if let Some(idx) = self.find_session_index(sid) {
+        if let Some(idx) = existing_idx {
             self.state.sessions[idx] = session;
         } else {
             self.state.sessions.push(session);
@@ -1113,12 +1248,15 @@ impl<'a> Agent<'a> {
             return idx;
         }
         let (project, portable) = project_location(&self.bundle, &self.directory);
+        let now = now_unix_secs();
         self.state.sessions.push(Session {
             id: Some(tabs::format_id(self.session_id)),
             project,
             portable,
             messages: Vec::new(),
             mode: self.screen.dialog_mode(),
+            created_at: (now > 0).then_some(now),
+            updated_at: (now > 0).then_some(now),
             ..Default::default()
         });
         self.index = self.state.sessions.len() - 1;
@@ -1137,7 +1275,7 @@ impl<'a> Agent<'a> {
                     let title = if self.temporary && self.history.is_empty() {
                         tr!("Временный чат", "Temporary").to_owned()
                     } else {
-                        tabs::session_title(&self.history)
+                        tabs::resolved_title(self.title.as_deref(), &self.history)
                     };
                     tabs::TabBarItem {
                         title,
@@ -1153,7 +1291,7 @@ impl<'a> Agent<'a> {
                     let title = if st.temporary && st.history.is_empty() {
                         tr!("Временный чат", "Temporary").to_owned()
                     } else {
-                        tabs::session_title(&st.history)
+                        tabs::resolved_title(st.title.as_deref(), &st.history)
                     };
                     tabs::TabBarItem {
                         title,
@@ -1197,6 +1335,7 @@ impl<'a> Agent<'a> {
             #[cfg(windows)]
             desktop_access: std::mem::take(&mut self.desktop_access),
             session_id: self.session_id,
+            title: self.title.take(),
             history: std::mem::take(&mut self.history),
             directory: self.directory.clone(),
             plan: std::mem::take(&mut self.plan),
@@ -1254,6 +1393,7 @@ impl<'a> Agent<'a> {
         }
         self.plugins = next.plugins;
         self.session_id = next.session_id;
+        self.title = next.title;
         self.history = next.history;
         self.directory = next.directory;
         self.plan = next.plan;
@@ -1614,12 +1754,15 @@ impl<'a> Agent<'a> {
         }
         if !self.temporary {
             let idx = self.sync_session_index();
+            self.state.sessions[idx].title = self.title.clone();
             self.state.sessions[idx].messages = self.history.clone();
             self.state.sessions[idx].mode = self.screen.dialog_mode();
             self.state.sessions[idx].plan = self.plan.clone();
             self.state.sessions[idx].model = self.choice.clone();
             self.state.sessions[idx].efforts = self.efforts.clone();
             self.state.sessions[idx].proposal = self.proposed_plan.clone();
+            self.state.sessions[idx].results = self.results.to_persisted();
+            self.state.sessions[idx].touch(now_unix_secs());
             save(self.profile.work.path(), &self.state)?;
             self.profile.save_background()?;
         } else if settings_changed && !self.recovery {

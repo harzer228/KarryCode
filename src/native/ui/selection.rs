@@ -82,6 +82,10 @@ impl Selection {
         self.width
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.end
+    }
+
     pub fn extend(&mut self, viewport: &Viewport, mouse: MouseEvent) {
         if self.dragging {
             self.end = viewport.point(mouse);

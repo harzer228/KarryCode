@@ -13,6 +13,13 @@ pub(in crate::native) enum Theme {
     ClaudeInspired,
     Midnight,
     HighContrast,
+    CatppuccinMocha,
+    Cappuccino,
+    Everforest,
+    TokyoNight,
+    Dracula,
+    Gruvbox,
+    Nord,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,12 +178,19 @@ struct SavedTheme {
 }
 
 impl Theme {
-    pub(in crate::native) const ALL: [Self; 5] = [
+    pub(in crate::native) const ALL: [Self; 12] = [
         Self::Neutral,
         Self::Sage,
         Self::ClaudeInspired,
         Self::Midnight,
         Self::HighContrast,
+        Self::CatppuccinMocha,
+        Self::Cappuccino,
+        Self::Everforest,
+        Self::TokyoNight,
+        Self::Dracula,
+        Self::Gruvbox,
+        Self::Nord,
     ];
 
     pub(in crate::native) fn label(self) -> &'static str {
@@ -186,6 +200,13 @@ impl Theme {
             Self::ClaudeInspired => tr!("В стиле Claude Code", "Claude Code Inspired"),
             Self::Midnight => "Midnight",
             Self::HighContrast => tr!("Высокий контраст", "High Contrast"),
+            Self::CatppuccinMocha => "Catppuccin Mocha",
+            Self::Cappuccino => tr!("Капучино", "Cappuccino"),
+            Self::Everforest => "Everforest",
+            Self::TokyoNight => "Tokyo Night",
+            Self::Dracula => "Dracula",
+            Self::Gruvbox => "Gruvbox",
+            Self::Nord => "Nord",
         }
     }
 
@@ -280,6 +301,132 @@ impl Theme {
                 warn: rgb(0xFFE191),
                 add: rgb(0x80FF9E),
                 del: rgb(0xFF8FB8),
+            },
+            Self::CatppuccinMocha => Palette {
+                bg: rgb(0x1E1E2E),
+                surface: rgb(0x26263A),
+                fg: rgb(0xCDD6F4),
+                dim: rgb(0xA6ADC8),
+                focus: rgb(0xCBA6F7),
+                border: rgb(0x7F849C),
+                input_bg: rgb(0x181825),
+                input_fg: rgb(0xE4EAFF),
+                settings_bg: rgb(0x29293D),
+                divider: rgb(0x45475A),
+                chip_bg: rgb(0x313244),
+                code_bg: rgb(0x242436),
+                code_fg: rgb(0xB4BEFE),
+                warn: rgb(0xFAB387),
+                add: rgb(0xA6E3A1),
+                del: rgb(0xF38BA8),
+            },
+            Self::Cappuccino => Palette {
+                bg: rgb(0x1B1613),
+                surface: rgb(0x26201B),
+                fg: rgb(0xEFE5DC),
+                dim: rgb(0xB8A698),
+                focus: rgb(0xD8A47F),
+                border: rgb(0x8A7465),
+                input_bg: rgb(0x211B17),
+                input_fg: rgb(0xFAF2EA),
+                settings_bg: rgb(0x2B241E),
+                divider: rgb(0x453830),
+                chip_bg: rgb(0x3A2F27),
+                code_bg: rgb(0x2A221D),
+                code_fg: rgb(0xE7C8AE),
+                warn: rgb(0xEBB96C),
+                add: rgb(0x97C99E),
+                del: rgb(0xE2928B),
+            },
+            Self::Everforest => Palette {
+                bg: rgb(0x272E33),
+                surface: rgb(0x2E383C),
+                fg: rgb(0xD3C6AA),
+                dim: rgb(0xA7B2A8),
+                focus: rgb(0xA7C080),
+                border: rgb(0x7A8478),
+                input_bg: rgb(0x232A2E),
+                input_fg: rgb(0xE8DFC8),
+                settings_bg: rgb(0x333C43),
+                divider: rgb(0x495156),
+                chip_bg: rgb(0x3C4841),
+                code_bg: rgb(0x2F393C),
+                code_fg: rgb(0xD8CAAD),
+                warn: rgb(0xDBBC7F),
+                add: rgb(0x83C092),
+                del: rgb(0xE67E80),
+            },
+            Self::TokyoNight => Palette {
+                bg: rgb(0x1A1B26),
+                surface: rgb(0x24283B),
+                fg: rgb(0xC0CAF5),
+                dim: rgb(0x9AA5CE),
+                focus: rgb(0x7AA2F7),
+                border: rgb(0x636DA6),
+                input_bg: rgb(0x16161E),
+                input_fg: rgb(0xDCE4FF),
+                settings_bg: rgb(0x292E42),
+                divider: rgb(0x3B4261),
+                chip_bg: rgb(0x333B57),
+                code_bg: rgb(0x222638),
+                code_fg: rgb(0xBB9AF7),
+                warn: rgb(0xE0AF68),
+                add: rgb(0x9ECE6A),
+                del: rgb(0xF7768E),
+            },
+            Self::Dracula => Palette {
+                bg: rgb(0x282A36),
+                surface: rgb(0x313444),
+                fg: rgb(0xF8F8F2),
+                dim: rgb(0xB4BEDD),
+                focus: rgb(0xBD93F9),
+                border: rgb(0x7482B8),
+                input_bg: rgb(0x21222C),
+                input_fg: rgb(0xFFFFFF),
+                settings_bg: rgb(0x343746),
+                divider: rgb(0x44475A),
+                chip_bg: rgb(0x44475A),
+                code_bg: rgb(0x2E303E),
+                code_fg: rgb(0x8BE9FD),
+                warn: rgb(0xF1FA8C),
+                add: rgb(0x50FA7B),
+                del: rgb(0xFF79C6),
+            },
+            Self::Gruvbox => Palette {
+                bg: rgb(0x1D2021),
+                surface: rgb(0x282828),
+                fg: rgb(0xEBDBB2),
+                dim: rgb(0xBDAE93),
+                focus: rgb(0xFABD2F),
+                border: rgb(0x8A7C6F),
+                input_bg: rgb(0x242424),
+                input_fg: rgb(0xFBF1C7),
+                settings_bg: rgb(0x32302F),
+                divider: rgb(0x504945),
+                chip_bg: rgb(0x3C3836),
+                code_bg: rgb(0x2C2A29),
+                code_fg: rgb(0x8EC07C),
+                warn: rgb(0xFE8019),
+                add: rgb(0xB8BB26),
+                del: rgb(0xFB4934),
+            },
+            Self::Nord => Palette {
+                bg: rgb(0x2E3440),
+                surface: rgb(0x3B4252),
+                fg: rgb(0xECEFF4),
+                dim: rgb(0xB5C0D0),
+                focus: rgb(0x88C0D0),
+                border: rgb(0x74829E),
+                input_bg: rgb(0x272C36),
+                input_fg: rgb(0xF4F7FC),
+                settings_bg: rgb(0x3B4252),
+                divider: rgb(0x4C566A),
+                chip_bg: rgb(0x434C5E),
+                code_bg: rgb(0x343B49),
+                code_fg: rgb(0x8FBCBB),
+                warn: rgb(0xEBCB8B),
+                add: rgb(0xA3BE8C),
+                del: rgb(0xE4828A),
             },
         }
     }
@@ -591,6 +738,76 @@ mod tests {
             quantize(p.focus, ColorDepth::Ansi16),
             Color::Rgb { .. }
         ));
+        Ok(())
+    }
+
+    fn relative_luminance(color: Color) -> f64 {
+        let Color::Rgb { r, g, b } = color else {
+            panic!("expected RGB color");
+        };
+        let chan = |v: u8| {
+            let s = f64::from(v) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * chan(r) + 0.7152 * chan(g) + 0.0722 * chan(b)
+    }
+
+    fn contrast_ratio(a: Color, b: Color) -> f64 {
+        let la = relative_luminance(a);
+        let lb = relative_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    #[test]
+    fn all_twelve_themes_round_trip_and_meet_contrast() -> Result<()> {
+        assert_eq!(Theme::ALL.len(), 12);
+        let work = tempfile::tempdir()?;
+        for theme in Theme::ALL {
+            theme.save(work.path())?;
+            assert_eq!(Theme::load(work.path()), theme);
+            assert!(!theme.label().is_empty());
+            let p = theme.palette();
+            assert!(
+                contrast_ratio(p.fg, p.bg) >= 7.0,
+                "{theme:?}: fg/bg contrast too low: {:.2}",
+                contrast_ratio(p.fg, p.bg)
+            );
+            assert!(
+                contrast_ratio(p.input_fg, p.input_bg) >= 7.0,
+                "{theme:?}: input_fg/input_bg contrast too low: {:.2}",
+                contrast_ratio(p.input_fg, p.input_bg)
+            );
+            assert!(
+                contrast_ratio(p.focus, p.bg) >= 4.5,
+                "{theme:?}: focus/bg contrast too low: {:.2}",
+                contrast_ratio(p.focus, p.bg)
+            );
+            assert!(
+                contrast_ratio(p.warn, p.bg) >= 4.5,
+                "{theme:?}: warn/bg contrast too low: {:.2}",
+                contrast_ratio(p.warn, p.bg)
+            );
+            assert!(
+                contrast_ratio(p.code_fg, p.code_bg) >= 4.5,
+                "{theme:?}: code_fg/code_bg contrast too low: {:.2}",
+                contrast_ratio(p.code_fg, p.code_bg)
+            );
+            assert!(
+                contrast_ratio(p.add, p.bg) >= 4.5,
+                "{theme:?}: add/bg contrast too low: {:.2}",
+                contrast_ratio(p.add, p.bg)
+            );
+            assert!(
+                contrast_ratio(p.del, p.bg) >= 4.5,
+                "{theme:?}: del/bg contrast too low: {:.2}",
+                contrast_ratio(p.del, p.bg)
+            );
+        }
         Ok(())
     }
 }

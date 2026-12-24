@@ -15,6 +15,7 @@ use std::{
 use unicode_width::UnicodeWidthStr;
 
 const START_CHIP_BASE_ID: u64 = 1040;
+const START_UPDATE_ID: u64 = 1044;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(in crate::native) struct StartInfo {
@@ -43,6 +44,8 @@ pub(super) struct HeroContext<'a> {
     pub diagnose: bool,
     pub recovery: bool,
     pub temporary: bool,
+    pub available_update: Option<&'a str>,
+    pub hovered_id: Option<u64>,
 }
 
 /// Reads the current git branch or short detached commit hash directly from `.git/HEAD`
@@ -279,18 +282,64 @@ fn environment_line(info: &StartInfo, recovery: bool, max_w: usize) -> Line {
     line
 }
 
+fn update_notice_line(version: &str, max_w: usize, hovered: bool) -> Option<(Line, usize)> {
+    let full = trf!(
+        "↑ Доступно обновление {version} · /update",
+        "↑ Update {version} available · /update"
+    );
+    let compact = trf!(
+        "↑ Обновление {version} · /update",
+        "↑ Update {version} · /update"
+    );
+    let short = format!("↑ {version} · /update");
+    let text = if full.width() <= max_w {
+        full
+    } else if compact.width() <= max_w {
+        compact
+    } else if short.width() <= max_w {
+        short
+    } else if "↑ /update".width() <= max_w {
+        "↑ /update".to_owned()
+    } else {
+        return None;
+    };
+    let w = text.width();
+    let style = if hovered {
+        Style::fg(render::BG).with_bg(render::WARN).bold()
+    } else {
+        Style::fg(render::WARN).bold()
+    };
+    Some((Line::of(text, style), w))
+}
+
 /// Draws the Focus Studio hero block above the centered composer.
 /// Returns `Some((x, y))` for `logo_rect` when the built-in half-block `K—` mark was drawn.
 pub(super) fn draw_hero(
     out: &mut Vec<u8>,
     ctx: &HeroContext<'_>,
+    hits: &mut HitMap,
 ) -> io::Result<Option<(usize, usize)>> {
     let x = usize::from(ctx.layout.hero.x);
     let y = usize::from(ctx.layout.hero.y);
     let w = usize::from(ctx.layout.hero.w);
+    let update_hovered = ctx.hovered_id == Some(START_UPDATE_ID);
 
     if ctx.layout.compact_hero {
-        put_line(out, x, y, &brand_line(ctx), w)?;
+        let mut top_line = brand_line(ctx);
+        if let Some(version) = ctx.available_update {
+            let remaining = w.saturating_sub(top_line.width() + 2);
+            if let Some((badge, bw)) = update_notice_line(version, remaining, update_hovered) {
+                top_line.push("  ", Style::plain());
+                let badge_x = x + top_line.width();
+                top_line.extend(badge);
+                hits.push(
+                    Rect::new(badge_x as u16, y as u16, bw as u16, 1),
+                    START_UPDATE_ID,
+                    HitTarget::StartAction("/update"),
+                );
+            }
+        }
+        put_line(out, x, y, &top_line, w)?;
         put_line(
             out,
             x,
@@ -327,18 +376,28 @@ pub(super) fn draw_hero(
     let brand = brand_line(ctx);
     let workspace = workspace_line(ctx.directory, ctx.branch, info_w);
     let env = environment_line(ctx.info, ctx.recovery, info_w);
+    let update_badge = ctx
+        .available_update
+        .and_then(|ver| update_notice_line(ver, info_w, update_hovered));
 
     for (row, mark_line) in mark_lines.iter().enumerate() {
         put_line(out, x, y + row, mark_line, 16)?;
         if info_w > 0 {
-            let text = match row {
-                2 => Some(&brand),
-                3 => Some(&workspace),
-                4 => Some(&env),
-                _ => None,
-            };
-            if let Some(line) = text {
-                put_line(out, info_x, y + row, line, info_w)?;
+            match row {
+                2 => put_line(out, info_x, y + row, &brand, info_w)?,
+                3 => put_line(out, info_x, y + row, &workspace, info_w)?,
+                4 => put_line(out, info_x, y + row, &env, info_w)?,
+                5 => {
+                    if let Some((badge, bw)) = &update_badge {
+                        put_line(out, info_x, y + row, badge, info_w)?;
+                        hits.push(
+                            Rect::new(info_x as u16, (y + row) as u16, *bw as u16, 1),
+                            START_UPDATE_ID,
+                            HitTarget::StartAction("/update"),
+                        );
+                    }
+                }
+                _ => {}
             }
         }
     }

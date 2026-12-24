@@ -331,8 +331,8 @@ impl Agent<'_> {
                 .unwrap_or_else(std::time::Instant::now);
             let mut needs_draw = true;
             let mut turn_canceled = false;
-            let mut switch_to = None;
-            if pre_finished_reply.is_none() {
+            let mut switch_to = self.pending_tab_cmd.take();
+            if pre_finished_reply.is_none() && switch_to.is_none() {
                 loop {
                     if self.poll_background_turns()? {
                         self.sync_tab_bar();
@@ -356,11 +356,18 @@ impl Agent<'_> {
                     } else {
                         std::time::Duration::from_millis(8)
                     };
-                    let (output_snapshot, reasoning_snapshot) = self
+                    let (output_snapshot, reasoning_snapshot, stream_tool) = self
                         .runtime
                         .state(self.session_id)
-                        .map(|st| (st.output.as_str(), st.reasoning.as_str()))
-                        .unwrap_or(("", ""));
+                        .map(|st| {
+                            (
+                                st.output.as_str(),
+                                st.reasoning.as_str(),
+                                st.tool_label.as_deref(),
+                            )
+                        })
+                        .unwrap_or(("", "", None));
+                    self.screen.set_stream_tool(stream_tool);
                     let control = self.screen.streaming_step(
                         &self.history,
                         output_snapshot,
@@ -400,229 +407,70 @@ impl Agent<'_> {
                             switch_to = tabs::parse_control(&command);
                             break;
                         }
-                        #[cfg(windows)]
-                        ui::StreamControl::Command(command)
-                            if command == desktop::PAUSE_COMMAND
-                                || (!self.recovery && command == "/computer") =>
-                        {
-                            if command == desktop::PAUSE_COMMAND {
-                                self.desktop_access.pause();
-                                self.screen.notice(tr!(
-                                    "Пауза. Возобновить через /computer.",
-                                    "Paused. Resume via /computer."
-                                ));
-                            } else if !self
-                                .desktop_access
-                                .menu(&mut self.screen, self.state.settings.desktop)?
-                            {
-                                needs_draw = true;
-                                continue;
-                            }
-                            self.desktop = None;
-                            self.desktop_owner = None;
-                            self.screen.desktop_active(false);
-                            self.images.clear();
-                            needs_draw = true;
-                        }
-                        #[cfg(windows)]
-                        ui::StreamControl::Command(command) if command == desktop::STOP_COMMAND => {
-                            self.desktop = None;
-                            self.desktop_access.stop();
-                            self.desktop_owner = None;
-                            self.screen.desktop_active(false);
-                            self.images.clear();
-                            self.screen
-                                .notice(tr!("Управление остановлено.", "Window control stopped."));
-                            needs_draw = true;
-                        }
-                        ui::StreamControl::Command(command)
-                            if self.recovery && !recovery_allows(&command) =>
-                        {
-                            self.screen.notice(tr!(
-                                "Команда выключена в безопасном запуске.",
-                                "Command disabled in recovery mode."
-                            ));
-                            needs_draw = true;
-                        }
-                        ui::StreamControl::Command(command)
-                            if self.planning && !permissions::plan_allows_command(&command) =>
-                        {
-                            self.screen.notice(tr!(
-                                "Команда недоступна в /plan.",
-                                "Command unavailable in /plan."
-                            ));
-                            needs_draw = true;
-                        }
                         ui::StreamControl::Command(command) => {
                             needs_draw = true;
-                            match catalog::route(
+                            if self.handle_live_command(
                                 &command,
-                                catalog::Scope::for_screen(
-                                    self.recovery,
-                                    self.planning,
-                                    catalog::Source::Streaming,
-                                ),
-                            ) {
-                                Some((
-                                    "/theme" | "/setting" | "/overview" | "/header" | "/tasks",
-                                    "",
-                                )) => {
-                                    self.command(
-                                        &command,
-                                        label,
-                                        Some(turn_provider.connection.id),
-                                    )?;
-                                }
-                                Some(("/status", "")) => {
-                                    self.screen.status_panel(label, directory)?
-                                }
-                                Some(("/permissions", "")) => self.screen.permissions_menu()?,
-                                Some(("/help", "")) => self.screen.help()?,
-                                Some((key @ ("/model" | "/provider"), "")) => {
-                                    let old_choice = self.choice.clone();
-                                    if edit_agent_settings(
-                                        &mut self.screen,
-                                        &mut self.state,
-                                        &mut self.history,
-                                        key,
-                                        &mut self.model_files,
-                                        &mut self.choice,
-                                    )? || old_choice != self.choice
-                                    {
-                                        settings_changed = true;
+                                label,
+                                turn_provider.connection.id,
+                                directory,
+                                &mut settings_changed,
+                            )? {
+                                continue;
+                            }
+                            if catalog::parse(&command).is_some_and(|(k, _)| k == "/cd") {
+                                let target_arg =
+                                    catalog::parse(&command).map_or("", |(_, arg)| arg);
+                                let resolved_dir = if target_arg.is_empty() {
+                                    self.screen.pick_directory(
+                                        directory,
+                                        self.root,
+                                        &self.profile.recent,
+                                    )
+                                } else {
+                                    crate::folders::resolve_directory(directory, target_arg)
+                                        .map(Some)
+                                };
+                                match resolved_dir {
+                                    Ok(Some(next)) if next.starts_with(&self.bundle) => {
                                         self.screen.notice(tr!(
-                                            "Настройки подключения и модели применятся со следующего сообщения.",
-                                            "Connection and model settings apply to the next message."
+                                            "Выбери папку вне профиля KarryCode.",
+                                            "Choose a folder outside the KarryCode profile."
                                         ));
                                     }
-                                }
-                                Some(("/reasoning", "")) => {
-                                    if let Ok(Some(resolved)) =
-                                        self.resolve_effective(directory, self.screen.dialog_mode())
-                                        && let Some(pick) = choose_reasoning(
-                                            &mut self.screen,
-                                            &resolved,
-                                            !self.recovery,
-                                        )?
-                                    {
-                                        match pick {
-                                            ui::ReasoningPick::Level(level) => {
-                                                settings_changed |= live_reasoning(
-                                                    &mut self.screen,
-                                                    &resolved,
-                                                    &mut self.efforts,
-                                                    level,
-                                                );
+                                    Ok(Some(next)) if next != self.directory => {
+                                        match self.screen.busy_cd_menu(&next)? {
+                                            ui::BusyCdAction::Stop => {
+                                                self.pending_cd = Some(next);
+                                                self.runtime.retire(op_key);
+                                                break;
                                             }
-                                            ui::ReasoningPick::EditLevels => {
-                                                if edit_available_reasoning(
-                                                    &mut self.screen,
-                                                    &mut self.state,
-                                                    &mut self.model_files,
-                                                    &mut self.history,
-                                                    &resolved,
-                                                )? {
-                                                    settings_changed = true;
-                                                    self.screen.notice(tr!(
-                                                        "Доступные уровни сохранены и применятся со следующего сообщения.",
-                                                        "Available levels saved and apply to the next message."
-                                                    ));
-                                                }
+                                            ui::BusyCdAction::Wait => {
+                                                self.pending_cd = Some(next);
+                                                self.screen.notice(tr!(
+                                                    "Папка сменится после завершения текущего хода.",
+                                                    "Folder will change after the current turn finishes."
+                                                ));
                                             }
-                                        }
-                                    }
-                                }
-                                Some(("/reasoning", value)) => {
-                                    if let Some(level) = Reasoning::parse(value) {
-                                        if let Ok(Some(resolved)) = self
-                                            .resolve_effective(directory, self.screen.dialog_mode())
-                                        {
-                                            settings_changed |= live_reasoning(
-                                                &mut self.screen,
-                                                &resolved,
-                                                &mut self.efforts,
-                                                level,
-                                            );
-                                        }
-                                    } else {
-                                        self.screen.notice(tr!(
-                                            "Неизвестный уровень рассуждения.",
-                                            "Unknown reasoning level."
-                                        ));
-                                    }
-                                }
-                                Some(("/search", "")) => {
-                                    if search_menu(
-                                        &mut self.screen,
-                                        &mut self.state.web,
-                                        &mut self.history,
-                                    )? {
-                                        save(self.profile.work.path(), &self.state)?;
-                                        self.profile.save_background()?;
-                                    }
-                                }
-                                Some(("/search", query)) => {
-                                    show_web_search(
-                                        &mut self.screen,
-                                        &self.state.web,
-                                        &mut self.history,
-                                        query,
-                                    )?;
-                                }
-                                _ if catalog::parse(&command).is_some_and(|(k, _)| k == "/cd") => {
-                                    let target_arg =
-                                        catalog::parse(&command).map_or("", |(_, arg)| arg);
-                                    let resolved_dir = if target_arg.is_empty() {
-                                        self.screen.pick_directory(
-                                            directory,
-                                            self.root,
-                                            &self.profile.recent,
-                                        )
-                                    } else {
-                                        crate::folders::resolve_directory(directory, target_arg)
-                                            .map(Some)
-                                    };
-                                    match resolved_dir {
-                                        Ok(Some(next)) if next.starts_with(&self.bundle) => {
-                                            self.screen.notice(tr!(
-                                                "Выбери папку вне профиля KarryCode.",
-                                                "Choose a folder outside the KarryCode profile."
-                                            ));
-                                        }
-                                        Ok(Some(next)) if next != self.directory => {
-                                            match self.screen.busy_cd_menu(&next)? {
-                                                ui::BusyCdAction::Stop => {
-                                                    self.pending_cd = Some(next);
-                                                    self.runtime.retire(op_key);
-                                                    break;
-                                                }
-                                                ui::BusyCdAction::Wait => {
-                                                    self.pending_cd = Some(next);
-                                                    self.screen.notice(tr!(
-                                                        "Папка сменится после завершения текущего хода.",
-                                                        "Folder will change after the current turn finishes."
-                                                    ));
-                                                }
-                                                ui::BusyCdAction::NewTab => {
-                                                    self.pending_new_tab_cd = Some(next);
-                                                    switch_to = Some(tabs::TabCommand::New);
-                                                    break;
-                                                }
-                                                ui::BusyCdAction::Cancel => {}
+                                            ui::BusyCdAction::NewTab => {
+                                                self.pending_new_tab_cd = Some(next);
+                                                switch_to = Some(tabs::TabCommand::New);
+                                                break;
                                             }
+                                            ui::BusyCdAction::Cancel => {}
                                         }
-                                        Ok(_) => {}
-                                        Err(error) => self.screen.notice(&format!("{error:#}")),
                                     }
+                                    Ok(_) => {}
+                                    Err(error) => self.screen.notice(&format!("{error:#}")),
                                 }
-                                _ => {
-                                    self.screen.defer_command(command);
-                                }
+                            } else {
+                                self.screen.defer_command(command);
                             }
                         }
                     }
                 }
             }
+            self.screen.set_stream_tool(None);
             if let Some(tab_cmd) = switch_to {
                 self.plan = draft;
                 self.bg_turns.insert(
@@ -895,6 +743,166 @@ impl Agent<'_> {
             settings_changed,
             succeeded,
         })
+    }
+
+    /// Handles UI commands/buttons that can execute immediately while an LLM stream or tool is
+    /// running (model/provider/reasoning/search/theme/settings/status/permissions/desktop).
+    /// Returns `Ok(true)` when handled, `Ok(false)` when the caller should handle `/cd` or defer.
+    pub(super) fn handle_live_command(
+        &mut self,
+        command: &str,
+        label: &str,
+        connection: u32,
+        directory: &Path,
+        settings_changed: &mut bool,
+    ) -> Result<bool> {
+        #[cfg(windows)]
+        if command == desktop::PAUSE_COMMAND || (!self.recovery && command == "/computer") {
+            if command == desktop::PAUSE_COMMAND {
+                self.desktop_access.pause();
+                self.screen.notice(tr!(
+                    "Пауза. Возобновить через /computer.",
+                    "Paused. Resume via /computer."
+                ));
+            } else if !self
+                .desktop_access
+                .menu(&mut self.screen, self.state.settings.desktop)?
+            {
+                return Ok(true);
+            }
+            self.desktop = None;
+            self.desktop_owner = None;
+            self.screen.desktop_active(false);
+            self.images.clear();
+            return Ok(true);
+        }
+        #[cfg(windows)]
+        if command == desktop::STOP_COMMAND {
+            self.desktop = None;
+            self.desktop_access.stop();
+            self.desktop_owner = None;
+            self.screen.desktop_active(false);
+            self.images.clear();
+            self.screen
+                .notice(tr!("Управление остановлено.", "Window control stopped."));
+            return Ok(true);
+        }
+        if self.recovery && !recovery_allows(command) {
+            self.screen.notice(tr!(
+                "Команда выключена в безопасном запуске.",
+                "Command disabled in recovery mode."
+            ));
+            return Ok(true);
+        }
+        if self.planning && !permissions::plan_allows_command(command) {
+            self.screen.notice(tr!(
+                "Команда недоступна в /plan.",
+                "Command unavailable in /plan."
+            ));
+            return Ok(true);
+        }
+        match catalog::route(
+            command,
+            catalog::Scope::for_screen(self.recovery, self.planning, catalog::Source::Streaming),
+        ) {
+            Some(("/theme" | "/setting" | "/overview" | "/header" | "/tasks", "")) => {
+                self.command(command, label, Some(connection))?;
+                Ok(true)
+            }
+            Some(("/status", "")) => {
+                self.screen.status_panel(label, directory)?;
+                Ok(true)
+            }
+            Some(("/permissions", "")) => {
+                self.screen.permissions_menu()?;
+                Ok(true)
+            }
+            Some(("/help", "")) => {
+                self.screen.help()?;
+                Ok(true)
+            }
+            Some((key @ ("/model" | "/provider"), "")) => {
+                let old_choice = self.choice.clone();
+                if edit_agent_settings(
+                    &mut self.screen,
+                    &mut self.state,
+                    &mut self.history,
+                    key,
+                    &mut self.model_files,
+                    &mut self.choice,
+                )? || old_choice != self.choice
+                {
+                    *settings_changed = true;
+                    self.screen.notice(tr!(
+                        "Настройки подключения и модели применятся со следующего сообщения.",
+                        "Connection and model settings apply to the next message."
+                    ));
+                }
+                Ok(true)
+            }
+            Some(("/reasoning", "")) => {
+                if let Ok(Some(resolved)) =
+                    self.resolve_effective(directory, self.screen.dialog_mode())
+                    && let Some(pick) =
+                        choose_reasoning(&mut self.screen, &resolved, !self.recovery)?
+                {
+                    match pick {
+                        ui::ReasoningPick::Level(level) => {
+                            *settings_changed |= live_reasoning(
+                                &mut self.screen,
+                                &resolved,
+                                &mut self.efforts,
+                                level,
+                            );
+                        }
+                        ui::ReasoningPick::EditLevels => {
+                            if edit_available_reasoning(
+                                &mut self.screen,
+                                &mut self.state,
+                                &mut self.model_files,
+                                &mut self.history,
+                                &resolved,
+                            )? {
+                                *settings_changed = true;
+                                self.screen.notice(tr!(
+                                    "Доступные уровни сохранены и применятся со следующего сообщения.",
+                                    "Available levels saved and apply to the next message."
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(true)
+            }
+            Some(("/reasoning", value)) => {
+                if let Some(level) = Reasoning::parse(value) {
+                    if let Ok(Some(resolved)) =
+                        self.resolve_effective(directory, self.screen.dialog_mode())
+                    {
+                        *settings_changed |=
+                            live_reasoning(&mut self.screen, &resolved, &mut self.efforts, level);
+                    }
+                } else {
+                    self.screen.notice(tr!(
+                        "Неизвестный уровень рассуждения.",
+                        "Unknown reasoning level."
+                    ));
+                }
+                Ok(true)
+            }
+            Some(("/search", "")) => {
+                if search_menu(&mut self.screen, &mut self.state.web, &mut self.history)? {
+                    save(self.profile.work.path(), &self.state)?;
+                    self.profile.save_background()?;
+                }
+                Ok(true)
+            }
+            Some(("/search", query)) => {
+                show_web_search(&mut self.screen, &self.state.web, &mut self.history, query)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
     }
 }
 

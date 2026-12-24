@@ -15,6 +15,7 @@ use std::{
 pub(in crate::native) enum Delta {
     Content(String),
     Reasoning(String),
+    ToolStream { name: String, bytes: usize },
 }
 
 #[derive(Debug)]
@@ -100,7 +101,10 @@ impl std::fmt::Display for InterruptedStream {
 impl std::error::Error for InterruptedStream {}
 
 #[derive(Debug)]
-pub(super) struct OutputTruncated;
+pub(super) struct OutputTruncated {
+    pub(super) output: Option<u32>,
+    pub(super) reasoning: Option<u32>,
+}
 
 impl std::fmt::Display for OutputTruncated {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -118,10 +122,38 @@ pub(in crate::native) struct ToolCall {
     pub(in crate::native) id: String,
     pub(in crate::native) name: String,
     pub(in crate::native) arguments: String,
+    pub(in crate::native) malformed_error: Option<String>,
+}
+
+fn chat_delta_reasoning(delta: &Value) -> Option<String> {
+    if let Some(part) = ["reasoning_content", "reasoning", "thinking"]
+        .into_iter()
+        .find_map(|field| delta[field].as_str())
+        .filter(|part| !part.is_empty())
+    {
+        return Some(part.to_owned());
+    }
+    let details = delta["reasoning_details"].as_array()?;
+    let mut combined = String::new();
+    for item in details {
+        if let Some(part) = item["text"]
+            .as_str()
+            .or_else(|| item["summary"].as_str())
+            .filter(|s| !s.is_empty())
+        {
+            combined.push_str(part);
+        }
+    }
+    (!combined.is_empty()).then_some(combined)
 }
 
 fn push_reasoning(reasoning: &mut String, sender: &mpsc::Sender<Delta>, text: &str) {
-    if text.is_empty() || reasoning.len() >= 32 * 1024 {
+    if text.is_empty() {
+        return;
+    }
+    // Always stream live reasoning deltas to the UI even past the persisted 32 KiB cap.
+    let _ = sender.send(Delta::Reasoning(text.to_owned()));
+    if reasoning.len() >= 32 * 1024 {
         return;
     }
     let mut part = String::new();
@@ -131,11 +163,28 @@ fn push_reasoning(reasoning: &mut String, sender: &mpsc::Sender<Delta>, text: &s
         }
         part.push(character);
     }
-    if part.is_empty() {
-        return;
-    }
     reasoning.push_str(&part);
-    let _ = sender.send(Delta::Reasoning(part));
+}
+
+fn emit_tool_stream(
+    sender: &mpsc::Sender<Delta>,
+    name: &str,
+    bytes: usize,
+    last_name: &mut String,
+    last_bytes: &mut usize,
+) {
+    let changed_name = !name.is_empty() && name != last_name.as_str();
+    let advanced = bytes.saturating_sub(*last_bytes) >= 512;
+    if changed_name || advanced {
+        if !name.is_empty() {
+            *last_name = name.to_owned();
+        }
+        *last_bytes = bytes;
+        let _ = sender.send(Delta::ToolStream {
+            name: last_name.clone(),
+            bytes,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -162,8 +211,11 @@ pub(in crate::native) fn decode_stream_mode(
     let mut complete = false;
     let mut raw_reasoning = String::new();
     let mut tools = std::collections::BTreeMap::<u64, ToolCall>::new();
+    let mut last_tool_index: Option<u64> = None;
     let mut wire_blocks = std::collections::BTreeMap::<u64, Value>::new();
     let mut usage = Usage::default();
+    let mut tool_stream_name = String::new();
+    let mut tool_stream_bytes = 0usize;
     // A provider that ignores `stream: true` answers with one plain body, which
     // has no `data:` lines; keep a capped copy so its error text can be shown.
     let mut plain = String::new();
@@ -184,6 +236,7 @@ pub(in crate::native) fn decode_stream_mode(
         let eof = match reader.read_until(b'\n', &mut line) {
             Ok(0) => true,
             Ok(_) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error)
                 if matches!(
                     error.kind(),
@@ -193,6 +246,8 @@ pub(in crate::native) fn decode_stream_mode(
                         | std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::NotConnected
                 ) =>
             {
                 io_failure = Some(error.kind());
@@ -406,6 +461,13 @@ pub(in crate::native) fn decode_stream_mode(
                     {
                         call.arguments = arguments.to_owned();
                     }
+                    emit_tool_stream(
+                        &sender,
+                        &call.name,
+                        call.arguments.len(),
+                        &mut tool_stream_name,
+                        &mut tool_stream_bytes,
+                    );
                 }
                 Some(
                     "response.function_call_arguments.delta"
@@ -419,6 +481,13 @@ pub(in crate::native) fn decode_stream_mode(
                     } else if let Some(arguments) = event["arguments"].as_str() {
                         call.arguments = arguments.to_owned();
                     }
+                    emit_tool_stream(
+                        &sender,
+                        &call.name,
+                        call.arguments.len(),
+                        &mut tool_stream_name,
+                        &mut tool_stream_bytes,
+                    );
                 }
                 Some("response.output_item.done") if event["item"]["type"] == "reasoning" => {
                     wire_blocks.insert(
@@ -433,7 +502,11 @@ pub(in crate::native) fn decode_stream_mode(
                 Some("response.incomplete")
                     if event["response"]["incomplete_details"]["reason"] == "max_output_tokens" =>
                 {
-                    return Err(OutputTruncated.into());
+                    return Err(OutputTruncated {
+                        output: usage.output,
+                        reasoning: usage.reasoning,
+                    }
+                    .into());
                 }
                 Some("response.failed" | "response.incomplete") => {
                     bail!(
@@ -462,6 +535,13 @@ pub(in crate::native) fn decode_stream_mode(
                         }) {
                             call.arguments = input.to_string();
                         }
+                        emit_tool_stream(
+                            &sender,
+                            &call.name,
+                            call.arguments.len(),
+                            &mut tool_stream_name,
+                            &mut tool_stream_bytes,
+                        );
                     }
                     Some("thinking" | "redacted_thinking") => {
                         wire_blocks.insert(index, block.clone());
@@ -471,7 +551,15 @@ pub(in crate::native) fn decode_stream_mode(
             }
             let delta = &event["delta"];
             if let Some(part) = delta["partial_json"].as_str() {
-                tools.entry(index).or_default().arguments.push_str(part);
+                let call = tools.entry(index).or_default();
+                call.arguments.push_str(part);
+                emit_tool_stream(
+                    &sender,
+                    &call.name,
+                    call.arguments.len(),
+                    &mut tool_stream_name,
+                    &mut tool_stream_bytes,
+                );
             }
             match delta["type"].as_str() {
                 Some("thinking_delta") => {
@@ -514,32 +602,67 @@ pub(in crate::native) fn decode_stream_mode(
             ) {
                 complete = true;
             }
-            if let Some(calls) = event["choices"][0]["delta"]["tool_calls"].as_array() {
-                for delta in calls {
-                    let index = delta["index"].as_u64().unwrap_or(0);
-                    let call = tools.entry(index).or_default();
-                    if let Some(id) = delta["id"].as_str().filter(|id| !id.is_empty()) {
-                        call.id = id.to_owned();
-                    }
-                    if let Some(name) = delta["function"]["name"].as_str() {
-                        call.name.push_str(name);
-                    }
-                    if let Some(part) = delta["function"]["arguments"].as_str() {
-                        call.arguments.push_str(part);
-                    }
-                }
-            }
             let delta = &event["choices"][0]["delta"];
-            if let Some(part) = ["reasoning_content", "reasoning", "thinking"]
-                .into_iter()
-                .find_map(|field| delta[field].as_str())
-            {
-                raw_reasoning.push_str(part);
-                push_reasoning(&mut reasoning, &sender, part);
+            if let Some(part) = chat_delta_reasoning(delta) {
+                raw_reasoning.push_str(&part);
+                push_reasoning(&mut reasoning, &sender, &part);
             }
             if let Some(text) = delta["content"].as_str() {
                 output.push_str(text);
                 let _ = sender.send(Delta::Content(text.to_owned()));
+            }
+            if let Some(calls) = delta["tool_calls"].as_array() {
+                for delta in calls {
+                    let delta_id = delta["id"].as_str().filter(|id| !id.is_empty());
+                    let mut index = if let Some(explicit) = delta["index"].as_u64() {
+                        explicit
+                    } else if let Some(id) = delta_id {
+                        tools
+                            .iter()
+                            .find_map(|(&idx, existing)| (existing.id == id).then_some(idx))
+                            .unwrap_or_else(|| tools.keys().next_back().map_or(0, |k| k + 1))
+                    } else {
+                        last_tool_index.unwrap_or(0)
+                    };
+                    if let Some(id) = delta_id
+                        && let Some(existing) = tools.get(&index)
+                        && !existing.id.is_empty()
+                        && existing.id != id
+                    {
+                        index = tools
+                            .iter()
+                            .find_map(|(&idx, item)| (item.id == id).then_some(idx))
+                            .unwrap_or_else(|| tools.keys().next_back().map_or(0, |k| k + 1));
+                    }
+                    last_tool_index = Some(index);
+                    let call = tools.entry(index).or_default();
+                    if let Some(id) = delta_id {
+                        call.id = id.to_owned();
+                    }
+                    if let Some(name) = delta["function"]["name"]
+                        .as_str()
+                        .filter(|name| !name.is_empty())
+                    {
+                        if call.name.is_empty() {
+                            call.name = name.to_owned();
+                        } else if call.name != name {
+                            call.name.push_str(name);
+                        }
+                    }
+                    let raw_args = &delta["function"]["arguments"];
+                    if let Some(part) = raw_args.as_str() {
+                        call.arguments.push_str(part);
+                    } else if raw_args.is_object() && call.arguments.is_empty() {
+                        call.arguments = raw_args.to_string();
+                    }
+                    emit_tool_stream(
+                        &sender,
+                        &call.name,
+                        call.arguments.len(),
+                        &mut tool_stream_name,
+                        &mut tool_stream_bytes,
+                    );
+                }
             }
             if finish_reason == Some("content_filter") {
                 bail!(
@@ -562,7 +685,11 @@ pub(in crate::native) fn decode_stream_mode(
             }
         }
         if truncated {
-            return Err(OutputTruncated.into());
+            return Err(OutputTruncated {
+                output: usage.output,
+                reasoning: usage.reasoning,
+            }
+            .into());
         }
         if eof {
             break;
@@ -595,7 +722,8 @@ pub(in crate::native) fn decode_stream_mode(
                 Some(
                     std::io::ErrorKind::ConnectionReset
                     | std::io::ErrorKind::ConnectionAborted
-                    | std::io::ErrorKind::BrokenPipe,
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::NotConnected,
                 ) => Some(
                     tr!(
                         "Провайдер сбросил соединение во время передачи ответа.",
@@ -603,7 +731,7 @@ pub(in crate::native) fn decode_stream_mode(
                     )
                     .to_owned(),
                 ),
-                Some(std::io::ErrorKind::UnexpectedEof) => Some(
+                Some(std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData) => Some(
                     tr!(
                         "Провайдер неожиданно закрыл TLS-соединение до завершения ответа.",
                         "The provider closed the TLS connection unexpectedly before finishing."
@@ -634,13 +762,25 @@ pub(in crate::native) fn decode_stream_mode(
         "Provider returned more than 32 tool calls"
     );
     let mut ids = std::collections::BTreeSet::new();
-    for call in tools.values_mut() {
+    for (&slot, call) in &mut tools {
+        if call.id.is_empty() {
+            let mut candidate = format!("call_{slot}");
+            let mut suffix = 1usize;
+            while ids.contains(&candidate) {
+                candidate = format!("call_{slot}_{suffix}");
+                suffix += 1;
+            }
+            call.id = candidate;
+        }
         ensure!(
-            !call.id.is_empty() && ids.insert(call.id.clone()),
+            ids.insert(call.id.clone()),
             "Provider returned invalid tool call identifiers"
         );
-        let Some(action) = tools::decode(&call.name, &call.arguments) else {
-            if serde_json::from_str::<Value>(&call.arguments).is_err_and(|error| error.is_eof()) {
+        match tools::decode_checked(&call.name, &call.arguments) {
+            Ok(action) => {
+                call.arguments = action.to_string();
+            }
+            Err(tools::DecodeError::Truncated) => {
                 return Err(InterruptedStream(Some(
                     tr!(
                         "Поток оборвался посреди аргументов вызова инструмента.",
@@ -650,12 +790,16 @@ pub(in crate::native) fn decode_stream_mode(
                 ))
                 .into());
             }
-            bail!(tr!(
-                "Провайдер вернул некорректные аргументы инструмента",
-                "Provider returned invalid tool arguments"
-            ));
-        };
-        call.arguments = action.to_string();
+            Err(tools::DecodeError::Malformed(reason)) => {
+                let safe_name = if call.name.is_empty() {
+                    tools::LEGACY_TOOL
+                } else {
+                    call.name.as_str()
+                };
+                call.arguments = json!({"action": safe_name}).to_string();
+                call.malformed_error = Some(reason);
+            }
+        }
     }
     Ok(Reply {
         content: output,
@@ -751,6 +895,59 @@ mod summary_tests {
         let reply = decode_stream_mode(Cursor::new(anthropic_sse), true, false, &cancel, tx)?;
         assert_eq!(reply.wire_blocks.len(), 1);
         assert_eq!(reply.public_summary, None);
+        assert_eq!(reply.reasoning.as_deref(), Some("internal"));
+
+        // 4. OpenRouter / Gemini reasoning_details array populates reasoning without touching public_summary
+        let details_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_details\":[{\"type\":\"reasoning.text\",\"text\":\"Checking HTML layout.\"}]}}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Ready.\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(Cursor::new(details_sse), false, false, &cancel, tx)?;
+        assert_eq!(reply.reasoning.as_deref(), Some("Checking HTML layout."));
+        assert_eq!(reply.public_summary, None);
+
+        // 5. Non-reasoning model (e.g. standard ChatGPT / Gemini) leaves both None
+        let plain_sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Plain reply.\"},\"finish_reason\":\"stop\"}]}\n",
+            "data: [DONE]\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(Cursor::new(plain_sse), false, false, &cancel, tx)?;
+        assert_eq!(reply.reasoning, None);
+        assert_eq!(reply.public_summary, None);
+
+        // 6. Live Delta::Reasoning continues past the 32 KiB stored history cap
+        let mut stored = "a".repeat(32 * 1024);
+        let (tx, rx) = mpsc::channel();
+        push_reasoning(&mut stored, &tx, "tail after 32k");
+        assert_eq!(stored.len(), 32 * 1024);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Delta::Reasoning("tail after 32k".into())
+        );
+
+        // 7. Streaming tool-call arguments emit Delta::ToolStream progress events
+        let big_content = "x".repeat(600);
+        let args = json!({"path":"index.html","content":big_content}).to_string();
+        let tool_sse = format!(
+            "data: {}\n\
+             data: {}\n\
+             data: {}\n\
+             data: [DONE]\n",
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"create_file","arguments":""}}]}}]}),
+            json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":args}}]}}]}),
+            json!({"choices":[{"delta":{},"finish_reason":"tool_calls"}]}),
+        );
+        let (tx, rx) = mpsc::channel();
+        let reply = decode_stream_mode(Cursor::new(tool_sse), false, false, &cancel, tx)?;
+        assert_eq!(reply.calls.len(), 1);
+        let deltas: Vec<Delta> = rx.try_iter().collect();
+        assert!(deltas.iter().any(|d| matches!(
+            d,
+            Delta::ToolStream { name, bytes } if name == "create_file" && *bytes >= 600
+        )));
         Ok(())
     }
 }
@@ -988,5 +1185,103 @@ mod tests {
             msg.contains("аргументов") || msg.contains("tool-call arguments"),
             "{msg}"
         );
+    }
+
+    #[test]
+    fn chat_tool_calls_handle_repeated_names_colliding_indices_object_args_and_malformed_recovery()
+    -> Result<()> {
+        // 1. Repeated function.name + colliding index:0 with distinct IDs + object arguments
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"read\",\"arguments\":\"\\\"a.rs\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c2\",\"function\":{\"name\":\"stat\",\"arguments\":{\"path\":\"b.rs\"}}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+        );
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(
+            std::io::Cursor::new(sse),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )?;
+        assert_eq!(reply.calls.len(), 2);
+        assert_eq!(reply.calls[0].id, "c1");
+        assert_eq!(reply.calls[0].name, "read");
+        assert!(reply.calls[0].malformed_error.is_none());
+        assert_eq!(reply.calls[1].id, "c2");
+        assert_eq!(reply.calls[1].name, "stat");
+        assert!(reply.calls[1].malformed_error.is_none());
+        assert!(reply.calls[1].arguments.contains("\"path\":\"b.rs\""));
+
+        // 2. Completed non-EOF malformed JSON becomes recoverable malformed_error (never crashes turn)
+        let bad_sse = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"create_file\",\"arguments\":\"{\\\"path\\\": \\\"a.html\\\" \\\"broken\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(
+            std::io::Cursor::new(bad_sse),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )?;
+        assert_eq!(reply.calls.len(), 1);
+        assert_eq!(reply.calls[0].id, "call_0");
+        assert!(reply.calls[0].malformed_error.is_some());
+        assert_eq!(reply.calls[0].arguments, r#"{"action":"create_file"}"#);
+
+        // 3. Mid-stream Interrupted continues; InvalidData maps to InterruptedStream
+        struct InterruptedThenOk {
+            stage: u8,
+        }
+        impl std::io::Read for InterruptedThenOk {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "eintr",
+                        ))
+                    }
+                    1 => {
+                        self.stage = 2;
+                        let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n";
+                        buf[..chunk.len()].copy_from_slice(chunk);
+                        Ok(chunk.len())
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(
+            std::io::BufReader::new(InterruptedThenOk { stage: 0 }),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )?;
+        assert_eq!(reply.content, "ok");
+
+        struct FailInvalidData;
+        impl std::io::Read for FailInvalidData {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "tls alert",
+                ))
+            }
+        }
+        let (tx, _rx) = mpsc::channel();
+        let err = decode_stream_mode(
+            std::io::BufReader::new(FailInvalidData),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )
+        .unwrap_err();
+        assert!(err.is::<InterruptedStream>(), "{err}");
+        Ok(())
     }
 }

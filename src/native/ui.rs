@@ -526,6 +526,7 @@ struct CacheKey {
     messages: usize,
     bytes: usize,
     summary_bytes: usize,
+    reasoning_bytes: usize,
     receipts_sig: u64,
     reply_metrics: super::settings::ReplyMetricsMode,
     details_version: u64,
@@ -769,11 +770,14 @@ pub struct Screen {
     history_focus: Option<input::HitTarget>,
     last_details_key: Option<super::events::OpKey>,
     last_summary_key: Option<super::events::OpKey>,
+    live_reasoning_open: bool,
+    live_reasoning_active: bool,
     queued: Option<Draft>,
     queued_timing: QueueTiming,
     submit_queued: bool,
     deferred: Option<String>,
     pub(super) active_tool: Option<String>,
+    stream_tool: Option<String>,
     task_epoch: Instant,
     task_tick: u128,
     task_rows: Vec<overview::TaskAnimRow>,
@@ -816,6 +820,7 @@ pub struct Screen {
     picker: picker::Picker,
     pending_questions: Option<(super::questions::Questions, bool)>,
     overview_wanted: bool,
+    overview_mcp_open: bool,
     overview: overview::OverviewData,
     workspace_fold: overview::WorkspaceFold,
     chat_tasks_expanded: Option<bool>,
@@ -831,6 +836,8 @@ pub struct Screen {
     last_start_screen: bool,
     start_hero_y: Option<usize>,
     start_info: start::StartInfo,
+    available_update: Option<String>,
+    update_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
     git_branch_cache: Option<(std::path::PathBuf, Option<String>)>,
     header_rect: Option<layout::Rect>,
     logo_rect: Option<(usize, usize)>,
@@ -851,6 +858,9 @@ pub struct Screen {
     pub(super) resume_bg_poll: bool,
     tab_clock: Instant,
     tab_phase: u64,
+    tab_marquee: bool,
+    tab_marquee_epoch: Instant,
+    tab_marquee_tick: u128,
     tab_bar_has_closed: bool,
     tab_bar_scroll: usize,
     tab_bar_last_active: usize,
@@ -1008,6 +1018,8 @@ impl Screen {
             history_focus: None,
             last_details_key: None,
             last_summary_key: None,
+            live_reasoning_open: true,
+            live_reasoning_active: false,
             queued: None,
             queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
@@ -1050,6 +1062,7 @@ impl Screen {
             picker: picker::Picker::default(),
             pending_questions: None,
             overview_wanted: true,
+            overview_mcp_open: false,
             overview: overview::OverviewData::default(),
             workspace_fold: overview::WorkspaceFold::Auto,
             chat_tasks_expanded: None,
@@ -1065,8 +1078,11 @@ impl Screen {
             last_start_screen: false,
             start_hero_y: None,
             start_info: start::StartInfo::default(),
+            available_update: None,
+            update_rx: None,
             git_branch_cache: None,
             active_tool: None,
+            stream_tool: None,
             task_epoch: Instant::now(),
             task_tick: 0,
             task_rows: Vec::new(),
@@ -1090,6 +1106,9 @@ impl Screen {
             resume_bg_poll: false,
             tab_clock: Instant::now(),
             tab_phase: 0,
+            tab_marquee: false,
+            tab_marquee_epoch: Instant::now(),
+            tab_marquee_tick: 0,
             tab_bar_has_closed: false,
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
@@ -1164,9 +1183,20 @@ impl Screen {
         has_closed: bool,
     ) {
         let active = items.iter().position(|t| t.active).unwrap_or(0);
+        let titles_changed = active != self.tab_bar_last_active
+            || items.len() != self.tab_bar.len()
+            || self
+                .tab_bar
+                .iter()
+                .zip(&items)
+                .any(|(old, new)| old.title != new.title || old.queued != new.queued);
         if active != self.tab_bar_last_active || items.len() != self.tab_bar.len() {
             self.tab_bar_manual_scroll = false;
             self.tab_bar_last_active = active;
+        }
+        if titles_changed {
+            self.tab_marquee_epoch = Instant::now();
+            self.tab_marquee_tick = 0;
         }
         if !self.tab_bar.iter().any(|t| t.busy) && items.iter().any(|t| t.busy) {
             self.tab_clock = Instant::now();
@@ -1394,7 +1424,7 @@ impl Screen {
                 self.probe_status = Some(status.clone());
                 self.draw(history, None, model, directory)?;
             }
-            if !event::poll(Duration::from_millis(25))? {
+            if !poll_terminal_event(Duration::from_millis(25))? {
                 continue;
             }
             let ev = read_terminal_event()?;
@@ -1431,6 +1461,38 @@ impl Screen {
 
     pub(in crate::native) fn set_start_info(&mut self, info: start::StartInfo) {
         self.start_info = info;
+    }
+
+    pub(in crate::native) fn set_available_update(&mut self, version: Option<String>) {
+        self.available_update = version;
+    }
+
+    pub(in crate::native) fn attach_update_check(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<Option<String>>,
+    ) {
+        self.update_rx = Some(rx);
+    }
+
+    fn poll_update_check(&mut self) -> bool {
+        let Some(rx) = &self.update_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(ver) => {
+                self.update_rx = None;
+                if self.available_update != ver {
+                    self.available_update = ver;
+                    return true;
+                }
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
     }
 
     fn cached_git_branch(&mut self, directory: &Path) -> Option<String> {
@@ -1964,14 +2026,32 @@ impl Screen {
         {
             self.task_epoch = Instant::now();
         }
+        let mcp = std::mem::take(&mut self.overview.mcp);
+        let mcp_open = self.overview_mcp_open;
         self.overview = overview::OverviewData {
             project,
             goal: plan.goal().to_owned(),
             steps,
             changes: self.change_log.entries(),
+            mcp,
+            mcp_open,
             files,
             files_scroll,
         };
+    }
+
+    pub(in crate::native) fn set_overview_mcp(&mut self, statuses: &[super::mcp::ServerStatus]) {
+        self.overview.mcp = statuses
+            .iter()
+            .map(|status| overview::McpOverviewItem {
+                name: status.name.clone(),
+                running: status.running,
+                tools: status.tools,
+                pending: status.pending.is_some(),
+                error: status.error.is_some(),
+            })
+            .collect();
+        self.overview.mcp_open = self.overview_mcp_open;
     }
 
     pub(super) fn tasks_panel(&mut self) -> Result<()> {
@@ -2130,13 +2210,16 @@ impl Screen {
         let mut redraw = false;
         let poll_started = Instant::now();
         loop {
+            if self.poll_update_check() {
+                redraw = true;
+            }
             self.animate_tabs(history)?;
             self.animate_header()?;
-            if redraw && !event::poll(Duration::ZERO)? {
+            if redraw && !poll_terminal_event(Duration::ZERO)? {
                 self.draw(history, None, model, directory)?;
                 redraw = false;
             }
-            if self.has_background_turns && !event::poll(Duration::from_millis(16))? {
+            if self.has_background_turns && !poll_terminal_event(Duration::from_millis(16))? {
                 #[cfg(windows)]
                 {
                     redraw |= self.check_image_chord();
@@ -2149,15 +2232,28 @@ impl Screen {
                 )));
             }
             #[cfg(windows)]
-            if wt_paste::enabled() && !event::poll(Duration::from_millis(12))? {
+            if wt_paste::enabled() && !poll_terminal_event(Duration::from_millis(12))? {
                 redraw |= self.check_image_chord();
                 continue;
             }
-            if !self.task_rows.is_empty() && !event::poll(Duration::from_millis(75))? {
+            let needs_fast_tick = !self.task_rows.is_empty()
+                || (self.effective_animations() != super::settings::AnimationMode::Off
+                    && (self.tab_marquee
+                        || self
+                            .tab_bar
+                            .iter()
+                            .any(|t| t.busy && !t.asking && !t.conflict)));
+            if needs_fast_tick && !poll_terminal_event(Duration::from_millis(75))? {
                 continue;
             }
-            if let Some(wait) = self.header_poll_interval()
-                && !event::poll(wait)?
+            let poll_wait = match (self.header_poll_interval(), self.update_rx.is_some()) {
+                (Some(wait), true) => Some(wait.min(Duration::from_millis(200))),
+                (Some(wait), false) => Some(wait),
+                (None, true) => Some(Duration::from_millis(200)),
+                (None, false) => None,
+            };
+            if let Some(wait) = poll_wait
+                && !poll_terminal_event(wait)?
             {
                 continue;
             }
@@ -2448,6 +2544,8 @@ impl Screen {
                         KeyCode::Up => {
                             if count > 0 {
                                 self.selected = (self.selected.min(count - 1) + count - 1) % count;
+                            } else if self.draft.move_up(self.composer_content_width()) {
+                                // Moved caret up within the multi-line/wrapped composer.
                             } else if !self.submitted.is_empty() {
                                 if self.nav.is_none() {
                                     self.saved_draft = Some(self.draft.clone());
@@ -2464,6 +2562,8 @@ impl Screen {
                         KeyCode::Down => {
                             if count > 0 {
                                 self.selected = (self.selected.min(count - 1) + 1) % count;
+                            } else if self.draft.move_down(self.composer_content_width()) {
+                                // Moved caret down within the multi-line/wrapped composer.
                             } else if let Some(index) = self.nav {
                                 if index + 1 < self.submitted.len() {
                                     self.draft = self.submitted[index + 1].clone();
@@ -2628,14 +2728,14 @@ impl Screen {
         }
         let mut pending_draw = redraw;
         #[cfg(windows)]
-        if !event::poll(Duration::ZERO)? {
+        if !poll_terminal_event(Duration::ZERO)? {
             pending_draw |= self.check_image_chord();
         }
-        if pending_draw && !event::poll(Duration::ZERO)? {
+        if pending_draw && !poll_terminal_event(Duration::ZERO)? {
             self.draw(history, Some((output, reasoning)), model, directory)?;
             pending_draw = false;
         }
-        if event::poll(poll_timeout)? {
+        if poll_terminal_event(poll_timeout)? {
             let ev = read_terminal_event()?;
             // Must process Esc Release BEFORE `ignored_event(&ev)`, otherwise
             // `self.escape.held` stays stuck at `true` on Windows forever!
@@ -2889,6 +2989,12 @@ impl Screen {
                         {
                             self.selected = (self.selected + 1) % items.len()
                         }
+                        KeyCode::Up if key.modifiers == KeyModifiers::NONE => {
+                            self.draft.move_up(self.composer_content_width());
+                        }
+                        KeyCode::Down if key.modifiers == KeyModifiers::NONE => {
+                            self.draft.move_down(self.composer_content_width());
+                        }
                         KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                             self.scroll_anchor = None;
                             self.scroll = self.scroll.saturating_add(5)
@@ -3016,7 +3122,14 @@ impl Screen {
     }
 
     fn paste_prompt(&mut self, text: &str) {
-        self.draft.paste(text);
+        let normalized = super::draft::normalize_paste(text);
+        let stripped = normalized.trim_end_matches('\n');
+        let cleaned = if !stripped.is_empty() && !stripped.contains('\n') {
+            stripped
+        } else {
+            &normalized
+        };
+        self.draft.paste(cleaned);
         self.notice.clear();
     }
 
@@ -3248,7 +3361,14 @@ impl Screen {
         Ok(())
     }
 
+    pub(super) fn set_stream_tool(&mut self, label: Option<&str>) {
+        if self.stream_tool.as_deref() != label {
+            self.stream_tool = label.map(str::to_owned);
+        }
+    }
+
     pub(super) fn begin_turn(&mut self, started: Instant) {
+        self.stream_tool = None;
         self.notice.clear();
         self.turn = Some(Turn {
             started,
@@ -3717,6 +3837,10 @@ impl Screen {
                         if let Err(error) = selection::open_url(&url) {
                             self.notice(&error.to_string());
                         }
+                    } else if selection.is_empty() {
+                        // A plain click without dragging must not leave a zero-width selection
+                        // that blocks live activity-row timer redraws.
+                        self.selection = None;
                     }
                 }
                 None
@@ -3919,6 +4043,13 @@ impl Screen {
                 self.report(tr!("Изменения", "Changes"), &diff)?;
                 Ok(None)
             }
+            input::HitTarget::OverviewToggleMcp => {
+                self.overview_mcp_open = !self.overview_mcp_open;
+                self.overview.mcp_open = self.overview_mcp_open;
+                self.hits.invalidate();
+                Ok(None)
+            }
+            input::HitTarget::OverviewMcp => Ok(Some("/mcp".into())),
             input::HitTarget::OverviewFolder => Ok(Some("/cd".into())),
             input::HitTarget::OverviewToggleWorkspace => {
                 let currently_collapsed = self
@@ -3983,6 +4114,22 @@ impl Screen {
                 self.toggle_latest_details();
                 Ok(None)
             }
+            input::HitTarget::McpStatusButton => {
+                let (cols, _) = terminal::size()?;
+                if overview::visible(true, cols) {
+                    if !self.overview_wanted {
+                        self.overview_wanted = true;
+                        self.overview_mcp_open = true;
+                    } else {
+                        self.overview_mcp_open = !self.overview_mcp_open;
+                    }
+                    self.overview.mcp_open = self.overview_mcp_open;
+                    self.hits.invalidate();
+                    Ok(None)
+                } else {
+                    Ok(Some("/mcp".into()))
+                }
+            }
             input::HitTarget::DismissNotice => {
                 self.notice.clear();
                 Ok(None)
@@ -4038,6 +4185,7 @@ impl Screen {
             }
             input::HitTarget::DetailsToggle(_)
             | input::HitTarget::ReasoningToggle(_)
+            | input::HitTarget::LiveReasoningToggle
             | input::HitTarget::ToolsToggle(_)
             | input::HitTarget::ToolItemToggle(_)
             | input::HitTarget::ScrollLatest => {
@@ -4266,12 +4414,16 @@ impl Screen {
     }
 
     fn toggle_latest_reasoning(&mut self) {
+        if self.last_streaming && self.live_reasoning_active {
+            self.live_reasoning_open = !self.live_reasoning_open;
+            return;
+        }
         if let Some(key) = self.last_summary_key {
             self.details.toggle_reasoning(key);
         } else {
             self.notice(tr!(
-                "Провайдер не передал пояснение рассуждений.",
-                "The provider did not return a reasoning summary."
+                "У этого ответа нет рассуждений.",
+                "This response has no reasoning."
             ));
         }
     }
@@ -4280,6 +4432,9 @@ impl Screen {
         match target {
             input::HitTarget::DetailsToggle(key) => self.details.toggle_group(key),
             input::HitTarget::ReasoningToggle(key) => self.details.toggle_reasoning(key),
+            input::HitTarget::LiveReasoningToggle => {
+                self.live_reasoning_open = !self.live_reasoning_open;
+            }
             input::HitTarget::ToolsToggle(key) => self.details.toggle_tools(key),
             input::HitTarget::ToolItemToggle(key) => self.details.toggle_tool(key),
             input::HitTarget::ScrollLatest => {
@@ -4322,6 +4477,15 @@ impl Screen {
             },
         };
         self.history_focus = self.history_actions.get(next).cloned();
+    }
+
+    fn composer_content_width(&self) -> usize {
+        let ed_w = usize::from(self.layout.editor.w);
+        if ed_w < 8 {
+            72
+        } else {
+            ed_w.saturating_sub(8).max(4)
+        }
     }
 
     pub(in crate::native) fn draw_draft(&mut self, layout: &layout::Layout) -> Result<()> {
@@ -5223,8 +5387,11 @@ impl Screen {
             self.draw(history, None, model, directory)?;
             let collapsed = self.pending_questions.as_ref().is_some_and(|(_, c)| *c);
             #[cfg(windows)]
-            if collapsed && wt_paste::enabled() && !event::poll(Duration::from_millis(12))? {
-                while !self.check_image_chord() && !event::poll(Duration::from_millis(12))? {}
+            if collapsed && wt_paste::enabled() && !poll_terminal_event(Duration::from_millis(12))?
+            {
+                while !self.check_image_chord() && !poll_terminal_event(Duration::from_millis(12))?
+                {
+                }
                 continue;
             }
             let ev = read_ui_event()?;
@@ -5364,6 +5531,12 @@ impl Screen {
                             #[cfg(windows)]
                             _ if is_composer_paste_key(key) => {
                                 self.paste_clipboard();
+                            }
+                            KeyCode::Up => {
+                                self.draft.move_up(self.composer_content_width());
+                            }
+                            KeyCode::Down => {
+                                self.draft.move_down(self.composer_content_width());
                             }
                             KeyCode::Left => self.draft.left(),
                             KeyCode::Right => self.draft.right(),
@@ -5744,6 +5917,8 @@ impl Screen {
             }
             let anim = self.effective_animations();
             let anim_tabs = anim != super::settings::AnimationMode::Off;
+            let marquee_tick = self.tab_marquee_epoch.elapsed().as_millis() / 125;
+            let mut any_marquee = false;
             let raw_p = theme::raw_palette();
             let peak = motion::shimmer_peak(&raw_p);
             for (j, item) in items.iter().enumerate().take(last).skip(first) {
@@ -5787,7 +5962,17 @@ impl Screen {
                 } else {
                     ""
                 };
-                let shown = clip(&format!("{prefix}{raw_title}"), body_w.saturating_sub(3));
+                let title_w = body_w.saturating_sub(3).max(1);
+                let full_title = format!("{prefix}{raw_title}");
+                let overflows = full_title.width() > title_w;
+                if overflows {
+                    any_marquee = true;
+                }
+                let shown = if overflows && anim_tabs {
+                    overview::task_label(&full_title, title_w, marquee_tick)
+                } else {
+                    clip(&full_title, title_w)
+                };
                 let text_style = if item.conflict {
                     Style::fg(render::WARN).with_bg(bg).bold()
                 } else if item.temporary && mark == " " {
@@ -5926,6 +6111,10 @@ impl Screen {
                 &tabs,
                 tab_w,
             )?;
+            self.tab_marquee = any_marquee;
+            self.tab_marquee_tick = marquee_tick;
+        } else {
+            self.tab_marquee = false;
         }
 
         Ok(())
@@ -5959,8 +6148,8 @@ impl Screen {
                         fg: Some(color),
                         bg: Some(raw_p.surface),
                         bold: true,
-                        reversed: false,
                         literal_colors: true,
+                        ..Style::plain()
                     }
                 };
                 put_line(
@@ -5998,12 +6187,17 @@ impl Screen {
             || self.layout.tabs.h == 0
             || self.status.is_some()
             || self.panel_frame.is_some()
-            || !self
-                .tab_bar
-                .iter()
-                .any(|t| t.busy && !t.asking && !t.conflict)
-            || self.tab_phase == (self.tab_clock.elapsed().as_millis() / 100) as u64
         {
+            return Ok(());
+        }
+        let busy_due = self
+            .tab_bar
+            .iter()
+            .any(|t| t.busy && !t.asking && !t.conflict)
+            && self.tab_phase != (self.tab_clock.elapsed().as_millis() / 100) as u64;
+        let marquee_due = self.tab_marquee
+            && self.tab_marquee_tick != self.tab_marquee_epoch.elapsed().as_millis() / 125;
+        if !busy_due && !marquee_due {
             return Ok(());
         }
         self.hits.remove_row(self.layout.tabs.y);
@@ -6370,7 +6564,10 @@ impl Screen {
                     diagnose: self.diagnose,
                     recovery: self.recovery,
                     temporary: self.temporary,
+                    available_update: self.available_update.as_deref(),
+                    hovered_id: self.hovered_id,
                 },
+                &mut self.hits,
             )?;
             self.logo_rect = logo_rect;
             if logo_rect.is_some() {
@@ -6416,6 +6613,10 @@ impl Screen {
                             .map_or(0, |summary| summary.len())
                     })
                     .sum(),
+                reasoning_bytes: history
+                    .iter()
+                    .map(|message| message.reasoning.as_deref().map_or(0, str::len))
+                    .sum(),
                 receipts_sig,
                 reply_metrics: self.reply_metrics,
                 details_version: self.details.version(),
@@ -6451,8 +6652,8 @@ impl Screen {
                     self.history_focus = None;
                 }
             }
-            // During live streaming, NEVER render raw internal reasoning; only stream assistant text.
-            if let Some((text, _reasoning)) = pending
+            let live_reasoning = pending.map(|(_, r)| r).unwrap_or("");
+            if let Some((text, _)) = pending
                 && !text.is_empty()
             {
                 let tail_hash = hash_tail(text);
@@ -6474,13 +6675,30 @@ impl Screen {
                 && self.turn.is_some()
                 && self.pending_cache.is_none()
                 && self.pending_questions.is_none();
-            let activity = waiting.then(|| self.activity_line(hist_w));
-            let pending_lines: &[Line] = self
-                .pending_cache
-                .as_ref()
-                .map_or(activity.as_slice(), |pc| pc.lines.as_slice());
+            let mut pending_rows: Vec<(Line, Option<input::HitTarget>)> = Vec::new();
+            if let Some(pc) = &self.pending_cache {
+                self.live_reasoning_active = false;
+                pending_rows.extend(pc.lines.iter().cloned().map(|l| (l, None)));
+            } else if waiting {
+                pending_rows.push((self.activity_line(hist_w), None));
+                if self.active_tool.is_none()
+                    && self.stream_tool.is_none()
+                    && !live_reasoning.trim().is_empty()
+                {
+                    self.live_reasoning_active = true;
+                    pending_rows.extend(live_reasoning_preview(
+                        live_reasoning,
+                        hist_w,
+                        self.live_reasoning_open,
+                    ));
+                } else {
+                    self.live_reasoning_active = false;
+                }
+            } else {
+                self.live_reasoning_active = false;
+            }
             let cached_len = self.cache.as_ref().map_or(0, |cache| cache.rows.len());
-            let total = cached_len + pending_lines.len();
+            let total = cached_len + pending_rows.len();
             let max_scroll = total.saturating_sub(hist_h);
             let start = if self.scroll > 0 {
                 if let Some(anchor) = self.scroll_anchor
@@ -6520,7 +6738,7 @@ impl Screen {
                         .rows
                         .iter()
                         .map(|r| &r.line)
-                        .chain(pending_lines.iter())
+                        .chain(pending_rows.iter().map(|(l, _)| l))
                         .skip(start)
                         .take(hist_h)
                         .cloned()
@@ -6549,9 +6767,18 @@ impl Screen {
                     } else {
                         put_line(&mut self.frame_out, hist_x, hist_y + row, line, hist_w)?;
                     }
-                    if let Some(hist_row) = cache.rows.get(start + row)
-                        && let Some(target) = &hist_row.action
-                    {
+                    let abs_idx = start + row;
+                    let target = cache
+                        .rows
+                        .get(abs_idx)
+                        .and_then(|hist_row| hist_row.action.as_ref())
+                        .or_else(|| {
+                            abs_idx
+                                .checked_sub(cached_len)
+                                .and_then(|pi| pending_rows.get(pi))
+                                .and_then(|(_, action)| action.as_ref())
+                        });
+                    if let Some(target) = target {
                         self.hits.push(
                             layout::Rect::new(
                                 frame.history.x,
@@ -6647,10 +6874,15 @@ impl Screen {
         }
 
         if let Some(y) = notice_y {
+            let notice_is_mcp = notice_dismissible && notice.starts_with("MCP:");
             let notice_hov = notice_dismissible && self.is_hovered(1028);
             let mut line = Line::of(
                 notice,
-                if notice_warn && !notice_hov {
+                if notice_is_mcp && notice_hov {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                } else if notice_is_mcp && self.overview_mcp_open && frame.rail.is_some() {
+                    Style::brand()
+                } else if notice_warn && !notice_hov {
                     Style::fg(render::WARN)
                 } else if notice_hov {
                     Style::fg(render::FG).with_bg(render::CHIP_BG)
@@ -6668,7 +6900,11 @@ impl Screen {
                 self.hits.push(
                     layout::Rect::new(hist_x as u16, y as u16, nw as u16, 1),
                     1028,
-                    input::HitTarget::DismissNotice,
+                    if notice_is_mcp {
+                        input::HitTarget::McpStatusButton
+                    } else {
+                        input::HitTarget::DismissNotice
+                    },
                 );
             }
         }
@@ -7044,7 +7280,21 @@ impl Screen {
                     );
                 } else {
                     let show_ctx_in_hints = frame.rail.is_none();
-                    let ctx_reserve = if show_ctx_in_hints { 11 } else { 2 };
+                    let ctx_reserve = if show_ctx_in_hints { 11 } else { 1 };
+                    let update_badge = (!self.last_start_screen)
+                        .then_some(self.available_update.as_deref())
+                        .flatten()
+                        .map(|ver| {
+                            let full =
+                                trf!("↑ Обновление {ver} · /update", "↑ Update {ver} · /update");
+                            let mid = format!("↑ {ver} · /update");
+                            let short = "↑ /update".to_owned();
+                            (full, mid, short)
+                        });
+                    let update_min_reserve = update_badge
+                        .as_ref()
+                        .map_or(0, |(_, _, short)| short.width() + 3);
+                    let right_reserve = ctx_reserve + update_min_reserve;
                     let hovered_id = self.hovered_id;
                     let hint_style = |id: u64| {
                         if hovered_id == Some(id) {
@@ -7066,7 +7316,7 @@ impl Screen {
                     } else {
                         tr!("Alt+S Обзор", "Alt+S Overview")
                     };
-                    if hints.width() + 3 + ov_label.width() + ctx_reserve <= hint_w {
+                    if hints.width() + 3 + ov_label.width() + right_reserve <= hint_w {
                         hints.push("   ", Style::plain());
                         let ov_x = frame.hints.x + hints.width() as u16;
                         hints.push(ov_label, hint_style(1031));
@@ -7088,8 +7338,12 @@ impl Screen {
                             input::HitTarget::AccessButton,
                         ),
                     ];
+                    let extra_reserve = ctx_reserve
+                        + update_badge
+                            .as_ref()
+                            .map_or(0, |(full, _, _)| full.width() + 3);
                     for (extra, id, target) in extra_items {
-                        if hints.width() + 3 + extra.width() + ctx_reserve <= hint_w {
+                        if hints.width() + 3 + extra.width() + extra_reserve <= hint_w {
                             hints.push("   ", Style::plain());
                             let ex_x = frame.hints.x + hints.width() as u16;
                             hints.push(extra, hint_style(id));
@@ -7097,6 +7351,44 @@ impl Screen {
                                 layout::Rect::new(ex_x, frame.hints.y, extra.width() as u16, 1),
                                 id,
                                 target,
+                            );
+                        }
+                    }
+                    if let Some((full, mid, short)) = update_badge {
+                        let ctx_w = if show_ctx_in_hints {
+                            render::context_indicator(self.hints.pct, self.hints.over).width() + 2
+                        } else {
+                            1
+                        };
+                        let avail = hint_w.saturating_sub(hints.width() + 2 + ctx_w);
+                        let chosen = if full.width() <= avail {
+                            Some(full)
+                        } else if mid.width() <= avail {
+                            Some(mid)
+                        } else if short.width() <= avail {
+                            Some(short)
+                        } else {
+                            None
+                        };
+                        if let Some(badge_text) = chosen {
+                            let badge_w = badge_text.width();
+                            let badge_start = hint_w.saturating_sub(ctx_w + badge_w);
+                            if badge_start > hints.width() {
+                                hints.pad_to(badge_start, Style::plain());
+                            } else {
+                                hints.push("  ", Style::plain());
+                            }
+                            let badge_x = frame.hints.x + hints.width() as u16;
+                            let style = if hovered_id == Some(1045) {
+                                Style::fg(render::BG).with_bg(render::WARN).bold()
+                            } else {
+                                Style::fg(render::WARN).bold()
+                            };
+                            hints.push(badge_text, style);
+                            self.hits.push(
+                                layout::Rect::new(badge_x, frame.hints.y, badge_w as u16, 1),
+                                1045,
+                                input::HitTarget::StartAction("/update"),
                             );
                         }
                     }
@@ -7397,6 +7689,7 @@ impl Screen {
             "{}…",
             self.active_tool
                 .as_deref()
+                .or(self.stream_tool.as_deref())
                 .unwrap_or(tr!("Думаю", "Thinking"))
         );
         let mut row = Line::new();
@@ -7447,7 +7740,7 @@ impl Screen {
         let elapsed = render::dur(self.turn_elapsed_secs());
         let stage = if self.active_tool.is_some() {
             tr!("Работаю", "Working")
-        } else if turn.writing {
+        } else if turn.writing || self.stream_tool.is_some() {
             tr!("Пишу", "Writing")
         } else {
             tr!("Думаю", "Thinking")
@@ -7954,13 +8247,13 @@ impl Screen {
                 if opening_fresh
                     && self.effective_animations() == super::settings::AnimationMode::Full
                     && rows.len() >= 5
-                    && !event::poll(Duration::ZERO)?
+                    && !poll_terminal_event(Duration::ZERO)?
                 {
                     let total_h = rows.len();
                     let bottom = top + total_h;
                     let mut prev_h = 0usize;
                     for pct in [45usize, 75, 92] {
-                        if event::poll(Duration::ZERO)? {
+                        if poll_terminal_event(Duration::ZERO)? {
                             break;
                         }
                         let step_h = ((total_h * pct) / 100).max(3).min(total_h - 1);
@@ -7976,7 +8269,7 @@ impl Screen {
                         put_line(&mut out, left, bottom - 1, &rows[total_h - 1], panel_width)?;
                         queue!(out, Hide, EndSynchronizedUpdate)?;
                         out.flush()?;
-                        if event::poll(Duration::from_millis(18))? {
+                        if poll_terminal_event(Duration::from_millis(18))? {
                             queue!(out, BeginSynchronizedUpdate)?;
                             break;
                         }
@@ -8024,7 +8317,7 @@ impl Screen {
         let release = cfg!(windows);
         #[cfg(unix)]
         let release = release || self.enhanced_keys;
-        while event::poll(Duration::ZERO)? {
+        while poll_terminal_event(Duration::ZERO)? {
             let ev = read_terminal_event()?;
             if let Event::Key(key) = ev {
                 if key.kind == KeyEventKind::Release {
@@ -8125,19 +8418,31 @@ impl Screen {
                 "Неизвестная команда. /help — справка.",
                 "Unknown command. See /help."
             ));
-        } else if self.deferred.is_some() {
-            self.draft.prepend_queued(Draft::from_text(&input));
-            self.notice(tr!(
-                "Уже есть отложенная команда. Новая осталась в поле ввода.",
-                "A command is pending. The new one stays in the editor."
+            return;
+        }
+        let cmd_name = input.split_whitespace().next().unwrap_or_default();
+        if self.deferred.as_deref() == Some(input.trim()) {
+            self.notice(&trf!(
+                "Команда {} уже откроется после ответа.",
+                "{} is already scheduled after the reply.",
+                cmd_name
+            ));
+            return;
+        }
+        let replaced = self.deferred.is_some();
+        self.deferred = Some(input.trim().to_owned());
+        if replaced {
+            self.notice(&trf!(
+                "Отложенная команда обновлена: после ответа откроется {}",
+                "Pending command updated: after reply {}",
+                cmd_name
             ));
         } else {
             self.notice(&trf!(
                 "После ответа откроется {}",
                 "After reply: {}",
-                input.split_whitespace().next().unwrap_or_default()
+                cmd_name
             ));
-            self.deferred = Some(input);
         }
     }
 
@@ -8375,6 +8680,150 @@ impl Screen {
         }
     }
 
+    pub fn choose_columns(
+        &mut self,
+        title: &str,
+        rows: &[(String, String)],
+    ) -> Result<Option<usize>> {
+        if let Some(headless) = &self.headless {
+            headless.declined(title);
+            return Ok(None);
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut selected = rows
+            .iter()
+            .position(|(left, _)| left.starts_with('●'))
+            .unwrap_or(0);
+        let mut scroll = 0usize;
+        let mut click = PanelClick::default();
+        loop {
+            let visible_cap = self.panel_visible_cap()?.max(1);
+            scroll = scroll
+                .min(selected)
+                .max(selected.saturating_add(1).saturating_sub(visible_cap))
+                .min(rows.len().saturating_sub(visible_cap));
+            let inner = self.panel_inner_width()?;
+            let lines: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, (left, right))| {
+                    let on = index == selected;
+                    let pad_style = if on {
+                        Style::plain().with_bg(render::CHIP_BG)
+                    } else {
+                        Style::plain()
+                    };
+                    let right_clip = if right.is_empty() || inner < 18 {
+                        String::new()
+                    } else {
+                        clip(right, (inner / 3).max(8))
+                    };
+                    let right_w = right_clip.width();
+                    let left_cap =
+                        inner.saturating_sub(3 + if right_w > 0 { right_w + 2 } else { 0 });
+                    let left_text = clip(left, left_cap.max(4));
+                    let mut row = Line::new();
+                    if on {
+                        row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                        row.push(&left_text, Style::brand().with_bg(render::CHIP_BG).bold());
+                    } else {
+                        row.push("   ", Style::plain());
+                        row.push(&left_text, Style::fg(render::FG));
+                    }
+                    if right_w > 0 {
+                        let target = inner.saturating_sub(right_w);
+                        if row.width() < target {
+                            row.pad_to(target, pad_style);
+                        } else {
+                            row.push("  ", pad_style);
+                        }
+                        let right_style = if on {
+                            Style::fg(render::FG).with_bg(render::CHIP_BG)
+                        } else {
+                            Style::dim()
+                        };
+                        row.push(&right_clip, right_style);
+                    }
+                    if on && row.width() < inner {
+                        row.pad_to(inner, pad_style);
+                    }
+                    row
+                })
+                .collect();
+            let panel = self.draw_panel(
+                title,
+                tr!(
+                    "↑↓ — выбор · Enter — открыть · Esc — назад",
+                    "↑↓ select · Enter open · Esc back"
+                ),
+                &lines,
+                scroll,
+                None,
+            )?;
+            scroll = panel.scroll;
+            match self.read_panel_event(&panel)? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Up => {
+                            selected = (selected + rows.len() - 1) % rows.len();
+                        }
+                        KeyCode::Down => selected = (selected + 1) % rows.len(),
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = rows.len() - 1,
+                        KeyCode::PageUp => selected = selected.saturating_sub(panel.visible.max(1)),
+                        KeyCode::PageDown => {
+                            selected = (selected + panel.visible.max(1)).min(rows.len() - 1)
+                        }
+                        KeyCode::Char(c @ '1'..='9') => {
+                            let idx = (c as u8 - b'1') as usize;
+                            if idx < rows.len() {
+                                return Ok(Some(idx));
+                            }
+                        }
+                        KeyCode::Enter => return Ok(Some(selected)),
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => selected = (selected + 1).min(rows.len() - 1),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && row < rows.len()
+                        {
+                            selected = row;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(row)) if row < rows.len() => {
+                                return Ok(Some(row));
+                            }
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(None),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
+                _ => {}
+            }
+        }
+    }
+
     pub fn tool_background(
         &mut self,
         history: &[Message],
@@ -8474,13 +8923,14 @@ impl Screen {
                     super::provider::Delta::Content(s) | super::provider::Delta::Reasoning(s) => {
                         s.len()
                     }
+                    super::provider::Delta::ToolStream { .. } => 0,
                 };
                 if let Some(b) = &mut self.compaction {
                     b.streamed_bytes = b.streamed_bytes.saturating_add(bytes);
                 }
                 dirty = true;
             }
-            if event::poll(Duration::from_millis(45))? {
+            if poll_terminal_event(Duration::from_millis(45))? {
                 match read_terminal_event()? {
                     Event::Key(key) if key.kind == KeyEventKind::Release => {
                         if key.code == KeyCode::Esc {
@@ -8562,7 +9012,7 @@ impl Screen {
             let slice = until
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(40));
-            if event::poll(slice)? {
+            if poll_terminal_event(slice)? {
                 // Leave the user's key/click in the queue and dismiss the beat immediately.
                 break;
             }
@@ -9127,6 +9577,15 @@ impl Screen {
         label: &str,
         task: impl FnOnce(&std::sync::atomic::AtomicBool) -> Result<T> + Send + 'static,
     ) -> Result<Option<Result<T>>> {
+        self.wait_for_web_with_timeout(label, super::web::TIMEOUT, task)
+    }
+
+    pub(super) fn wait_for_web_with_timeout<T: Send + 'static>(
+        &mut self,
+        label: &str,
+        timeout: Duration,
+        task: impl FnOnce(&std::sync::atomic::AtomicBool) -> Result<T> + Send + 'static,
+    ) -> Result<Option<Result<T>>> {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -9148,7 +9607,7 @@ impl Screen {
                 cancel.store(true, Ordering::Relaxed);
                 return stop.map(|_| None);
             }
-            if started.elapsed() >= super::web::TIMEOUT && !worker.is_finished() {
+            if started.elapsed() >= timeout && !worker.is_finished() {
                 cancel.store(true, Ordering::Relaxed);
                 return Ok(Some(Err(anyhow::anyhow!(tr!(
                     "Веб-запрос занял слишком много времени. Проверь соединение и настройку /search.",
@@ -9182,7 +9641,7 @@ impl Screen {
                 (started.elapsed().as_millis() / 80) as u64
             }
         };
-        if !event::poll(Duration::from_millis(55))? {
+        if !poll_terminal_event(Duration::from_millis(55))? {
             let next_phase = current_phase(self.effective_animations());
             if next_phase != *last_phase {
                 *last_phase = next_phase;
@@ -9749,13 +10208,31 @@ impl Screen {
             .iter()
             .position(|&item| item == current)
             .unwrap_or_default();
+        let mut scroll = 0usize;
         let mut click = PanelClick::default();
+        let label_col = theme::Theme::ALL
+            .iter()
+            .map(|item| UnicodeWidthStr::width(item.label()))
+            .max()
+            .unwrap_or(18)
+            .max(18);
         loop {
+            let visible_cap = self.panel_visible_cap()?.max(1);
+            scroll = scroll
+                .min(selected)
+                .max(selected.saturating_add(1).saturating_sub(visible_cap))
+                .min(theme::Theme::ALL.len().saturating_sub(visible_cap));
+            let active_chip_bg = theme::raw_palette().chip_bg;
             let rows: Vec<_> = theme::Theme::ALL
                 .iter()
                 .enumerate()
                 .map(|(index, &item)| {
                     let on = index == selected;
+                    let row_plain = if on {
+                        Style::plain().with_bg(render::CHIP_BG)
+                    } else {
+                        Style::plain()
+                    };
                     let mut line = if on {
                         Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
                     } else {
@@ -9770,19 +10247,33 @@ impl Screen {
                             Style::dim()
                         },
                     );
-                    let mut label_style = item.preview(Style::brand().bold());
-                    if on {
-                        label_style = label_style.with_bg(render::CHIP_BG);
-                    }
-                    line.push(item.label(), label_style);
-                    line.push(
-                        "  ",
-                        if on {
-                            Style::plain().with_bg(render::CHIP_BG)
-                        } else {
-                            Style::plain()
-                        },
-                    );
+                    let p = item.palette();
+                    let label = item.label();
+                    let label_style = Style {
+                        fg: Some(p.focus),
+                        bg: on.then_some(active_chip_bg),
+                        bold: true,
+                        literal_colors: true,
+                        ..Style::plain()
+                    };
+                    line.push(label, label_style);
+                    let pad = label_col
+                        .saturating_sub(UnicodeWidthStr::width(label))
+                        .saturating_add(2);
+                    line.push(" ".repeat(pad), row_plain);
+                    let swatch = |fg, bg| Style {
+                        fg: Some(fg),
+                        bg,
+                        literal_colors: true,
+                        ..Style::plain()
+                    };
+                    line.push(" Aa ", swatch(p.fg, Some(p.bg)));
+                    line.push(" ", row_plain);
+                    line.push("██", swatch(p.focus, on.then_some(active_chip_bg)));
+                    line.push("██", swatch(p.warn, on.then_some(active_chip_bg)));
+                    line.push("██", swatch(p.add, on.then_some(active_chip_bg)));
+                    line.push("██", swatch(p.del, on.then_some(active_chip_bg)));
+                    line.push(" ", row_plain);
                     line.push(
                         " code ",
                         item.preview(Style::fg(render::CODEFG).with_bg(render::CODE)),
@@ -9797,9 +10288,10 @@ impl Screen {
                     "↑↓ Select · Enter Apply · Esc Back"
                 ),
                 &rows,
-                selected.saturating_sub(1),
+                scroll,
                 None,
             )?;
+            scroll = panel.scroll;
             match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
@@ -10082,7 +10574,7 @@ impl Screen {
             return Ok(ReviewOutcome::DeclineStep);
         }
         // Drain stale buffered events without discarding an Esc/Ctrl+C stop request!
-        while event::poll(Duration::ZERO)? {
+        while poll_terminal_event(Duration::ZERO)? {
             let ev = read_terminal_event()?;
             if in_turn && let Event::Key(key) = ev {
                 if key.kind == KeyEventKind::Release {
@@ -11025,11 +11517,349 @@ fn is_paste_key(event: &Event) -> bool {
     is_paste_key_event(*key)
 }
 
-fn read_terminal_event() -> io::Result<Event> {
-    let ev = event::read()?;
+#[cfg(windows)]
+thread_local! {
+    static PENDING_EVENTS: std::cell::RefCell<std::collections::VecDeque<Event>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn poll_terminal_event(timeout: Duration) -> io::Result<bool> {
     #[cfg(windows)]
-    wt_paste::track(&ev);
-    Ok(ev)
+    {
+        wt_paste::note_paste_chord();
+        if PENDING_EVENTS.with_borrow(|q| !q.is_empty()) {
+            return Ok(true);
+        }
+    }
+    event::poll(timeout)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn paste_body_char(event: &Event) -> Option<char> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(ch)
+            if !ch.is_control()
+                && (key.modifiers == KeyModifiers::NONE
+                    || key.modifiers == KeyModifiers::SHIFT) =>
+        {
+            Some(ch)
+        }
+        KeyCode::Tab if key.modifiers == KeyModifiers::NONE => Some('\t'),
+        KeyCode::Enter if key.modifiers == KeyModifiers::NONE => Some('\n'),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_clipboard_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push('\t'),
+            other if !other.is_control() => out.push(other),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Classifies a buffered burst of Win32 key events as a pasted string (`Some((text, expected_len))`)
+/// vs normal typing (`None`). On Windows, `crossterm` reads Win32 `INPUT_RECORD`s and never produces
+/// `Event::Paste`, so Windows Terminal / Conhost pastes arrive as raw key events — often split across
+/// multiple ConPTY chunks — where `\r`/`\n` becomes `KeyCode::Enter`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_windows_paste_burst(
+    burst: &[Event],
+    chord_recent: bool,
+    clipboard: impl FnOnce() -> Option<String>,
+) -> Option<(String, Option<usize>)> {
+    if burst.is_empty() {
+        return None;
+    }
+    let mut text = String::with_capacity(burst.len());
+    let mut has_enter = false;
+    let mut chars_after_enter = false;
+    for ev in burst {
+        let ch = paste_body_char(ev)?;
+        if has_enter {
+            chars_after_enter = true;
+        }
+        if ch == '\n' {
+            has_enter = true;
+        }
+        text.push(ch);
+    }
+    // 1. Multi-line buffered burst (e.g. `line1\rline2` or `\r\r`): always a paste.
+    if chars_after_enter {
+        return Some((text, None));
+    }
+    // 2. Active Ctrl+V / Shift+Insert paste chord with 2+ buffered chars: paste.
+    if chord_recent && burst.len() >= 2 {
+        let expected = clipboard()
+            .map(|c| normalize_clipboard_match(&c))
+            .filter(|c| c.starts_with(&text) && c.len() > text.len())
+            .map(|c| c.len());
+        return Some((text, expected));
+    }
+    // 3. Clipboard prefix/match check:
+    //    - First chunk of a large/multi-line Windows Terminal paste before its first `\r`
+    //      (e.g. "Create a highly realistic, " followed milliseconds later by 200+ lines).
+    //    - Standalone trailing Enter right after Ctrl+V, or burst ending in Enter matching
+    //      clipboard text containing a newline (catches `"line\r\n"` & right-click paste
+    //      without breaking normal Enter or ConPTY `send("hello\r")` tests).
+    let check_clipboard = burst.len() >= 3 || (has_enter && (burst.len() >= 2 || chord_recent));
+    if check_clipboard && let Some(raw_clip) = clipboard() {
+        let clip = normalize_clipboard_match(&raw_clip);
+        if !has_enter {
+            if !clip.is_empty()
+                && clip.starts_with(&text)
+                && (clip.len() > text.len() || clip.contains('\n') || clip.len() >= 32)
+            {
+                return Some((text, Some(clip.len())));
+            }
+        } else if clip.contains('\n') {
+            if burst.len() == 1 {
+                return Some((text, None));
+            }
+            let trimmed_clip = clip.trim_end_matches('\n');
+            let trimmed_text = text.trim_end_matches('\n');
+            if clip == text
+                || clip.starts_with(&text)
+                || (!trimmed_text.is_empty() && trimmed_clip == trimmed_text)
+            {
+                return Some((text, Some(clip.len())));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_non_esc_release(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Key(KeyEvent {
+            kind: KeyEventKind::Release,
+            code,
+            ..
+        }) if *code != KeyCode::Esc
+    )
+}
+
+#[cfg(windows)]
+fn read_terminal_event() -> io::Result<Event> {
+    if let Some(queued) = PENDING_EVENTS.with_borrow_mut(|q| q.pop_front()) {
+        wt_paste::track(&queued);
+        return Ok(queued);
+    }
+    wt_paste::note_paste_chord();
+    let first = event::read()?;
+    wt_paste::track(&first);
+    let chord_recent = wt_paste::paste_chord_recent(Duration::from_millis(140));
+
+    // Handle leaked raw VT bracketed-paste sequences (`ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~`).
+    if matches!(
+        first,
+        Event::Key(KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            kind,
+            ..
+        }) if kind != KeyEventKind::Release
+    ) && event::poll(Duration::ZERO)?
+    {
+        const START_SEQ: [char; 5] = ['[', '2', '0', '0', '~'];
+        let mut peeked = Vec::new();
+        let mut matched = 0usize;
+        while matched < START_SEQ.len() && event::poll(Duration::ZERO)? {
+            let ev = event::read()?;
+            wt_paste::track(&ev);
+            if is_non_esc_release(&ev) {
+                continue;
+            }
+            if paste_body_char(&ev) == Some(START_SEQ[matched]) {
+                matched += 1;
+                peeked.push(ev);
+            } else {
+                peeked.push(ev);
+                break;
+            }
+        }
+        if matched == START_SEQ.len() {
+            let mut body = String::new();
+            let mut trailing = Vec::new();
+            let mut esc_tail = String::new();
+            let mut in_esc = false;
+            while body.len() < super::draft::MESSAGE_LIMIT
+                && event::poll(Duration::from_millis(12))?
+            {
+                let ev = event::read()?;
+                wt_paste::track(&ev);
+                if is_non_esc_release(&ev) {
+                    continue;
+                }
+                if matches!(
+                    ev,
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Esc,
+                        modifiers: KeyModifiers::NONE,
+                        kind,
+                        ..
+                    }) if kind != KeyEventKind::Release
+                ) {
+                    in_esc = true;
+                    esc_tail.clear();
+                    continue;
+                }
+                if in_esc {
+                    if let Some(ch) = paste_body_char(&ev) {
+                        esc_tail.push(ch);
+                        if esc_tail == "[201~" {
+                            break;
+                        }
+                        if !"[201~".starts_with(&esc_tail) {
+                            body.push_str(&esc_tail);
+                            esc_tail.clear();
+                            in_esc = false;
+                        }
+                    } else {
+                        trailing.push(ev);
+                        break;
+                    }
+                } else if let Some(ch) = paste_body_char(&ev) {
+                    body.push(ch);
+                } else {
+                    trailing.push(ev);
+                    break;
+                }
+            }
+            if !trailing.is_empty() {
+                PENDING_EVENTS.with_borrow_mut(|q| q.extend(trailing));
+            }
+            return Ok(Event::Paste(body));
+        }
+        if !peeked.is_empty() {
+            PENDING_EVENTS.with_borrow_mut(|q| q.extend(peeked));
+        }
+        return Ok(first);
+    }
+
+    if paste_body_char(&first).is_none() {
+        return Ok(first);
+    }
+    let is_first_enter = matches!(
+        first,
+        Event::Key(KeyEvent {
+            code: KeyCode::Enter,
+            ..
+        })
+    );
+    if is_first_enter && !chord_recent && !event::poll(Duration::ZERO)? {
+        return Ok(first);
+    }
+
+    let mut burst = vec![first];
+    let mut trailing = Vec::new();
+    while burst.len() < 131_072 && event::poll(Duration::ZERO)? {
+        let ev = event::read()?;
+        wt_paste::track(&ev);
+        if is_non_esc_release(&ev) {
+            continue;
+        }
+        if paste_body_char(&ev).is_some() {
+            burst.push(ev);
+        } else {
+            trailing.push(ev);
+            break;
+        }
+    }
+    // If 2+ printable keys arrived simultaneously (0 ms gap), allow a 4 ms settle window so the
+    // first ConPTY chunk finishes arriving before classification (zero latency on human typing).
+    if burst.len() >= 2 && trailing.is_empty() && event::poll(Duration::from_millis(4))? {
+        while burst.len() < 131_072 && event::poll(Duration::ZERO)? {
+            let ev = event::read()?;
+            wt_paste::track(&ev);
+            if is_non_esc_release(&ev) {
+                continue;
+            }
+            if paste_body_char(&ev).is_some() {
+                burst.push(ev);
+            } else {
+                trailing.push(ev);
+                break;
+            }
+        }
+    }
+
+    let chord_window = if burst.len() >= 2 {
+        Duration::from_millis(280)
+    } else {
+        Duration::from_millis(120)
+    };
+    let chord_now = chord_recent || wt_paste::paste_chord_recent(chord_window);
+    if let Some((mut pasted, expected_len)) =
+        classify_windows_paste_burst(&burst, chord_now, || selection::paste().ok().flatten())
+    {
+        // Stitch continuation chunks of large multi-line Windows Terminal pastes into one event.
+        let stitch_deadline = Instant::now() + Duration::from_millis(1500);
+        while trailing.is_empty()
+            && pasted.len() < super::draft::MESSAGE_LIMIT
+            && Instant::now() < stitch_deadline
+        {
+            let wait = if expected_len.is_some_and(|n| pasted.len() < n) {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(10)
+            };
+            if !event::poll(wait)? {
+                break;
+            }
+            while pasted.len() < super::draft::MESSAGE_LIMIT && event::poll(Duration::ZERO)? {
+                let ev = event::read()?;
+                wt_paste::track(&ev);
+                if is_non_esc_release(&ev) {
+                    continue;
+                }
+                if let Some(ch) = paste_body_char(&ev) {
+                    pasted.push(ch);
+                } else {
+                    trailing.push(ev);
+                    break;
+                }
+            }
+        }
+        if !trailing.is_empty() {
+            PENDING_EVENTS.with_borrow_mut(|q| q.extend(trailing));
+        }
+        return Ok(Event::Paste(pasted));
+    }
+
+    let mut iter = burst.into_iter();
+    let head = iter.next().expect("non-empty burst");
+    PENDING_EVENTS.with_borrow_mut(|q| {
+        q.extend(iter);
+        q.extend(trailing);
+    });
+    Ok(head)
+}
+
+#[cfg(not(windows))]
+fn read_terminal_event() -> io::Result<Event> {
+    event::read()
 }
 
 #[cfg(windows)]
@@ -11121,6 +11951,26 @@ fn apply_style(out: &mut impl Write, style: Style, current: &mut Style) -> io::R
             })
         )?;
     }
+    if style.italic != current.italic {
+        queue!(
+            out,
+            SetAttribute(if style.italic {
+                Attribute::Italic
+            } else {
+                Attribute::NoItalic
+            })
+        )?;
+    }
+    if style.crossed != current.crossed {
+        queue!(
+            out,
+            SetAttribute(if style.crossed {
+                Attribute::CrossedOut
+            } else {
+                Attribute::NotCrossedOut
+            })
+        )?;
+    }
     if style.fg != current.fg {
         queue!(out, SetForegroundColor(style.fg.unwrap_or(Color::Reset)))?;
     }
@@ -11175,10 +12025,93 @@ fn wanted_questions_height(q: &super::questions::Questions, terminal_height: u16
     (body as u16 + 2).clamp(7, 15)
 }
 
+fn live_reasoning_preview(
+    reasoning: &str,
+    width: usize,
+    open: bool,
+) -> Vec<(Line, Option<input::HitTarget>)> {
+    let trimmed = reasoning.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let total_raw_lines = trimmed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        .max(1);
+    let mut header = Line::of("  ", Style::plain());
+    header.push(if open { "⌄ " } else { "› " }, Style::brand());
+    header.push(tr!("Рассуждения", "Reasoning"), Style::dim().bold());
+    if !open {
+        let unit = if !crate::language::english() {
+            if total_raw_lines % 10 == 1 && total_raw_lines % 100 != 11 {
+                "строка"
+            } else if (2..=4).contains(&(total_raw_lines % 10))
+                && !(12..=14).contains(&(total_raw_lines % 100))
+            {
+                "строки"
+            } else {
+                "строк"
+            }
+        } else if total_raw_lines == 1 {
+            "line"
+        } else {
+            "lines"
+        };
+        header.push(format!("  ·  {total_raw_lines} {unit}"), Style::dim());
+    }
+    header.push("  ·  Alt+R", Style::dim());
+    let mut out = vec![(
+        header.truncate(width),
+        Some(input::HitTarget::LiveReasoningToggle),
+    )];
+    if !open {
+        return out;
+    }
+    // Keep wrapping O(1) by slicing the trailing 2 KiB on a valid UTF-8 boundary.
+    let mut tail_start = trimmed.len().saturating_sub(2048);
+    while tail_start > 0 && !trimmed.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let mut clipped = tail_start > 0;
+    let slice = if tail_start > 0 {
+        trimmed[tail_start..]
+            .find('\n')
+            .map_or(&trimmed[tail_start..], |i| &trimmed[tail_start + i + 1..])
+    } else {
+        trimmed
+    };
+    let wrap_w = width.saturating_sub(6).max(12);
+    let mut wrapped: Vec<Line> = Vec::new();
+    for raw in slice.lines() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        wrapped.extend(render::wrap(&Line::of(line, Style::dim()), wrap_w));
+    }
+    const MAX_LIVE_LINES: usize = 5;
+    if wrapped.len() > MAX_LIVE_LINES {
+        clipped = true;
+        let drop = wrapped.len() - MAX_LIVE_LINES;
+        wrapped.drain(..drop);
+    }
+    if clipped {
+        out.push((Line::of("    │ …", Style::dim()).truncate(width), None));
+    }
+    for line in wrapped {
+        let mut prefixed = Line::of("    │ ", Style::dim());
+        prefixed.extend(line);
+        out.push((prefixed.truncate(width), None));
+    }
+    out
+}
+
 fn history_hit_id(target: &input::HitTarget) -> u64 {
     match target {
         input::HitTarget::DetailsToggle(k) => 0x10_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
         input::HitTarget::ReasoningToggle(k) => 0x20_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
+        input::HitTarget::LiveReasoningToggle => 0x25_0000_0000,
         input::HitTarget::ToolsToggle(k) => 0x30_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
         input::HitTarget::ToolItemToggle(k) => 0x40_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
         input::HitTarget::ScrollLatest => 0x50_0000_0000,
@@ -11453,6 +12386,8 @@ mod tests {
             history_focus: None,
             last_details_key: None,
             last_summary_key: None,
+            live_reasoning_open: true,
+            live_reasoning_active: false,
             queued: None,
             queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
@@ -11495,6 +12430,7 @@ mod tests {
             picker: picker::Picker::default(),
             pending_questions: None,
             overview_wanted: true,
+            overview_mcp_open: false,
             overview: overview::OverviewData::default(),
             workspace_fold: overview::WorkspaceFold::Auto,
             chat_tasks_expanded: None,
@@ -11510,8 +12446,11 @@ mod tests {
             last_start_screen: false,
             start_hero_y: None,
             start_info: start::StartInfo::default(),
+            available_update: None,
+            update_rx: None,
             git_branch_cache: None,
             active_tool: None,
+            stream_tool: None,
             task_epoch: Instant::now(),
             task_tick: 0,
             task_rows: Vec::new(),
@@ -11535,6 +12474,9 @@ mod tests {
             resume_bg_poll: false,
             tab_clock: Instant::now(),
             tab_phase: 0,
+            tab_marquee: false,
+            tab_marquee_epoch: Instant::now(),
+            tab_marquee_tick: 0,
             tab_bar_has_closed: false,
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
@@ -11554,6 +12496,11 @@ mod tests {
         assert_eq!(screen.deferred.as_deref(), Some("/plugins"));
         assert_eq!(screen.queued.as_ref().unwrap().plain(), "confirmed");
         assert!(!screen.submit_queued);
+        // Repeated clicks/calls must never dump slash commands into the composer draft.
+        screen.defer_command("/plugins".into());
+        screen.defer_command("/browser".into());
+        assert_eq!(screen.deferred.as_deref(), Some("/browser"));
+        assert!(screen.draft.is_empty());
     }
 
     #[test]
@@ -12274,5 +13221,103 @@ mod tests {
             KeyCode::Char('v'),
             KeyModifiers::CONTROL | KeyModifiers::ALT
         )));
+    }
+
+    #[test]
+    fn windows_paste_burst_coalescer_prevents_auto_submit_and_preserves_normal_enter() {
+        let key_char = |c: char| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        let key_enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // 1. Multi-line buffered burst (line1\rline2) -> always coalesced into Event::Paste
+        let multi = vec![
+            key_char('a'),
+            key_char('b'),
+            key_enter(),
+            key_char('c'),
+            key_char('d'),
+        ];
+        assert_eq!(
+            classify_windows_paste_burst(&multi, false, || None),
+            Some(("ab\ncd".into(), None))
+        );
+
+        // 2. Single-line burst ending in Enter with recent Ctrl+V chord -> coalesced, never submits
+        let single_ctrl_v = vec![key_char('h'), key_char('i'), key_enter()];
+        assert_eq!(
+            classify_windows_paste_burst(&single_ctrl_v, true, || None),
+            Some(("hi\n".into(), None))
+        );
+
+        // 3. Single-line burst ending in Enter matching clipboard (e.g. right-click paste) -> coalesced
+        assert_eq!(
+            classify_windows_paste_burst(&single_ctrl_v, false, || Some("hi\r\n".into())),
+            Some(("hi\n".into(), Some(3)))
+        );
+
+        // 4. First chunk of a large multi-line Windows Terminal paste before its first `\r`
+        let chunk1: Vec<Event> = "Create a highly realistic, "
+            .chars()
+            .map(key_char)
+            .collect();
+        let full_clip = "Create a highly realistic, interactive 3D plush\r\nsecond line\r\nthird";
+        assert_eq!(
+            classify_windows_paste_burst(&chunk1, false, || Some(full_clip.into())),
+            Some((
+                "Create a highly realistic, ".into(),
+                Some(normalize_clipboard_match(full_clip).len())
+            ))
+        );
+
+        // 5. ConPTY-style `send("hi\r")` without Ctrl+V chord and without matching clipboard -> NOT paste
+        assert_eq!(
+            classify_windows_paste_burst(&single_ctrl_v, false, || Some("unrelated".into())),
+            None
+        );
+
+        // 6. Standalone Enter immediately after Ctrl+V when clipboard has NO newline -> submits normally
+        let lone_enter = vec![key_enter()];
+        assert_eq!(
+            classify_windows_paste_burst(&lone_enter, true, || Some("plain text".into())),
+            None
+        );
+        // 7. Standalone Enter immediately after Ctrl+V when clipboard HAS newline -> coalesced as paste
+        assert_eq!(
+            classify_windows_paste_burst(&lone_enter, true, || Some("line\r\n".into())),
+            Some(("\n".into(), None))
+        );
+    }
+
+    #[test]
+    fn paste_prompt_trims_single_line_trailing_newline_and_keeps_multiline() {
+        let mut screen = test_screen();
+        screen.paste_prompt("single line prompt\r\n");
+        assert_eq!(screen.draft.plain(), "single line prompt");
+
+        screen.draft.clear();
+        screen.paste_prompt("line 1\r\nline 2\r\n");
+        assert_eq!(screen.draft.plain(), "line 1\nline 2\n");
+    }
+
+    #[test]
+    fn live_reasoning_preview_omits_non_reasoning_and_caps_active_reasoning() {
+        // Non-reasoning model (ChatGPT / Gemini without thoughts) -> empty preview
+        assert!(live_reasoning_preview("", 80, true).is_empty());
+        assert!(live_reasoning_preview("   \n  ", 80, true).is_empty());
+
+        // Active reasoning -> header + capped 5-line tail when open, 1-line header when collapsed
+        let text = "line1\nline2\nline3\nline4\nline5\nline6\nline7";
+        let open_rows = live_reasoning_preview(text, 80, true);
+        assert_eq!(open_rows[0].1, Some(input::HitTarget::LiveReasoningToggle));
+        let rendered: Vec<String> = open_rows.iter().map(|(l, _)| l.plain_text()).collect();
+        assert!(rendered.iter().any(|l| l.contains("line7")));
+        assert!(!rendered.iter().any(|l| l.contains("line1")));
+        assert!(rendered.iter().any(|l| l.contains("…")));
+
+        let closed_rows = live_reasoning_preview(text, 80, false);
+        assert_eq!(closed_rows.len(), 1);
+        assert_eq!(
+            closed_rows[0].1,
+            Some(input::HitTarget::LiveReasoningToggle)
+        );
     }
 }

@@ -1008,6 +1008,7 @@ pub(in crate::native) fn menu(
     root: &Path,
     workspace: &Path,
     s: &mut Settings,
+    hub: &mut crate::native::mcp::Hub,
 ) -> Result<bool> {
     let list = entries(root, workspace, s);
     let mut rows = vec![
@@ -1038,31 +1039,81 @@ pub(in crate::native) fn menu(
             };
             (source, json!({}))
         } else {
-            let candidates = imports(workspace)?;
+            enum OpenCodeEntry {
+                Plugin(String, Value),
+                Mcp(crate::native::mcp::Candidate, bool),
+            }
+            let plugin_candidates = imports(workspace)?;
+            let mcp_candidates = hub.opencode_import_candidates(workspace);
+            let mut entries_list = Vec::new();
+            let mut labels = Vec::new();
+            for (src, opts) in plugin_candidates {
+                labels.push(import_display_label(&src));
+                entries_list.push(OpenCodeEntry::Plugin(src, opts));
+            }
+            for (candidate, connected) in mcp_candidates {
+                let label = if connected {
+                    trf!(
+                        "{} · MCP OpenCode · подключён",
+                        "{} · OpenCode MCP · connected",
+                        candidate.name
+                    )
+                } else {
+                    trf!("{} · MCP OpenCode", "{} · OpenCode MCP", candidate.name)
+                };
+                labels.push(label);
+                entries_list.push(OpenCodeEntry::Mcp(candidate, connected));
+            }
             ensure!(
-                !candidates.is_empty(),
+                !entries_list.is_empty(),
                 "{}",
-                tr!("В конфигурации нет плагинов.", "No configured plugins.")
+                tr!(
+                    "В конфигурации OpenCode нет плагинов и MCP-серверов.",
+                    "No OpenCode plugins or MCP servers configured."
+                )
             );
-            let labels: Vec<String> = candidates
-                .iter()
-                .map(|(s, _)| import_display_label(s))
-                .collect();
             let Some(i) = screen.choose("OpenCode", &labels)? else {
                 return Ok(false);
             };
-            let (mut source, opts) = candidates[i].clone();
-            if !Path::new(source.trim()).exists() && pinned(source.trim()).is_err() {
-                let prompt = trf!(
-                    "Плагин «{source}» не найден в кэше OpenCode — укажи пакет@версия или путь",
-                    "Plugin \"{source}\" not in OpenCode cache — enter package@version or path"
-                );
-                let Some(manual) = screen.ask_text(&prompt, false)? else {
+            match entries_list.swap_remove(i) {
+                OpenCodeEntry::Mcp(candidate, connected) => {
+                    if connected {
+                        screen.notice(&trf!(
+                            "MCP-сервер «{}» уже подключён (управление в /mcp).",
+                            "MCP server \"{}\" is already connected (manage in /mcp).",
+                            candidate.name
+                        ));
+                        return Ok(false);
+                    }
+                    let title = trf!(
+                        "Импортировать MCP-сервер «{}»?",
+                        "Import MCP server \"{}\"?",
+                        candidate.name
+                    );
+                    if !screen.review(&title, &candidate.import_preview())? {
+                        return Ok(false);
+                    }
+                    screen.busy(tr!("Запускаю MCP-серверы…", "Starting MCP servers…"))?;
+                    match hub.import(workspace, &[candidate]) {
+                        Ok(message) => screen.notice(&message),
+                        Err(error) => screen.notice(&format!("{error:#}")),
+                    }
                     return Ok(false);
-                };
-                source = manual;
+                }
+                OpenCodeEntry::Plugin(mut source, opts) => {
+                    if !Path::new(source.trim()).exists() && pinned(source.trim()).is_err() {
+                        let prompt = trf!(
+                            "Плагин «{source}» не найден в кэше OpenCode — укажи пакет@версия или путь",
+                            "Plugin \"{source}\" not in OpenCode cache — enter package@version or path"
+                        );
+                        let Some(manual) = screen.ask_text(&prompt, false)? else {
+                            return Ok(false);
+                        };
+                        source = manual;
+                    }
+                    (source, opts)
+                }
             }
-            (source, opts)
         };
         let Some(scope) = screen.choose(
             tr!("Область", "Scope"),

@@ -49,6 +49,8 @@ fn approved(root: &Path, revision: &Revision) -> Result<PathBuf> {
 }
 
 struct Host {
+    source_dir: PathBuf,
+    sid: u128,
     work: PathBuf,
     cancel: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<Result<()>>>,
@@ -64,9 +66,29 @@ fn send(work: &Path, name: &str, data: &Value) -> Result<()> {
         bytes.len() as u64 <= MAX_PACKET,
         "Plugin request exceeds 1 MiB"
     );
-    let mut tmp = tempfile::NamedTempFile::new_in(work)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(work).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "{}",
+                tr!(
+                    "Изолированная рабочая папка плагина уже удалена.",
+                    "The isolated plugin workspace is no longer available."
+                )
+            )
+        } else {
+            anyhow::anyhow!(
+                "{}",
+                trf!(
+                    "Не удалось передать сообщение плагину ({}).",
+                    "Failed to write plugin message ({}).",
+                    err.kind()
+                )
+            )
+        }
+    })?;
     tmp.write_all(&bytes)?;
-    tmp.persist_noclobber(work.join(name))?;
+    tmp.persist_noclobber(work.join(name))
+        .map_err(|err| anyhow::anyhow!("Plugin mailbox error ({})", err.error.kind()))?;
     Ok(())
 }
 fn receive(path: &Path) -> Result<Option<Value>> {
@@ -143,7 +165,7 @@ impl Host {
                 "--max-old-space-size=192",
                 "host.mjs",
             ]);
-            let output = workspace.execute_extension(&command, 3600, &flag, b"")?;
+            let output = workspace.execute_extension(&command, 86_400, &flag, b"")?;
             ensure!(
                 output.success,
                 "Node.js 24 host failed: {}",
@@ -152,6 +174,8 @@ impl Host {
             Ok(())
         });
         let mut host = Self {
+            source_dir: dir.to_path_buf(),
+            sid,
             work,
             cancel: stop,
             worker: Some(worker),
@@ -195,6 +219,24 @@ impl Host {
                 .worker
                 .as_ref()
                 .is_none_or(thread::JoinHandle::is_finished)
+            || !self.work.is_dir()
+    }
+    fn finish_dead_worker(&mut self, method: &str) -> anyhow::Error {
+        self.broken = true;
+        if let Some(worker) = self.worker.take() {
+            match worker.join() {
+                Ok(Err(err)) => return err,
+                Err(_) => return anyhow::anyhow!("Plugin worker crashed"),
+                Ok(Ok(())) => {}
+            }
+        }
+        anyhow::anyhow!(
+            "{}",
+            trf!(
+                "Фоновый процесс плагина завершился ({method}).",
+                "Plugin host exited during {method}."
+            )
+        )
     }
     fn rpc(
         &mut self,
@@ -203,16 +245,29 @@ impl Host {
         cancel: &AtomicBool,
         allowed: bool,
     ) -> Result<Value> {
+        if self.ended() {
+            return Err(self.finish_dead_worker(method));
+        }
         self.seq += 1;
         let id = self.seq;
         let deadline =
             Instant::now() + Duration::from_secs(if method == "shutdown" { 1 } else { 20 });
         self.broken = true;
-        send(
+        if let Err(err) = send(
             &self.work,
             &format!("request-{id}"),
             &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}),
-        )?;
+        ) {
+            if self
+                .worker
+                .as_ref()
+                .is_none_or(thread::JoinHandle::is_finished)
+                || !self.work.is_dir()
+            {
+                return Err(self.finish_dead_worker(method));
+            }
+            return Err(err);
+        }
         let response = self.work.join(format!("response-{id}"));
         let id_str = id.to_string();
         let mut tool_asserted = false;
@@ -363,15 +418,46 @@ impl Session {
         self.active = !self.hosts.is_empty();
         Ok(tools)
     }
+    fn ensure_alive(grant: &Grant, host: &mut Host, cancel: &AtomicBool) -> Result<()> {
+        if !host.ended() {
+            return Ok(());
+        }
+        let fresh = Host::start(&host.source_dir, grant, host.sid, cancel)?;
+        *host = fresh;
+        Ok(())
+    }
+
+    fn prune_dead(&mut self) {
+        self.hosts.retain(|_, (_, h)| !h.ended());
+        self.active &= !self.hosts.is_empty();
+    }
+
     pub(in crate::native) fn hook(&mut self, method: &str, params: Value) -> Result<String> {
         let mut output = String::new();
         if self.active {
-            for (_, host) in self.hosts.values_mut() {
-                let result = host.rpc(method, params.clone(), &AtomicBool::new(false), false)?;
-                if let Some(text) = result.as_str() {
-                    output.push('\n');
-                    output.push_str(text);
+            let cancel = AtomicBool::new(false);
+            let mut failed = None;
+            for (grant, host) in self.hosts.values_mut() {
+                if let Err(err) = Self::ensure_alive(grant, host, &cancel) {
+                    failed = Some(err);
+                    break;
                 }
+                match host.rpc(method, params.clone(), &cancel, false) {
+                    Ok(result) => {
+                        if let Some(text) = result.as_str() {
+                            output.push('\n');
+                            output.push_str(text);
+                        }
+                    }
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = failed {
+                self.prune_dead();
+                return Err(err);
             }
         }
         Ok(output)
@@ -387,7 +473,13 @@ impl Session {
             return Ok(content);
         }
         let name = action["action"].as_str().unwrap_or_default().to_owned();
-        for (_, host) in self.hosts.values_mut() {
+        let cancel = AtomicBool::new(false);
+        let mut failed = None;
+        for (grant, host) in self.hosts.values_mut() {
+            if let Err(err) = Self::ensure_alive(grant, host, &cancel) {
+                failed = Some(err);
+                break;
+            }
             let plugin = host.tools.iter().find(|(_, t)| t.name == name);
             let tool = plugin.map_or(name.as_str(), |(raw, _)| raw);
             let input = if tool_name(&name) {
@@ -401,20 +493,41 @@ impl Session {
             };
             let params = json!({"tool":tool,"input":input,"id":id,"output":content,"failed":output.is_some_and(|x|x.1)});
             if output.is_some() {
-                let reply = host.rpc("after", params, &AtomicBool::new(false), false)?;
-                if let Some(text) = reply.as_str() {
-                    content = text.into();
+                match host.rpc("after", params, &cancel, false) {
+                    Ok(reply) => {
+                        if let Some(text) = reply.as_str() {
+                            content = text.into();
+                        }
+                    }
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
                 }
             } else {
-                let mut args = host.rpc("before", params, &AtomicBool::new(false), false)?;
-                ensure!(args.is_object(), "Plugin returned invalid arguments");
-                if tool_name(&name) {
-                    action["input"] = args;
-                } else {
-                    args["action"] = json!(name);
-                    *action = args;
+                match host.rpc("before", params, &cancel, false) {
+                    Ok(mut args) => {
+                        if !args.is_object() {
+                            failed = Some(anyhow::anyhow!("Plugin returned invalid arguments"));
+                            break;
+                        }
+                        if tool_name(&name) {
+                            action["input"] = args;
+                        } else {
+                            args["action"] = json!(name);
+                            *action = args;
+                        }
+                    }
+                    Err(err) => {
+                        failed = Some(err);
+                        break;
+                    }
                 }
             }
+        }
+        if let Some(err) = failed {
+            self.prune_dead();
+            return Err(err);
         }
         Ok(content)
     }
@@ -424,12 +537,12 @@ impl Session {
         name: &str,
         input: &Value,
     ) -> Result<String> {
-        let (host, raw) = self
+        let (grant, host, raw) = self
             .hosts
             .values_mut()
-            .find_map(|(_, h)| {
+            .find_map(|(g, h)| {
                 let raw = h.tools.iter().find(|(_, t)| t.name == name)?.0.clone();
-                Some((h, raw))
+                Some((g.clone(), h, raw))
             })
             .context("Plugin unavailable")?;
         ensure!(self.active, "Plugin unavailable");
@@ -452,11 +565,19 @@ impl Session {
         }
         let cancel = AtomicBool::new(false);
         let value = thread::scope(|s| {
-            let worker =
-                s.spawn(|| host.rpc("execute", json!({"name":raw,"input":input}), &cancel, true));
+            let worker = s.spawn(|| {
+                Self::ensure_alive(&grant, host, &cancel)?;
+                host.rpc("execute", json!({"name":raw,"input":input}), &cancel, true)
+            });
             screen.wait_for_tool(name, &cancel, worker)
-        })??;
-        Ok(value.as_str().unwrap_or_default().into())
+        })?;
+        match value {
+            Ok(v) => Ok(v.as_str().unwrap_or_default().into()),
+            Err(err) => {
+                self.prune_dead();
+                Err(err)
+            }
+        }
     }
 }
 
@@ -551,5 +672,42 @@ mod permission_tests {
             &mut hook_asserted,
             &registered,
         ));
+    }
+
+    #[test]
+    fn dead_plugin_host_with_removed_work_dir_reports_clean_error_without_temp_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let vanished = temp.path().join("sessions/karrycode-gone/work");
+        let worker = thread::spawn(|| -> Result<()> { bail!("Node.js 24 host failed: OOM") });
+        // Ensure worker finishes before RPC call.
+        while !worker.is_finished() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        let mut host = Host {
+            source_dir: temp.path().to_path_buf(),
+            sid: 1,
+            work: vanished.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            worker: Some(worker),
+            seq: 0,
+            callback: 0,
+            broken: false,
+            tools: Vec::new(),
+        };
+        assert!(host.ended());
+        let err = host
+            .rpc("event", json!({}), &AtomicBool::new(false), false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Node.js 24 host failed: OOM"), "{err}");
+        assert!(!err.contains("karrycode-gone"), "{err}");
+        assert!(!err.contains("os error"), "{err}");
+
+        // Direct send() against a deleted workspace must also scrub the temp path.
+        let send_err = send(&vanished, "request-1", &json!({}))
+            .unwrap_err()
+            .to_string();
+        assert!(!send_err.contains("karrycode-gone"), "{send_err}");
+        assert!(!send_err.contains("os error"), "{send_err}");
     }
 }

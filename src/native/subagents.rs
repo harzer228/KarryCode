@@ -396,7 +396,12 @@ fn run_subagent(
                 content: call.arguments.clone(),
                 ..Default::default()
             });
-            let result = if !tools::known(&call.name) {
+            let result = if let Some(reason) = &call.malformed_error {
+                Err(anyhow::anyhow!(
+                    "Invalid JSON arguments for tool '{}': {reason}. Re-emit with valid JSON.",
+                    call.name
+                ))
+            } else if !tools::known(&call.name) {
                 Err(anyhow::anyhow!(tr!(
                     "Неизвестный инструмент саб-агента",
                     "Unknown worker tool"

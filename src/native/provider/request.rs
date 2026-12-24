@@ -640,6 +640,7 @@ mod image_tests {
                     id: "call_1".into(),
                     name: "read".into(),
                     arguments: r#"{"path":"a.txt"}"#.into(),
+                    malformed_error: None,
                 }],
                 wire_blocks: Vec::new(),
                 usage: super::super::Usage::default(),

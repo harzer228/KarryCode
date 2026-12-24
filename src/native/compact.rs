@@ -626,6 +626,7 @@ mod tests {
                 id: (*id).into(),
                 name: "project".into(),
                 arguments: format!("{{\"action\":\"read\",\"path\":\"{id}.rs\"}}"),
+                malformed_error: None,
             })
             .collect();
         for call in &calls {
@@ -905,6 +906,7 @@ mod tests {
                             id: call.id.clone(),
                             name: call.name.clone(),
                             arguments: call.arguments.clone(),
+                            malformed_error: call.malformed_error.clone(),
                         })
                         .collect();
                     let reply = Reply {
