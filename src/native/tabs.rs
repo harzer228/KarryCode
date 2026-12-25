@@ -51,25 +51,157 @@ pub(in crate::native) fn assign_ids(sessions: &mut [super::Session]) -> Result<(
     Ok(())
 }
 
-/// Derives a concise tab title from the first ordinary user line (excluding attachment bodies),
-/// or falls back to "Новая сессия" / "New session".
+/// Maximum display width (in Unicode scalar chars) for an AI-generated short tab title.
+const AI_TITLE_MAX_CHARS: usize = 30;
+
+/// Sanitizes an AI-generated tab title: picks the first meaningful line, strips quotes/markdown/
+/// common prefixes, collapses whitespace, trims trailing punctuation, and clamps cleanly on a word
+/// boundary so the title fits concisely in the tab bar.
+pub(in crate::native) fn sanitize_ai_title(raw: &str) -> Option<String> {
+    let first_line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut text = ui::sanitize_text(first_line);
+    // Repeatedly strip surrounding markdown/quotes and common prefixes models sometimes emit.
+    loop {
+        let before = text.clone();
+        let trimmed = text
+            .trim()
+            .trim_start_matches(['#', '*', '_', '`', '>', '-', '•', '–', '—', ' '])
+            .trim_matches(['"', '\'', '`', '«', '»', '“', '”', '‘', '’', '*', '_'])
+            .trim();
+        let mut next = trimmed.to_owned();
+        for prefix in [
+            "title:",
+            "tab title:",
+            "chat title:",
+            "topic:",
+            "название:",
+            "заголовок:",
+            "тема:",
+        ] {
+            let lower = next.to_lowercase();
+            if lower.starts_with(prefix) {
+                let cut = next
+                    .char_indices()
+                    .nth(prefix.chars().count())
+                    .map_or(next.len(), |(i, _)| i);
+                next = next[cut..].trim().to_owned();
+                break;
+            }
+        }
+        text = next;
+        if text == before {
+            break;
+        }
+    }
+    let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = collapsed
+        .trim_end_matches(['.', ',', ':', ';', '!', '?', '-', '—', '–'])
+        .trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let count = trimmed.chars().count();
+    let final_title = if count <= AI_TITLE_MAX_CHARS {
+        trimmed.to_owned()
+    } else {
+        let mut cut = String::new();
+        for word in trimmed.split_whitespace() {
+            let extra = usize::from(!cut.is_empty()) + word.chars().count();
+            if cut.chars().count() + extra > AI_TITLE_MAX_CHARS {
+                break;
+            }
+            if !cut.is_empty() {
+                cut.push(' ');
+            }
+            cut.push_str(word);
+        }
+        if cut.is_empty() {
+            trimmed.chars().take(AI_TITLE_MAX_CHARS).collect()
+        } else {
+            cut
+        }
+    };
+    let final_title = final_title
+        .trim_end_matches(['.', ',', ':', ';', '-', '—', '–'])
+        .trim();
+    (!final_title.is_empty()).then(|| final_title.to_owned())
+}
+
+fn is_wrapper_or_chip_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.is_empty()
+        || trimmed.starts_with("Attached file:")
+        || trimmed.starts_with("Pasted text")
+        || trimmed.starts_with("Вставленный текст")
+        || trimmed.starts_with("[Вставка")
+        || trimmed.starts_with("[Pasted")
+        || trimmed.starts_with("Вставка ·")
+        || trimmed.starts_with("```")
+}
+
+/// Extracts meaningful user prompt text for AI tab-title generation, expanding past paste chip
+/// placeholders like `[Вставка · ~203 строк]` into the actual prompt body.
+pub(in crate::native) fn prompt_text_for_title(msg: &Message) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut chars = 0usize;
+    for raw in msg.content.lines() {
+        let line = raw.trim();
+        if is_wrapper_or_chip_line(line) {
+            continue;
+        }
+        let clean = ui::sanitize_text(line);
+        if clean.is_empty() {
+            continue;
+        }
+        chars += clean.chars().count();
+        parts.push(clean);
+        if chars >= 500 || parts.len() >= 8 {
+            break;
+        }
+    }
+    if !parts.is_empty() {
+        return Some(parts.join("\n"));
+    }
+    msg.display
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !is_wrapper_or_chip_line(s))
+        .map(ui::sanitize_text)
+        .filter(|s| !s.is_empty())
+}
+
+/// Resolves the displayed tab title: prefers a stored AI/custom title if non-empty,
+/// falling back to `session_title(history)`.
+pub(in crate::native) fn resolved_title(custom: Option<&str>, history: &[Message]) -> String {
+    if let Some(title) = custom.and_then(sanitize_ai_title) {
+        return title;
+    }
+    session_title(history)
+}
+
+/// Derives a concise tab title from the first ordinary user line (excluding attachment bodies
+/// and paste-chip placeholders), or falls back to "Новая сессия" / "New session".
 pub(in crate::native) fn session_title(history: &[Message]) -> String {
     history
         .iter()
         .find(|msg| msg.role == "user" && !msg.summary && !msg.content.starts_with("Tool result"))
         .and_then(|msg| {
-            let src = msg.display.as_deref().unwrap_or(&msg.content);
-            src.lines()
-                .map(str::trim)
-                .find(|line| {
-                    !line.is_empty()
-                        && !line.starts_with("Attached file:")
-                        && !line.starts_with("Pasted text")
-                        && !line.starts_with("```")
-                })
-                .map(ui::sanitize_text)
+            let from_display = msg.display.as_deref().and_then(|src| {
+                src.lines()
+                    .map(str::trim)
+                    .find(|line| !is_wrapper_or_chip_line(line))
+                    .map(ui::sanitize_text)
+                    .filter(|s| !s.is_empty())
+            });
+            from_display.or_else(|| {
+                msg.content
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !is_wrapper_or_chip_line(line))
+                    .map(ui::sanitize_text)
+                    .filter(|s| !s.is_empty())
+            })
         })
-        .filter(|title| !title.is_empty())
         .unwrap_or_else(|| tr!("Новая сессия", "New session").to_owned())
 }
 
@@ -189,6 +321,21 @@ impl Tabs {
         self.remove_open(session)
     }
 
+    /// Removes a tab from open tabs and closed restore history (e.g. when archived).
+    pub(in crate::native) fn forget(&mut self, session: u128) {
+        self.busy.remove(&session);
+        self.closed.retain(|&id| id != session);
+        if let Some(pos) = self.order.iter().position(|&id| id == session) {
+            self.order.remove(pos);
+            if self.order.is_empty() {
+                self.active = 0;
+                self.scroll = 0;
+            } else if pos < self.active || self.active >= self.order.len() {
+                self.active = self.active.saturating_sub(1).min(self.order.len() - 1);
+            }
+        }
+    }
+
     fn remove_open(&mut self, session: u128) -> bool {
         let Some(pos) = self.order.iter().position(|&id| id == session) else {
             return false;
@@ -298,6 +445,7 @@ impl Tabs {
 /// in memory only; persisted fields sync to `State.sessions` by `session_id`).
 pub(in crate::native) struct TabState {
     pub session_id: u128,
+    pub title: Option<String>,
     pub history: Vec<Message>,
     pub directory: PathBuf,
     pub plan: work_plan::WorkPlan,
@@ -319,6 +467,9 @@ pub(in crate::native) struct TabState {
     pub authoring: bool,
     pub last_check: Option<String>,
     pub keys: events::KeyGen,
+    #[cfg(windows)]
+    pub desktop_access: super::desktop::Access,
+    pub plugins: super::plugins::Session,
     pub browser_enabled: bool,
     pub ui: ui::TabUiState,
 }
@@ -327,6 +478,7 @@ impl TabState {
     pub(in crate::native) fn fresh(session_id: u128, directory: PathBuf, temporary: bool) -> Self {
         Self {
             session_id,
+            title: None,
             history: Vec::new(),
             directory,
             plan: work_plan::WorkPlan::default(),
@@ -348,6 +500,9 @@ impl TabState {
             authoring: false,
             last_check: None,
             keys: events::KeyGen::for_session(session_id),
+            #[cfg(windows)]
+            desktop_access: Default::default(),
+            plugins: Default::default(),
             browser_enabled: true,
             ui: ui::TabUiState::fresh(session_id),
         }
@@ -363,6 +518,7 @@ impl TabState {
         let planning = session.proposal.is_some();
         Self {
             session_id,
+            title: session.title.clone(),
             history: session.messages.clone(),
             directory,
             plan: session.plan.clone(),
@@ -380,10 +536,13 @@ impl TabState {
             undo_baseline: None,
             baseline: writes::Baseline::default(),
             pending_cd: None,
-            results: project_tools::Results::default(),
+            results: project_tools::Results::from_persisted(&session.results),
             authoring: false,
             last_check: None,
             keys: events::KeyGen::for_session(session_id),
+            #[cfg(windows)]
+            desktop_access: Default::default(),
+            plugins: Default::default(),
             browser_enabled: true,
             ui: ui_state,
         }
@@ -544,5 +703,54 @@ mod tests {
         };
         assert_eq!(session_title(&[attached_msg]), "check login [src/auth.rs]");
         Ok(())
+    }
+
+    #[test]
+    fn ai_title_sanitizes_quotes_prefixes_and_clamps_cleanly() {
+        assert_eq!(
+            sanitize_ai_title("  Название: «Лендинг для кофейни.»\nЛишняя строка"),
+            Some("Лендинг для кофейни".into())
+        );
+        assert_eq!(
+            sanitize_ai_title("**Title:** `Fix Ctrl+V paste!`"),
+            Some("Fix Ctrl+V paste".into())
+        );
+        assert_eq!(sanitize_ai_title("  ...  "), None);
+        let long =
+            sanitize_ai_title("Очень длинное название вкладки которое точно не поместится целиком")
+                .unwrap();
+        assert!(long.chars().count() <= AI_TITLE_MAX_CHARS, "{long}");
+        assert!(!long.ends_with(' '));
+
+        let history = vec![Message {
+            role: "user".into(),
+            content: "raw user prompt text".into(),
+            ..Default::default()
+        }];
+        assert_eq!(
+            resolved_title(Some("Короткая тема"), &history),
+            "Короткая тема"
+        );
+        assert_eq!(
+            resolved_title(Some("   "), &history),
+            "raw user prompt text"
+        );
+        assert_eq!(resolved_title(None, &history), "raw user prompt text");
+
+        // Paste-only chip display expands to real pasted prompt text for both AI title & fallback
+        let pasted_msg = Message {
+            role: "user".into(),
+            content: "Pasted text (~203 lines):\n```\nCreate a highly realistic 3D plush toy\nDetails...\n```".into(),
+            display: Some("[Вставка · ~203 строк]".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            prompt_text_for_title(&pasted_msg).as_deref(),
+            Some("Create a highly realistic 3D plush toy\nDetails...")
+        );
+        assert_eq!(
+            session_title(&[pasted_msg]),
+            "Create a highly realistic 3D plush toy"
+        );
     }
 }

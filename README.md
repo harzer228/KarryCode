@@ -12,9 +12,15 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-76a987"></a>
   <a href="#requirements"><img alt="Windows and Linux x64" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20x64-39443f"></a>
   <a href="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml/badge.svg?branch=main"></a>
+  <a href="https://t.me/KarryCode"><img alt="Telegram @KarryCode" src="https://img.shields.io/badge/Telegram-@KarryCode-26A5E4?logo=telegram&logoColor=white"></a>
 </p>
 
-<p align="center"><strong>English</strong> · <a href="docs/README.ru.md">Русский</a> · <a href="#windows-resource-use">Benchmark</a></p>
+<p align="center"><strong>English</strong> · <a href="docs/README.ru.md">Русский</a> · <a href="https://t.me/KarryCode">Telegram @KarryCode</a> · <a href="#windows-resource-use">Benchmark</a></p>
+
+> [!TIP]
+> **Official Telegram channel — [@KarryCode](https://t.me/KarryCode)**
+>
+> Release announcements, new feature previews, workflow tips, and direct feedback on KarryCode CLI.
 
 ## Quick demo
 
@@ -23,29 +29,33 @@
 The demo shows a PowerShell install, `/cd`, model selection, and a local site preview. It uses a test model and compresses waiting time. [Play with sound](https://harzer228.github.io/KarryCode/demo/) · [Смотреть на русском](https://harzer228.github.io/KarryCode/demo/ru.html)
 (Video is current as of KarryCode 1.3-beta.)
 
-## Install
+## Install the 1.0-pre.251201 preview
 
-**Windows x64** (Windows PowerShell 5.1 or PowerShell 7)
+**Windows x64 — Installer (recommended)**
+
+Download and run [`karrycode-1.0-pre.251201-windows-x64-setup.exe`](https://github.com/harzer228/KarryCode/releases/download/v1.0-pre.251201/karrycode-1.0-pre.251201-windows-x64-setup.exe). It installs `karrycode` into `%LOCALAPPDATA%\Programs\KarryCode\bin`, adds it to your user `PATH`, and creates a Start Menu shortcut (no administrator privileges required; compatible with built-in `/update`).
+
+**Windows x64 — PowerShell** (Windows PowerShell 5.1 or PowerShell 7)
 
 ```powershell
-irm https://raw.githubusercontent.com/harzer228/KarryCode/main/install.ps1 | iex
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.ps1))) -Version v1.0-pre.251201
 karrycode
 ```
 
 **Linux x64** (Ubuntu or Arch)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.sh | sh -s -- --version v1.0-pre.251201
 ~/.local/bin/karrycode
 ```
 
 **Cargo** (build from a GitHub release tag with Rust 1.100.0)
 
 ```sh
-cargo install --git https://github.com/harzer228/KarryCode --tag v1.0 --locked
+cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.251201 --locked
 ```
 
-The scripts verify the downloaded file against the release's SHA-256 manifest. Repeat the install command to update. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/latest)
+The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer script to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [All downloads and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.251201)
 
 ## Development build
 
@@ -53,9 +63,19 @@ From a checkout of `main`, build with `cargo build --locked`. The executable is 
 
 ## Start a project
 
-1. Run `karrycode` from a project folder or pass its path as the first argument. Use `/cd` to switch folders in the same conversation.
+1. Run `karrycode` from a project folder or pass its path as the first argument. Empty tabs open with the Focus Studio start screen showing the animated `K—` mark, current folder and git branch, active environment summary, and quick-action chips (`/plan`, `/provider`, `/plugins`, `/sessions`). Use `/cd` to switch folders in the same conversation.
 2. Choose a provider and a default model in the setup wizard. If the catalog is unavailable, enter the model ID and press `F5` to fill missing settings. You can also configure them later in `/provider` and `/model`.
 3. Ask for a change, review the proposed actions, and open the preview link for a static web project.
+
+### Connect a provider
+
+On first launch or in `/provider` → **Add provider**, type a name, alias or host to filter the 52 built-in connections for 44 providers. Try `Kimi`, `GLM` or `Command Code`. Check the URL and protocol, then enter your key. Use **Custom provider** for a different endpoint. Switching the URL or protocol clears the key field. You can save the connection alone or add a model from its catalog or by ID.
+
+- Ollama, LM Studio, vLLM and llama.cpp start in **No key** mode. Type a key if your server requires one.
+- For Claude on CommandCode, choose **Anthropic Messages** before entering the key. Use separate connections for different protocols.
+- Use the deployment name as the model ID for Azure OpenAI. For Modal, paste the deployment URL with or without `/v1`. For AWS Bedrock, use the region, a Bedrock API key and a manual model ID. Vertex AI uses a project ID, region and manually renewed OAuth token.
+
+Configure search separately in `/search`. Choose Mwmbl, SearXNG, Brave Search, Exa, Tavily or Keenable (with an API key or keyless).
 
 | Command | What it does |
 | --- | --- |
@@ -63,12 +83,15 @@ From a checkout of `main`, build with `cargo build --locked`. The executable is 
 | `/plan`, `/code`, `/tasks` | Prepare and approve a plan, then track steps and verification |
 | `/compact` | Summarize older messages to free context |
 | `/config` | Review profile and project model configuration |
+| `/plugins` | Install, check or roll back OpenCode plugins, import OpenCode MCP servers, or manage KarryCode packages |
+| `/computer` | Inspect, pause, resume or revoke Windows control for this chat |
+| `/update` | Check GitHub Releases and install a SHA-256 verified update |
 | `/creator`, `/extensions` | Build, test, review and manage local extensions |
-| `/theme`, `/panels` | Switch theme, language, appearance packs and custom panels |
-| `/setting` | Change language, theme, reply metrics (`Compact`/`Detailed`/`Full`/`Off`), desktop access, subagent limit and parallel requests per connection |
+| `/theme`, `/panels` | Switch among 12 built-in themes, appearance packs and custom panels |
+| `/setting` | Change language, theme, animations (`Full`/`Subtle`/`Off`), reply metrics (`Compact`/`Detailed`/`Full`/`Off`), desktop access, subagent limit and parallel requests per connection |
 | `/skills` and `/mcp` | Discover skills and manage MCP servers |
 | `/temporary`, `/overview`, `/header` | Toggle temporary chat, Overview rail, or compact header |
-| `/undo`, `/cd`, `/sessions` | Revert the latest change batch, switch project folders, or switch chats |
+| `/undo`, `/cd`, `/sessions`, `/archive` | Revert the latest change batch, switch project folders, browse timestamped chats (`/session`), or archive/unarchive chats |
 | `/help` | List chat commands and key bindings |
 
 ### Interactive workspace, tabs, and shortcuts
@@ -77,12 +100,30 @@ The interactive TUI uses a unified two-column workspace: conversation feed and c
 
 - **Commands and mentions:** Press `Ctrl+P` (or `/` on an empty prompt) to search commands without erasing your current draft. Type `@` to attach project files, folders, skills (`✦`), built-in tools (`⚙`), or MCP tools as inline chips; click a chip to remove it.
 - **Workspace explorer and Tasks:** Always-visible **Tasks** progress tracker in **Overview** automatically collapses a large **Workspace** file tree when tasks need room (or renders a compact `Tasks` dock in chat when `Workspace` is expanded or `Overview` is hidden). Expand folders, click `+` or a file to attach it to the chat (text, folders, images, or binary file references), and right-click any entry to open it in the system file explorer.
-- **Sessions and parallel tabs.** Open tabs with `Alt+N` (or `+`), switch with `Alt+Left`/`Alt+Right` or `Alt+1`–`Alt+9`, close with `Alt+W`, and restore closed tabs with `Alt+T`. Background tabs show `◉` while working, `?` for a decision, `!` for a version conflict and `✓` when done. You can switch away from a question and return to finish it. Permitted project reads can continue in the background. Use `/clear` to clear the conversation and plan after confirmation.
+- **Rich Markdown chat replies.** Assistant replies render Unicode box-drawing tables (auto-fitted and wrapped with column alignment), GitHub callouts (`> [!NOTE]` / `> [!TIP]` / `> [!WARNING]` / `> [!CAUTION]`) and blockquotes, task checklists (`☑`/`☐`), nested and numbered lists, horizontal rules, diff-highlighted code blocks, `*italic*`, and `~~strikethrough~~`.
+- **Sessions, archive and parallel tabs.** Open tabs with `Alt+N` (or `+`), switch with `Alt+Left`/`Alt+Right` or `Alt+1`–`Alt+9`, close with `Alt+W`, and restore closed tabs with `Alt+T`. After your first substantive message, KarryCode automatically generates a short AI tab title in the background (saved with the session; set `KARRYCODE_NO_AUTO_TITLE=1` to disable). Browse saved project chats with date and time in `/sessions` (alias `/session`), and archive or restore conversations anytime in `/archive`. Active and background tabs show an animated `⠋` while working, `?` for a decision, `!` for a version conflict and `✓` when done. You can switch away from a question and return to finish it. Permitted project reads can continue in the background. Use `/clear` to clear the conversation and plan after confirmation.
+- **Built-in updates and themes.** When a newer release is available for your channel (pre-release or stable), KarryCode highlights a clickable `/update` notice on both the start screen and active chat footer; `/update` verifies SHA-256 and `--version` before replacing the binary (set `KARRYCODE_NO_UPDATE_CHECK=1` to skip background checks). `/theme` includes 12 built-in themes with inline color previews (Neutral, KarryCode Sage, Claude Code Inspired, Midnight, High Contrast, Catppuccin Mocha, Cappuccino, Everforest, Tokyo Night, Dracula, Gruvbox, and Nord).
 - **Next message.** Press `Enter` during a reply to queue one message. Replacing it requires confirmation. Click the queue banner to bring it back above any newer text in the editor. If a reply finishes in another tab, `↳ Queued` means the next message will be sent when you return to that tab.
 - **Context and last request.** Click the context indicator or use `/status` for a local breakdown of the system prompt, tools, history, attachments, draft and overhead. Even an empty chat includes instructions and tool definitions. `≈` marks an estimate. Cache reads and writes refer to the last model request and are already included in its input. `—` means the provider supplied no value. Press `Esc` to return to your draft.
-- **Views, metrics, and controls:** Every AI reply displays a compact metrics footer (`duration · tok/s · tokens`, customizable in `/setting`), and `/compact` shows a live animated progress banner above the composer. Use left-hand shortcuts with `F`-key aliases: `Alt+D` (`F2`) details, `Alt+E` (`F3`) tools, `Alt+R` reasoning summary, `Alt+S` (`F4`) Overview/Feed, `Alt+A` (`F6`) Access mode (`Ask` / `Approve for me` / `Full Access`, press `Space` to set the default), `Space` in `/model` for default model, `Esc` twice to stop a turn, `Ctrl+A` to select all text, and `Ctrl+V` / `Alt+V` / `Shift+Insert` / `F7` to paste text in dialogs and text/images in the chat composer on Windows.
+- **Views, metrics, and controls:** Every AI reply displays a compact metrics footer (`duration · tok/s · tokens`, customizable in `/setting`), models that emit reasoning show a compact live preview while thinking and a collapsible `Details → Reasoning` section (`Alt+R`, omitted cleanly for non-reasoning models), and `/compact` shows a live animated progress banner above the composer. Use left-hand shortcuts with `F`-key aliases: `Alt+D` (`F2`) details, `Alt+E` (`F3`) tools, `Alt+R` reasoning, `Alt+S` (`F4`) Overview/Feed, `Alt+A` (`F6`) Access mode (`Ask` / `Approve for me` / `Full Access`, press `Space` to set the default), `Space` in `/model` for default model, `Esc` twice to stop a turn, `Ctrl+A` to select all text, and `Ctrl+V` / `Alt+V` / `Shift+Insert` / `F7` to paste text in dialogs and text/images in the chat composer on Windows without auto-submitting pasted newlines.
 - **Conflict safety and process boundaries:** Edits check read-time file identity and SHA-256 versions before writing and present a three-way conflict review (`Compare`, `Refresh edit`, `Cancel`) rather than silently overwriting — even in `Full Access`. Write coordination and direct-process leases apply within a single KarryCode instance; external editors and separate KarryCode processes are not locked by the coordinator.
 - **Legacy command aliases:** Previous slash names (such as `/providers`, `/models`, `/settings`, `/mode`, `/browser`, `/tools`) continue to work alongside the unified command catalog.
+
+### Working during a turn
+
+The chat shows a temporary activity line while the model is thinking or a command or MCP tool is running. It never enters the transcript. Long task names scroll automatically in Overview. Open `/theme`, `/settings`, `/help`, `/status` or `/overview` while waiting. A command that needs an idle session waits separately from your queued message.
+
+In `/settings`, MCP approval follows the permission mode by default. `Ask` prompts every time, `Approve for me` remembers each approved server and tool within this chat, and `Full Access` allows calls to connected servers. **Trust all automatically** skips call prompts in every chat, even in `Ask`. Enable it only if you trust every connected server to receive arguments and run code as your user. Project server startup and forwarding images still require separate approval.
+
+### Shell and file tools
+
+`Full Access` keeps command isolation. Each shell starts with a fresh environment. Set `path` relative to the project. PowerShell cmdlets work on an isolated copy. If the project shares a volume with the copy, the prompt can show a temporary drive such as `W:`. KarryCode translates literal project paths for common cmdlets. Prefer relative paths in variables, native programs and .NET calls. An MCP server may use a different shell, including Bash on Windows.
+
+On Windows, call installed runtimes by name. When the installation layout is supported, KarryCode stages Node.js, its bundled npm CLI and the Python interpreter with its standard library in private scratch space. AppContainer can still restrict programs, network access and system devices. Use `git_status` and `git_diff` to inspect the repository.
+
+Successful staged text edits go through the normal conflict and approval checks. A failed isolated command discards its changes. Check the tool result for the exit status and affected paths. A direct run requires explicit approval and can change host files immediately.
+
+`read` pages through large files with zero-based `offset`. `search` scans text independently of the 64 KiB attachment limit. `apply_changes` can use intermediate files within one batch. `preview` accepts a project-relative HTML or SVG `entry` and serves assets from its folder. The default is `index.html`.
 
 ### Context and model tools
 
@@ -93,6 +134,10 @@ If interactive startup fails, KarryCode retries once in recovery mode when it ca
 The work plan stores a goal, constraints, acceptance criteria and step status separately from the conversation. It survives `/compact` and `/sessions`. `/cd` marks project steps for another check. `read_many` reads several files or ranges, `apply_patch` reviews a batch of unified diffs under the usual permission rules, and `read_tool_result` pages through a recent large result.
 
 To give the agent standing preferences for project work, add a UTF-8 `agent-instructions.md` of up to 16 KiB alongside `models.toml`. KarryCode includes this text in project-work requests to the selected provider.
+
+KarryCode writes its built-in instructions in English and asks the model to reason privately in English only. The CLI cannot enforce the language of a model's internal reasoning. Replies, questions and visible plans use your language unless you request another. Internal summaries record that preference so it survives `/compact`.
+
+`/init` generates new `AGENTS.md` files in English. KarryCode leaves existing files, custom instructions, user messages and quoted code in their original language.
 
 ### Model configuration
 
@@ -126,6 +171,10 @@ reasoning = "default"
 In a project, put `version = 1`, `provider = "local"` and `model = "local-model-id"` in `.karrycode/models.toml`. Add optional limits and reasoning, then review the file through `/config`. Explicit chat selection takes precedence over the approved project file, then the profile default. `/model default` returns the conversation to that fallback order. Changes take effect on the next message. Editing an endpoint or protocol requires authorization for the new connection.
 
 ### Creator
+
+Use `/plugins` or `karrycode plugin add ./plugin.ts`. Pin npm packages to an exact version. Use Update in the same menu for native packages. Review the diff before approving the new revision. The registered plugin tools appear in `/tools` and chat suggestions. JS and TS plugins need Node.js 24 and OS isolation. Approved plugins receive task text and tool results. See the [API support and limits](docs/extensions.md#opencode).
+
+In Windows Terminal the `Ctrl+V` fallback runs in the focused composer. KarryCode tries PNG, DIBV5, DIB and copied files. `Alt+V` and `F7` remain available. Standalone greetings such as “Hello!” use a single turn without tools.
 
 Open `/creator` and describe a tool, skill, theme or panel. KarryCode can prepare a draft package and execute fixture tests after you preview the code. Installation shows the revision, diff, file access and scope. An installed tool is available on the next model call in the chat. Manage or restore approved revisions in `/extensions`. Use `karrycode --safe-ui` to recover the built-in layout and language. [Extension guide and translation-check example](docs/extensions.md)
 
@@ -193,7 +242,16 @@ Each value is the median of three runs on Windows 11 with an Intel Core i3-10105
 - **Search, browser and MCP.** Web search sends your query to the search service selected in `/search`. Browser tools connect to the pages they open. Approved MCP servers can make their own requests. The built-in static preview listens on loopback.
 - **Local credentials.** Keys and chat history live in an age-encrypted profile. The editable model file contains endpoints and limits. Windows uses DPAPI for the current user. Linux uses Secret Service when available or a profile password. While unlocked, the profile uses a protected local working directory.
 - **Extensions.** Approvals bind a package's exact content and scope. Rhai code runs in a separate worker and receives JSON and explicitly listed files. External engines require AppContainer or Bubblewrap. Proposed writes use project permissions and conflict checks.
-- **Desktop access.** On Windows, enable or pause desktop tools in `/setting`. Ask and Approve for me modes request consent on first desktop use in each chat. Full access grants consent when desktop tools are enabled. The model may receive window titles, UI elements or screenshots. Press `Ctrl+Alt+Shift+F12` to stop desktop control.
+- **Desktop access.** Enable Windows control in `/setting`. Ask and Approve for me request ordinary application access once per chat. Full Access grants it automatically. Personal browsers and the desktop overview each require a separate reason and consent in every mode. Vision models receive a composite of permitted windows across monitors. Protected browser windows are masked. Stale input is canceled and returns an updated observation. Switching tabs suspends control. Manage grants with `/computer`.
+- **Computer Use indicator.** A panel at the top of the screen shows the emergency shortcut. It lets clicks through and leaves focus in your app. The pointer on the panel stays still when Windows animations are off. Stop with `F8` or `Ctrl+F8` while control is active.
+
+## Community & Updates
+
+| Channel | What you'll find |
+| --- | --- |
+| **[Telegram · @KarryCode](https://t.me/KarryCode)** | Release announcements, feature previews, tips, and direct feedback |
+| **[GitHub Releases](https://github.com/harzer228/KarryCode/releases)** | Windows Setup installer, portable binaries, and SHA-256 checksums |
+| **[GitHub Issues](https://github.com/harzer228/KarryCode/issues)** | Bug reports and feature requests |
 
 ## Contributors
 
@@ -201,7 +259,7 @@ Special thanks to **[@Serj-Kir](https://github.com/Serj-Kir)** for his security,
 
 ## Uninstall
 
-On Windows, run:
+On Windows, remove **KarryCode CLI** from **Settings → Apps → Installed apps** (if installed with the Windows Setup installer) or run:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/main/install.ps1))) -Uninstall
@@ -210,9 +268,9 @@ On Windows, run:
 On Linux, run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/main/install.sh | sh -s -- --uninstall
+curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.sh | sh -s -- --uninstall
 ```
 
 Uninstalling keeps the encrypted profile for a later install.
 
-[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
+[Telegram](https://t.me/KarryCode) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)

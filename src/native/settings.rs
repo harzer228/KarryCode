@@ -58,38 +58,85 @@ impl ReplyMetricsMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::native) enum AnimationMode {
+    #[default]
+    Full,
+    Subtle,
+    Off,
+}
+
+impl AnimationMode {
+    pub const ALL: [Self; 3] = [Self::Full, Self::Subtle, Self::Off];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Full => tr!("Полные", "Full"),
+            Self::Subtle => tr!("Сдержанные", "Subtle"),
+            Self::Off => tr!("Выкл", "Off"),
+        }
+    }
+
+    pub fn menu_item(self) -> String {
+        match self {
+            Self::Full => tr!(
+                "Полные · блик логотипа, перелив статуса, прогресс-бар и раскрытие панелей",
+                "Full · logo gleam, status shimmer, progress bar and panel reveal"
+            )
+            .into(),
+            Self::Subtle => tr!(
+                "Сдержанные · спиннеры и прогресс ожидания без блика и раскрытия",
+                "Subtle · spinners and progress bar without logo gleam or reveal"
+            )
+            .into(),
+            Self::Off => tr!(
+                "Выкл · статичные индикаторы без анимации",
+                "Off · static indicators without animation"
+            )
+            .into(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
     pub desktop: bool,
+    pub trust_all_mcp: bool,
     subagents: u8,
     pub provider_limits: BTreeMap<u32, super::subagents::Limit>,
     connection_limits: BTreeMap<u32, u8>,
     pub(super) model_aliases: BTreeMap<String, u32>,
     pub(super) needs_model_key: BTreeSet<u32>,
     pub(super) approved_model_projects: BTreeMap<String, super::model_config::ProjectApproval>,
+    pub(super) plugins: Vec<super::extensions::plugins::Grant>,
     pub(super) extensions: Vec<super::extensions::Grant>,
     pub(super) appearance: Option<String>,
     pub(super) custom_locale: bool,
     pub(super) default_permission_mode: super::permissions::Mode,
     pub(super) reply_metrics: ReplyMetricsMode,
+    pub(super) animations: AnimationMode,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
             desktop: true,
+            trust_all_mcp: false,
             subagents: 2,
             provider_limits: BTreeMap::new(),
             connection_limits: BTreeMap::new(),
             model_aliases: BTreeMap::new(),
             needs_model_key: BTreeSet::new(),
             approved_model_projects: BTreeMap::new(),
+            plugins: Vec::new(),
             extensions: Vec::new(),
             appearance: None,
             custom_locale: true,
             default_permission_mode: super::permissions::Mode::default(),
             reply_metrics: ReplyMetricsMode::default(),
+            animations: AnimationMode::default(),
         }
     }
 }
@@ -367,10 +414,16 @@ pub(super) fn menu(
             "Reply metrics · {}",
             state.settings.reply_metrics.label()
         );
+        let animations_option = trf!(
+            "Анимации · {}",
+            "Animations · {}",
+            state.settings.animations.label()
+        );
         let options = [
             trf!("Язык · {}", "Language · {}", tr!("Русский", "English")),
             theme_option,
             metrics_option,
+            animations_option,
             trf!("Рабочий стол · {desktop}", "Desktop control · {desktop}"),
             trf!(
                 "Саб-агенты · {} одновременно",
@@ -378,6 +431,18 @@ pub(super) fn menu(
                 state.settings.subagents.min(MAX_SUBAGENTS)
             ),
             parallel,
+            if state.settings.trust_all_mcp {
+                tr!(
+                    "MCP · доверять всем автоматически",
+                    "MCP · trust all automatically"
+                )
+            } else {
+                tr!(
+                    "MCP · запрашивать по режиму доступа",
+                    "MCP · follow permission mode"
+                )
+            }
+            .into(),
         ];
         match screen.choose(tr!("Настройки агента", "Agent settings"), &options)? {
             Some(0) => {
@@ -444,7 +509,30 @@ pub(super) fn menu(
                     }
                 }
             }
-            Some(3) if cfg!(windows) => {
+            Some(3) => {
+                let choices: Vec<String> = AnimationMode::ALL
+                    .iter()
+                    .map(|&mode| {
+                        let mark = if mode == state.settings.animations {
+                            "● "
+                        } else {
+                            "○ "
+                        };
+                        format!("{mark}{}", mode.menu_item())
+                    })
+                    .collect();
+                if let Some(idx) =
+                    screen.choose(tr!("Анимации интерфейса", "Interface animations"), &choices)?
+                {
+                    let chosen = AnimationMode::ALL[idx];
+                    if chosen != state.settings.animations {
+                        state.settings.animations = chosen;
+                        screen.set_animations(chosen);
+                        changed = true;
+                    }
+                }
+            }
+            Some(4) if cfg!(windows) => {
                 if state.settings.desktop && desktop_paused && !resume_desktop {
                     resume_desktop = true;
                 } else {
@@ -453,7 +541,7 @@ pub(super) fn menu(
                     changed = true;
                 }
             }
-            Some(4) => {
+            Some(5) => {
                 if let Some(value) = screen.ask_text(
                     tr!(
                         "Саб-агенты одновременно (0–30)",
@@ -476,7 +564,7 @@ pub(super) fn menu(
                     }
                 }
             }
-            Some(5) => {
+            Some(6) => {
                 let selected = match connection {
                     Some(id) => Some(id),
                     None if state.connections.is_empty() => {
@@ -493,6 +581,24 @@ pub(super) fn menu(
                 };
                 if let Some(id) = selected {
                     changed |= state.settings.edit_connection_limit(screen, id)?;
+                }
+            }
+            Some(7) => {
+                let options = [
+                    tr!("Запрашивать по режиму доступа", "Follow permission mode").to_owned(),
+                    tr!("Доверять всем автоматически", "Trust all automatically").to_owned(),
+                ];
+                if let Some(pick) =
+                    screen.choose(tr!("Подтверждение MCP", "MCP approval"), &options)?
+                {
+                    let trust = pick == 1;
+                    if state.settings.trust_all_mcp != trust && (!trust || screen.confirm(
+                        tr!("Доверять всем подключённым MCP-серверам?", "Trust all connected MCP servers?"),
+                        tr!("Инструменты смогут получать аргументы и запускать код с твоими правами без запроса даже в Ask. Настройка действует во всех чатах до отключения.","Tools can receive arguments and run code as you without prompting, even in Ask. Applies to all chats until disabled.")
+                    )?) {
+                        state.settings.trust_all_mcp = trust;
+                        changed = true;
+                    }
                 }
             }
             Some(_) => {}
@@ -552,6 +658,7 @@ mod tests {
     #[test]
     fn reply_metrics_setting_and_legacy_receipt_deserialize_cleanly() -> Result<()> {
         let old_settings: Settings = serde_json::from_str(r#"{"desktop":true}"#)?;
+        assert!(!old_settings.trust_all_mcp);
         assert_eq!(old_settings.reply_metrics, ReplyMetricsMode::Compact);
 
         let updated = Settings {
@@ -571,6 +678,33 @@ mod tests {
         assert_eq!(legacy_receipt.reasoning, None);
         assert_eq!(legacy_receipt.rounds, 0);
         assert_eq!(legacy_receipt.model, None);
+        Ok(())
+    }
+
+    #[test]
+    fn animation_mode_defaults_to_full_and_round_trips() -> Result<()> {
+        let old_settings: Settings = serde_json::from_str(r#"{"desktop":true}"#)?;
+        assert_eq!(old_settings.animations, AnimationMode::Full);
+
+        for mode in AnimationMode::ALL {
+            let saved = Settings {
+                animations: mode,
+                ..Settings::default()
+            };
+            let json = serde_json::to_string(&saved)?;
+            let restored: Settings = serde_json::from_str(&json)?;
+            assert_eq!(restored.animations, mode);
+            assert!(!mode.label().is_empty());
+            assert!(!mode.menu_item().is_empty());
+        }
+        assert_eq!(
+            serde_json::from_str::<AnimationMode>(r#""subtle""#)?,
+            AnimationMode::Subtle
+        );
+        assert_eq!(
+            serde_json::from_str::<AnimationMode>(r#""off""#)?,
+            AnimationMode::Off
+        );
         Ok(())
     }
 }

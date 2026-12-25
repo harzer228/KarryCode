@@ -7,6 +7,8 @@ import argparse
 import json
 from pathlib import Path
 import re
+import os
+import sys
 import tempfile
 import threading
 import time
@@ -35,8 +37,9 @@ class DelayedHandler(ScenarioHandler):
         srv = self.server
         if srv.block:
             srv.block = False
+            release = srv.release
             srv.received.set()
-            if not srv.release.wait(30):
+            if not release.wait(30):
                 self.send_error(504)
                 return
             if srv.client_exited:
@@ -113,6 +116,196 @@ class Regressions(unittest.TestCase):
         self.send(prompt + "\r", "Queue next message")
         self.send("\r", "Queued:.*" + prompt)
 
+    def assert_activity(self, label):
+        frames = set()
+        stop = time.monotonic() + 0.95
+        while time.monotonic() < stop:
+            for row in self.term.lines():
+                if label in row:
+                    frames.update(re.findall("[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]", row))
+            time.sleep(0.06)
+        self.assertGreaterEqual(len(frames), 3, self.term.display())
+
+    def test_cloud_and_search_setup_requires_no_network(self):
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("azure\r", "Azure resource name")
+        self.send("demo-resource\r", "New provider")
+        self.assertIn("demo-resource.openai.azure.com/openai/v1", self.term.display())
+        self.send("\x1b", READY_RE)
+        for index, name in [(5, "Exa"), (6, "Tavily"), (7, "Keenable")]:
+            self.send("/search\r", "Keenable")
+            self.send("\x1b[B" * index + "\r", name + " API key")
+            self.send("fixture-search-secret")
+            self.assertNotIn("fixture-search-secret", self.term.display())
+            self.send("\r", READY_RE)
+        self.assertFalse(self.srv.requests)
+
+    def test_provider_picker_saves_offline_and_keeps_old_model(self):
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("command code\r", "New provider")
+        self.assertIn("https://api.commandcode.ai/provider/v1", self.term.display())
+        self.send("fixture-only-key")
+        self.assertNotIn("fixture-only-key", self.term.display())
+        self.send("\r", "Save connection only")
+        self.send("\x1b[B\x1b[B\r", "Provider saved")
+        self.restart()
+        self.send("/provider\r", "CommandCode")
+        self.assertNotIn("fixture-only-key", self.term.display())
+        self.send("\x1b", READY_RE)
+        self.assertFalse(self.srv.requests)
+        self.hold("OriginalModel")
+
+    def test_provider_picker_switches_protocol_and_clears_input(self):
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("kimi\r", "New provider")
+        self.assertIn("api.moonshot.ai/v1", self.term.display())
+        self.send("fixture-only-key\x1bOQ\x1b[A\x1b[A\x1b[C", "api.moonshot.ai/anthropic/v1")
+        self.send("\r", "Enter a key for this endpoint")
+        self.send("\x1b", READY_RE)
+        self.send("/provider\r", "Add provider")
+        self.send("\r", "Built-in providers")
+        self.send("ollama\r", "New provider")
+        self.assertIn("127.0.0.1:11434/v1", self.term.display())
+        self.send("\r", "Save connection only")
+        self.send("\x1b[B\x1b[B\r", "Provider saved")
+        self.assertFalse(self.srv.requests)
+
+    def test_local_command_does_not_queue_or_reach_provider(self):
+        self.hold("WaitingFixture")
+        self.assert_activity("Thinking")
+        self.send("/theme\r", "Agent theme")
+        self.send("\x1b", "Thinking")
+        self.send("/settings\r", "Agent settings")
+        self.send("\x1b", "Thinking")
+        self.assertNotIn("Queued:", self.term.display())
+        self.srv.release.set()
+        self.wait("Finished")
+        self.assertEqual(len(self.srv.requests), 1)
+        self.assertNotIn("/theme", str(self.srv.observed_chats[-1]))
+
+    def test_completed_task_scrolls_while_idle(self):
+        title = "FIRST Проверка длинной задачи LAST"
+        self.srv.native_round = [("plan", {
+            "operation": "define",
+            "goal": "Marquee fixture",
+            "steps": [{"title": title, "status": "completed", "evidence": "Verified"}],
+        })]
+        self.srv.scripted_replies = ["native_round", "PlanDone"]
+        self.send("Run plan fixture\r", "PlanDone")
+        seen = set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            rail = "\n".join(line[-26:] for line in self.term.lines())
+            seen.update(mark for mark in ("FIRST", "LAST") if mark in rail)
+            if len(seen) == 2:
+                break
+            time.sleep(0.10)
+        self.assertEqual(seen, {"FIRST", "LAST"}, self.term.display())
+        self.assertEqual(len(self.srv.requests), 2)
+
+    def test_theme_click_during_reply_after_resize(self):
+        for width, height in ((86, 26), (138, 36)):
+            self.term.resize(width, height)
+            self.hold(f"WaitingFixture{width}", f"DoneFixture{width}")
+            self.send("/the")
+            # The first partial results for "/t" can also contain "/theme".
+            # Wait for the final query and its selected row before clicking.
+            self.wait(r"/the(?:▏| )[\s\S]*› /theme")
+            self.click("› /theme")
+            self.wait("Agent theme")
+            self.send("\x1b", "Thinking")
+            self.assertNotIn("Queued:", self.term.display())
+            self.srv.release.set()
+            self.wait(f"DoneFixture{width}")
+            self.assertNotIn("/theme", str(self.srv.observed_chats[-1]))
+        self.assertEqual(len(self.srv.requests), 2)
+
+    @unittest.skipUnless(os.name == "nt", "Windows PowerShell sandbox")
+    def test_silent_command_and_rollback(self):
+        self.srv.native_round = [
+            ("shell", {"command": "Start-Sleep -Seconds 3; Set-Content result.txt good"}),
+            ("shell", {"command": "Set-Content result.txt bad; exit 5"}),
+            ("read", {"path": "result.txt"}),
+        ]
+        self.srv.scripted_replies = ["native_round", "ShellDone"]
+        self.send("Run shell fixture\r", "Running PowerShell")
+        self.assert_activity("Running PowerShell")
+        self.send("/theme\r", "Agent theme")
+        self.send("\x1b")
+        self.term.wait("ShellDone", seconds=25)
+        results = [m["content"] for m in self.srv.observed_chats[-1] if m.get("role") == "tool"]
+        self.assertIn("not applied", results[1])
+        self.assertIn("good", results[2])
+        self.assertEqual((self.workspace / "result.txt").read_text().strip(), "good")
+        self.assertNotIn("Running PowerShell", self.term.display())
+
+    def test_mcp_approval_and_idle_animation(self):
+        home = Path(self.env["USERPROFILE" if os.name == "nt" else "HOME"])
+        self.assertIn(self.workspace.parent, home.parents)
+        folder = home / ".karrycode"
+        folder.mkdir(exist_ok=True)
+        server = folder / "fixture.py"
+        server.write_text(
+            "import json,sys,time\n"
+            "from pathlib import Path\n"
+            "flag=Path(__file__).with_suffix('.waiting')\n"
+            "for line in sys.stdin:\n"
+            "    r=json.loads(line)\n"
+            "    if r.get('method')=='notifications/cancelled':\n"
+            "        flag.with_suffix('.cancelled').write_text(str(r['params']['requestId']))\n"
+            "    if 'id' not in r: continue\n"
+            "    if r['method']=='initialize':\n"
+            "        value={'protocolVersion':'2024-11-05','capabilities':{},'serverInfo':{'name':'qa','version':'1'}}\n"
+            "    elif r['method']=='tools/list':\n"
+            "        value={'tools':[{'name':'pause','inputSchema':{'type':'object'}}]}\n"
+            "    else:\n"
+            "        if flag.with_suffix('.hold').exists():\n"
+            "            flag.write_text(str(r['id']))\n"
+            "            continue\n"
+            "        time.sleep(1.7)\n"
+            "        value={'content':[{'type':'text','text':'fixture_value'}]}\n"
+            "    print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':value}),flush=True)\n",
+            encoding="utf-8")
+        (folder / "mcp.json").write_text(json.dumps({"servers": {
+            "fixture": {"command": sys.executable, "args": ["-B", str(server)]}
+        }}), encoding="utf-8")
+        self.restart()
+        self.wait("MCP: 1/1")
+        # Hide Overview, then click the bottom-left MCP status button to open Overview with connected MCP list
+        self.click("Overview", top=True)
+        self.wait(r"Overview ▸|Обзор ▸")
+        self.click("MCP: 1/1")
+        frame = self.wait(r"● fixture")
+        self.assertRegex(frame, r"MCP ▾\s+1/1")
+        self.click("MCP ▾")
+        self.srv.native_round = [("mcp", {"server": "fixture", "tool": "pause", "arguments": {}})] * 2
+        self.srv.scripted_replies = ["native_round", "McpDone"]
+        self.send("Run MCP fixture\r", "MCP: fixture.pause")
+        self.send("\r")
+        self.assert_activity("fixture.pause")
+        self.wait("McpDone")
+        results = [m["content"] for m in self.srv.observed_chats[-1] if m.get("role") == "tool"]
+        self.assertEqual(sum("fixture_value" in m for m in results), 2)
+
+        # A third call stays silent until the client cancels its request ID.
+        server.with_suffix(".hold").touch()
+        self.srv.native_round = self.srv.native_round[:1]
+        self.srv.scripted_replies = ["native_round"]
+        self.send("Cancel fixture\r")
+        for suffix, action in [(".waiting", "\x1b"), (".cancelled", None)]:
+            flag = server.with_suffix(suffix)
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline and not (flag.exists() and flag.stat().st_size):
+                time.sleep(0.05)
+            self.assertTrue(flag.exists(), self.term.display())
+            if action:
+                self.send(action)
+        self.assertEqual(server.with_suffix(".waiting").read_text(),
+                         server.with_suffix(".cancelled").read_text())
+
     def test_new_background(self):
         for name in ["PlusMarker", "SlashMarker"]:
             if name == "PlusMarker":
@@ -122,7 +315,7 @@ class Regressions(unittest.TestCase):
             self.hold(name, "Reply to " + name)
             self.send("\x1b1")
             self.srv.release.set()
-            self.wait("✓ " + name)
+            self.wait(name + r" +✓ ×")
         self.restart()
         screen = self.send("/sessions\r", "Conversations")
         for marker in ["PlusMarker", "SlashMarker"]:
@@ -164,12 +357,29 @@ class Regressions(unittest.TestCase):
     def test_two_tabs_finish_in_reverse(self):
         self.new()
         self.hold("SlowSession", "SlowDone")
+        slow = self.srv.release
         self.new()
+        self.srv.release = threading.Event()
+        self.addCleanup(self.srv.release.set)
+        self.hold("FastSession", "FastDone")
         self.srv.scripted_replies = ["FastDone", "SlowDone"]
-        self.send("FastSession\r", "FastDone")
-        self.send("\x1b1")
+        frames = set()
+        positions = set()
+        for _ in range(12):
+            line = self.term.display().splitlines()[0]
+            marks = re.findall(r"([⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]) ×", line)
+            self.assertEqual(len(marks), 2, line)
+            positions.add(tuple(i for i, char in enumerate(line) if char == "×"))
+            frames.add(tuple(marks))
+            time.sleep(0.08)
+        self.assertEqual(len(positions), 1)
+        for column in zip(*frames):
+            self.assertGreaterEqual(len(set(column)), 3)
         self.srv.release.set()
-        self.wait("✓ SlowSession")
+        self.wait("FastDone")
+        self.send("\x1b1")
+        slow.set()
+        self.wait(r"SlowSession +✓ ×")
         self.restart()
         self.send("/sessions\r", "Conversations")
         for marker in ["SlowSession", "FastSession"]:
@@ -217,6 +427,69 @@ class Regressions(unittest.TestCase):
         self.assertEqual([chat[-1]["content"] for chat in self.srv.observed_chats],
                          ["Original", "SecondQueued"])
 
+    def test_after_step_sends_immediately(self):
+        self.srv.native_round = [("read", {"path": "sample.txt"})]
+        self.srv.block = True
+        self.srv.received.clear()
+        self.srv.release.clear()
+        self.srv.scripted_replies = ["native_round", "SteeredReply"]
+        self.send("StartWork\r")
+        self.assertTrue(self.srv.received.wait(7))
+        self.wait("Thinking")
+        self.send("StopAndPivot\r", "Send right after current step")
+        self.send("\x1b[B\r", "After step:.*StopAndPivot")
+        self.srv.block = False
+        self.srv.release.set()
+        self.wait("SteeredReply")
+        self.assertEqual(len(self.srv.requests), 2)
+        self.assertEqual(self.srv.observed_chats[-1][-1]["content"], "StopAndPivot")
+        self.assertTrue(
+            any("Skipped because the user sent a new message" in str(m.get("content", ""))
+                for m in self.srv.observed_chats[-1]),
+            self.srv.observed_chats[-1],
+        )
+
+    def test_start_screen_and_transition(self):
+        # 1. Empty chat opens with Focus Studio start screen: KarryCode hero + centered composer + chips
+        screen = self.term.display()
+        lines = screen.splitlines()
+        self.assertIn("KarryCode", screen)
+        self.assertIn("/plan", screen)
+        self.assertIn("/provider", screen)
+        composer_top = next(i for i, ln in enumerate(lines) if "╭" in ln and "╮" in ln)
+        self.assertLess(composer_top, 20, screen)
+
+        # 2. Opening slash picker hides chips and keeps composer Y completely stable
+        self.send("/", "/model")
+        picker_lines = self.term.display().splitlines()
+        picker_top = next(i for i, ln in enumerate(picker_lines) if "╭" in ln and "╮" in ln)
+        self.assertEqual(composer_top, picker_top, self.term.display())
+        self.send("\x1b", "/provider")
+
+        # 3. Clicking /plan chip toggles Plan mode and swaps /plan chip -> /plan cancel chip
+        self.click("/plan")
+        self.wait("/plan cancel")
+        self.assertNotIn("/plugins", self.term.display())
+        self.click("/plan cancel")
+        self.wait("/plugins")
+
+        # 4. Clicking /provider opens the provider menu cleanly and Esc returns to start screen
+        self.click("/provider")
+        self.wait("Add provider")
+        self.send("\x1b", "/provider")
+
+        # 5. Sending first message transitions smoothly to bottom-anchored active chat
+        self.send("StartCheck\r", "Fixture OK response")
+        active_lines = self.term.display().splitlines()
+        active_top = next(i for i, ln in enumerate(active_lines) if "╭" in ln and "╮" in ln)
+        self.assertGreaterEqual(active_top, 20, self.term.display())
+        self.assertNotIn("/provider", self.term.display())
+
+        # 6. Opening a new tab shows the Focus Studio start screen again
+        self.new()
+        self.wait("/provider")
+        self.assertIn("KarryCode", self.term.display())
+
     def test_queue_in_background(self):
         self.new()
         self.hold("Original")
@@ -263,6 +536,28 @@ class Regressions(unittest.TestCase):
         self.assertIn("HoldDraft", self.term.display())
         self.assertEqual(len(self.srv.requests), 3)
 
+    def test_plain_greeting_has_no_tools_and_next_task_has_them(self):
+        self.srv.scripted_replies = ["GreetingDone", "TaskDone"]
+        self.send("Дарова!\r", "GreetingDone")
+        self.assertFalse(self.srv.requests[-1]["tools"])
+        self.send("Inspect the project\r", "TaskDone")
+        self.assertTrue(self.srv.requests[-1]["tools"])
+
+    def test_bad_path_and_directory_return_model_hints(self):
+        self.srv.native_round = [
+            ("read", {"path": "../outside.txt"}),
+            ("read", {"path": "."}),
+            ("read", {"path": ".", "offset": 0}),
+        ]
+        self.srv.scripted_replies = ["native_round", "ReadRecovered"]
+        screen = self.send("Check paths\r", "ReadRecovered")
+        results = [m["content"] for m in self.srv.observed_chats[-1] if m.get("role") == "tool"]
+        self.assertIn("relative project path", results[0])
+        self.assertIn("list", results[1])
+        self.assertIn("change approach", results[2])
+        self.assertNotIn("change approach", screen)
+        self.assertNotIn("change approach", self.send("\x1b[12~", "ReadRecovered"))
+
     def test_read(self):
         self.check_read(json.dumps({"action": "read", "path": "sample.txt"}))
 
@@ -283,10 +578,10 @@ class Regressions(unittest.TestCase):
         self.srv.scripted_replies.append("MixedDone")
         self.send("\x1b1")
         self.srv.release.set()
-        self.wait(r"\? Mixed")
+        self.wait(r"Mixed +\? ×")
         self.assertEqual(len(self.srv.requests), 1)
         self.send("\x1b2", "Which format")
-        self.send("\x1b1", r"\? Mixed")
+        self.send("\x1b1", r"Mixed +\? ×")
         self.send("\x1b2", "Which format")
         self.send("\r")
         self.send("\r", "MixedDone")
@@ -302,12 +597,237 @@ class Regressions(unittest.TestCase):
         self.send("\x1b1")
         self.send("DraftToKeep", "DraftToKeep")
         self.srv.release.set()
-        self.wait("✓ ReadFile")
+        self.wait(r"ReadFile +✓ ×")
         self.assertIn("DraftToKeep", self.wait("DraftToKeep"))
         self.assertEqual(len(self.srv.requests), 2)
         self.assertIn("alpha", self.srv.observed_chats[-1][-1]["content"])
         self.send("\x1b2", "ReadDone")
         self.assertEqual(len(self.srv.requests), 2)
+
+    def test_sessions_timestamps_and_archive(self):
+        self.send("ArchiveMePrompt\r", "Fixture OK response")
+        # /session alias opens Conversations with local DD.MM HH:MM timestamp
+        screen = self.send("/session\r", r"ArchiveMePrompt.*\d{2}\.\d{2} \d{2}:\d{2}")
+        self.assertRegex(screen, r"ArchiveMePrompt.*\d{2}\.\d{2} \d{2}:\d{2}")
+        self.send("\x1b", "ArchiveMePrompt")
+
+        # Archive current chat via /archive
+        self.send("/archive\r", r"Archive current chat|Архивировать текущий чат")
+        self.send("\r", r"archived|перенесён в архив")
+
+        # Archived chat must not appear in /sessions and must not auto-open after restart
+        self.restart()
+        self.assertNotIn("ArchiveMePrompt", self.term.display())
+        screen = self.send("/sessions\r", r"Archive \(1\)|Архив \(1\)")
+        self.assertNotIn("ArchiveMePrompt", screen)
+        self.send("\x1b", READY_RE)
+
+        # Unarchive and reopen from /archive
+        self.send("/archive\r", r"ArchiveMePrompt.*\d{2}\.\d{2} \d{2}:\d{2}")
+        self.send("\x1b[B\r", r"Unarchive and open|Разархивировать и открыть")
+        self.send("\r", "ArchiveMePrompt")
+
+    def test_new_themes_picker(self):
+        self.send("/theme\r", r"Agent theme|Тема агента")
+        # Scroll to Cappuccino (index 6 in Theme::ALL) and apply
+        self.send("\x1b[B" * 6, r"Cappuccino|Капучино")
+        self.send("\r", READY_RE)
+        screen = self.send("/theme\r", r"●\s*(Cappuccino|Капучино)")
+        self.assertRegex(screen, r"●\s*(Cappuccino|Капучино)")
+        self.send("\x1b", READY_RE)
+
+    def test_plugins_import_lists_opencode_mcp(self):
+        opencode_dir = self.workspace / ".opencode"
+        opencode_dir.mkdir(exist_ok=True)
+        (opencode_dir / "opencode.jsonc").write_text(
+            """{
+  // Nested OpenCode MCP servers block with trailing commas
+  "mcp": {
+    "servers": {
+      "colab-mcp": {
+        "command": ["node", "server.mjs"],
+        "timeout": { "startup": 60000 },
+      },
+    },
+  },
+}
+""",
+            encoding="utf-8",
+        )
+        self.send("/plugins\r", r"Import from OpenCode|Импорт из OpenCode")
+        self.send("\x1b[B\r", r"colab-mcp · (OpenCode MCP|MCP OpenCode)")
+        self.send("\r", r"Import MCP server|Импортировать MCP-сервер")
+        self.assertIn("server.mjs", self.term.display())
+        self.send("\x1b", READY_RE)
+
+    def test_update_banner_and_command(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        asset = (
+            "karrycode-9.9-pre.251201-windows-x64.exe"
+            if sys.platform == "win32"
+            else "karrycode-9.9-pre.251201-linux-x64.tar.gz"
+        )
+        sums = "SHA256SUMS-9.9-pre.251201"
+
+        class UpdateHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                port = self.server.server_port
+                payload = json.dumps(
+                    [
+                        {
+                            "tag_name": "v9.9-pre.251201",
+                            "prerelease": True,
+                            "draft": False,
+                            "published_at": "2026-12-25T10:00:00Z",
+                            "body": "Loopback test update release notes.",
+                            "assets": [
+                                {
+                                    "name": asset,
+                                    "browser_download_url": f"http://127.0.0.1:{port}/dl/{asset}",
+                                },
+                                {
+                                    "name": sums,
+                                    "browser_download_url": f"http://127.0.0.1:{port}/dl/{sums}",
+                                },
+                            ],
+                        }
+                    ]
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        upd_srv = ThreadingHTTPServer(("127.0.0.1", 0), UpdateHandler)
+        threading.Thread(target=upd_srv.serve_forever, daemon=True).start()
+        self.addCleanup(upd_srv.server_close)
+        self.addCleanup(upd_srv.shutdown)
+
+        self.assertTrue(self.term.exit_cleanly(timeout=10))
+        self.term.close()
+        env = dict(self.env)
+        env.pop("KARRYCODE_NO_UPDATE_CHECK", None)
+        env["KARRYCODE_UPDATE_API"] = f"http://127.0.0.1:{upd_srv.server_port}"
+        self.term = ScenarioTerminal([str(exe)], self.workspace, env, (120, 30))
+        # Start screen shows distinct colored update notice mentioning /update
+        frame = self.wait(r"9\.9-pre\.251201.*\/update")
+        self.assertIn("/update", frame)
+        # Verify the update notice cells use a non-default accent color
+        found_colored = False
+        for row_idx, row in self.term.screen.buffer.items():
+            line_text = "".join(row[c].data for c in range(self.term.cols))
+            pos = line_text.find("9.9-pre.251201")
+            if pos >= 0:
+                fg = row[pos].fg
+                if fg not in ("default", "white", "e1e5eb"):
+                    found_colored = True
+                    break
+        self.assertTrue(found_colored, f"Expected distinct color for start screen update notice\n{frame}")
+
+        # Transition into active chat and verify update notice stays visible in chat footer
+        chat_frame = self.send("HelloUpdateBanner\r", "Fixture OK response")
+        self.assertRegex(chat_frame, r"9\.9-pre\.251201.*\/update|↑\s*/update")
+
+        # Invoke /update and verify release review card + explicit second confirmation
+        review = self.send("/update\r", r"Install KarryCode 9\.9-pre\.251201|Установить KarryCode 9\.9-pre\.251201")
+        self.assertIn("Loopback test update release notes.", review)
+        confirm = self.send(
+            "\r",
+            r"Confirm updating KarryCode to 9\.9-pre\.251201|Точно обновить KarryCode до 9\.9-pre\.251201",
+        )
+        self.assertRegex(confirm, r"Yes, download and install 9\.9-pre\.251201|Да, скачать и установить 9\.9-pre\.251201")
+        # Default selection on step 2 is Cancel -> pressing Enter safely aborts without downloading
+        self.send("\r", r"Update canceled|Обновление отменено")
+
+    def test_long_tab_title_marquee_scrolls(self):
+        prompt = "VeryLongTabTitleEndTail"
+        self.send(prompt + "\r", "Fixture OK response")
+        # Record fixed close-button position on row 0 and wait for the marquee to glide to EndTail
+        first_row = self.term.lines()[0]
+        close_col = first_row.index("×")
+        seen_tail = False
+        seen_positions = {close_col}
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            row0 = self.term.lines()[0]
+            if "×" in row0:
+                seen_positions.add(row0.index("×"))
+            if "EndTail" in row0:
+                seen_tail = True
+                break
+            time.sleep(0.08)
+        self.assertTrue(seen_tail, f"Expected tab title marquee to reveal EndTail on row 0:\n{self.term.lines()[0]!r}")
+        self.assertEqual(len(seen_positions), 1, f"Tab close button shifted during marquee: {seen_positions}")
+
+    def test_markdown_table_callout_and_checklist_render(self):
+        self.srv.scripted_replies = [
+            "| ColA | ColB |\n|---|---:|\n| alpha | 42 |\n\n> [!TIP] Quick check\n> Use *italic* and ~~old~~\n\n- [x] DoneItem\n- [ ] TodoItem"
+        ]
+        frame = self.send("Show rich markdown\r", "TodoItem")
+        self.assertIn("┌", frame)
+        self.assertIn("└", frame)
+        self.assertIn("alpha", frame)
+        self.assertIn("42", frame)
+        self.assertIn("✦", frame)
+        self.assertIn("☑ DoneItem", frame)
+        self.assertIn("☐ TodoItem", frame)
+
+    def test_ai_tab_title_updates_tab_and_persists(self):
+        self.assertTrue(self.term.exit_cleanly(timeout=10))
+        self.term.close()
+        env = dict(self.env)
+        env["KARRYCODE_NO_AUTO_TITLE"] = "0"
+        self.srv.scripted_title = "HTML Landing"
+        self.srv.scripted_replies = ["Page built."]
+        self.term = ScenarioTerminal([str(exe)], self.workspace, env, (120, 30))
+        self.wait(READY_RE)
+        self.send("Please create a single page HTML website with clean styling\r", "Page built.")
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and "HTML Landing" not in self.term.lines()[0]:
+            time.sleep(0.08)
+        self.assertIn("HTML Landing", self.term.lines()[0])
+        # Persists across restart
+        self.assertTrue(self.term.exit_cleanly(timeout=10))
+        self.term.close()
+        self.term = ScenarioTerminal([str(exe)], self.workspace, env, (120, 30))
+        self.wait(READY_RE)
+        self.assertIn("HTML Landing", self.term.lines()[0])
+
+    def test_reasoning_renders_when_present_and_omits_for_plain_models(self):
+        # 1. Reasoning model (e.g. DeepSeek reasoning_content) -> Details + Alt+R reveals reasoning
+        self.srv.scripted_reasoning = ["Checked grid columns carefully.\nVerified layout width."]
+        self.srv.scripted_replies = ["Reasoning reply done."]
+        frame = self.send("Explain layout\r", "Reasoning reply done.")
+        self.assertRegex(frame, r"Details|Подробности")
+        self.assertNotIn("Checked grid columns carefully.", frame)
+        # Toggle reasoning via Alt+R (or click Details then Reasoning)
+        self.click("Details" if "Details" in frame else "Подробности")
+        expanded = self.wait(r"Reasoning|Рассуждения")
+        self.click("Reasoning" if "Reasoning" in expanded else "Рассуждения")
+        shown = self.wait("Checked grid columns carefully.")
+        self.assertIn("Verified layout width.", shown)
+
+        # 2. Non-reasoning model (ChatGPT / plain Gemini) -> no new Details/Reasoning block
+        self.new()
+        self.srv.scripted_replies = ["Plain non-reasoning reply."]
+        plain = self.send("Simple question\r", "Plain non-reasoning reply.")
+        self.assertNotRegex(plain, r"Reasoning|Рассуждения")
+
+    def test_multiline_paste_burst_does_not_auto_submit(self):
+        before = len(self.srv.requests)
+        self.term.write("first pasted line\rsecond pasted line")
+        time.sleep(0.35)
+        frame = self.term.display()
+        self.assertEqual(len(self.srv.requests), before, f"Multiline paste auto-submitted!\n{frame}")
+        self.assertIn("first pasted line", frame)
+        self.assertIn("second pasted line", frame)
 
 
 if __name__ == "__main__":

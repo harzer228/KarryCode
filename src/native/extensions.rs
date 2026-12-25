@@ -1,3 +1,4 @@
+pub(in crate::native) mod plugins;
 mod runtime;
 
 use super::{changes, model_config, permissions, ui::Screen};
@@ -37,6 +38,8 @@ pub(crate) use runtime::{WORKER, worker};
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Grant {
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<PathBuf>,
     workspace: Option<PathBuf>,
     revision: String,
     previous: Option<String>,
@@ -91,6 +94,14 @@ pub(super) struct Tool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    pub native: Option<Arc<NativeTool>>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct NativeTool {
+    pub name: String,
+    pub description: String,
+    pub schema: Value,
     definition: Definition,
     files: Arc<BTreeMap<String, String>>,
 }
@@ -99,12 +110,13 @@ struct Package {
     manifest: Manifest,
     revision: String,
     files: Arc<BTreeMap<String, String>>,
-    tools: Vec<Tool>,
+    tools: Vec<NativeTool>,
 }
 
 pub(super) fn tool_name(value: &str) -> bool {
     value
         .strip_prefix("ext_")
+        .or_else(|| value.strip_prefix("ctx_"))
         .is_some_and(|name| identifier(name, 60))
 }
 
@@ -274,7 +286,7 @@ impl Package {
                     "Test file is outside declared reads"
                 );
             }
-            tools.push(Tool {
+            tools.push(NativeTool {
                 name: format!("ext_{id}_{}", definition.name),
                 description: definition.description.clone(),
                 schema,
@@ -428,7 +440,7 @@ fn validate_schema(schema: &Value, depth: usize) -> Result<()> {
     Ok(())
 }
 
-fn validate_input(schema: &Value, input: &Value) -> Result<()> {
+pub(super) fn validate_input(schema: &Value, input: &Value) -> Result<()> {
     let matches = match schema["type"].as_str() {
         Some("object") => input.as_object().is_some_and(|object| {
             schema["required"]
@@ -465,7 +477,7 @@ fn validate_input(schema: &Value, input: &Value) -> Result<()> {
     Ok(())
 }
 
-impl Tool {
+impl NativeTool {
     fn run(
         &self,
         arguments: Value,
@@ -654,7 +666,12 @@ impl Registry {
                     && names.insert(tool.name.as_str())
             })
             .take(32)
-            .cloned()
+            .map(|t| Tool {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                schema: t.schema.clone(),
+                native: Some(Arc::new(t.clone())),
+            })
             .collect()
     }
 
@@ -696,7 +713,8 @@ impl Creator {
             return Ok((GUIDE.into(), false));
         }
         let id = args["id"].as_str().context("Supply a package ID")?;
-        let package = Package::read(&directory(workspace, id)?, id)?;
+        let source = directory(workspace, id)?;
+        let package = Package::read(&source, id)?;
         match operation {
             "validate" => Ok((
                 format!(
@@ -790,6 +808,7 @@ impl Creator {
                 installed(root, id, &package.revision)?;
                 if let Some(index) = current {
                     let grant = &mut grants[index];
+                    grant.source = Some(source);
                     if grant.revision != package.revision {
                         grant.previous = Some(grant.revision.clone());
                         grant.revision = package.revision;
@@ -802,6 +821,7 @@ impl Creator {
                     );
                     grants.push(Grant {
                         id: id.into(),
+                        source: Some(source),
                         workspace: scope,
                         revision: package.revision,
                         previous: None,
@@ -959,6 +979,7 @@ mod tests {
         }
         let grant = Grant {
             id: "words".into(),
+            source: None,
             workspace: Some(workspace.path().into()),
             revision,
             previous: None,

@@ -14,6 +14,8 @@ pub(in crate::native) enum CommandEvent {
         code: Option<i32>,
         ms: u64,
         cancelled: bool,
+        timed_out: bool,
+        output_limited: bool,
     },
 }
 

@@ -9,6 +9,30 @@ enum Encoding {
     Undecided,
     Utf8,
     Utf16Le,
+    #[cfg(windows)]
+    Oem(u32),
+}
+
+#[cfg(windows)]
+pub(super) fn windows_text(bytes: &[u8], code_page: u32) -> String {
+    use windows_sys::Win32::Globalization::MultiByteToWideChar;
+    let mut buffer = vec![0u16; bytes.len()];
+    // SAFETY: the inputs are bounded command output chunks. The output
+    // slice has one UTF-16 code unit available per input byte.
+    let n = unsafe {
+        MultiByteToWideChar(
+            code_page,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            buffer.as_mut_ptr(),
+            buffer.len() as i32,
+        )
+    };
+    if n == 0 {
+        return String::from_utf8_lossy(bytes).into_owned();
+    }
+    String::from_utf16_lossy(&buffer[..n as usize])
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +59,8 @@ pub(in crate::native) struct Scrubber {
     secrets: Vec<String>,
     max_secret_len: usize,
     encoding: Encoding,
+    #[cfg(windows)]
+    fallback: Option<u32>,
     raw_buf: Vec<u8>,
     high_surrogate: Option<u16>,
     esc_state: EscState,
@@ -61,6 +87,8 @@ impl Scrubber {
             secrets: clean_secrets,
             max_secret_len,
             encoding: Encoding::Undecided,
+            #[cfg(windows)]
+            fallback: None,
             raw_buf: Vec::new(),
             high_surrogate: None,
             esc_state: EscState::Normal,
@@ -71,6 +99,13 @@ impl Scrubber {
             clixml_emitted_any: false,
             text_buf: String::new(),
         }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn allow_oem_output(&mut self) {
+        // Windows PowerShell under ConstrainedLanguage may be locked to
+        // the system OEM page. Explicit BOMs and valid UTF-8 take priority.
+        self.fallback = Some(windows_sys::Win32::Globalization::CP_OEMCP);
     }
 
     pub(in crate::native) fn push(&mut self, bytes: &[u8]) -> String {
@@ -135,6 +170,10 @@ impl Scrubber {
             self.raw_buf.drain(..2);
         } else if self.raw_buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
             self.encoding = Encoding::Utf8;
+            #[cfg(windows)]
+            {
+                self.fallback = None;
+            }
             self.raw_buf.drain(..3);
         } else {
             self.encoding = Encoding::Utf8;
@@ -153,6 +192,13 @@ impl Scrubber {
                             offset = self.raw_buf.len();
                         }
                         Err(err) => {
+                            #[cfg(windows)]
+                            if (err.error_len().is_some() || finishing)
+                                && let Some(page) = self.fallback
+                            {
+                                self.encoding = Encoding::Oem(page);
+                                return windows_text(&std::mem::take(&mut self.raw_buf), page);
+                            }
                             let valid_len = err.valid_up_to();
                             if valid_len > 0 {
                                 // SAFETY: `valid_up_to()` guarantees valid UTF-8.
@@ -176,6 +222,8 @@ impl Scrubber {
                 }
                 self.raw_buf.drain(..offset);
             }
+            #[cfg(windows)]
+            Encoding::Oem(page) => return windows_text(&std::mem::take(&mut self.raw_buf), page),
             Encoding::Utf16Le => {
                 let usable = (self.raw_buf.len() / 2) * 2;
                 let mut i = 0usize;
@@ -411,11 +459,14 @@ pub(in crate::native) fn collect_secrets(state: &super::State) -> Vec<String> {
             out.push(key.to_owned());
         }
     }
-    if let Some(brave) = state.web.brave_key.as_deref().map(str::trim)
-        && brave.len() >= 4
-    {
-        out.push(brave.to_owned());
-    }
+    out.extend(
+        state
+            .web
+            .keys()
+            .map(str::trim)
+            .filter(|key| key.len() >= 4)
+            .map(str::to_owned),
+    );
     for (name, val) in std::env::vars() {
         let upper = name.to_ascii_uppercase();
         if (upper.contains("KEY")
@@ -469,6 +520,23 @@ pub(in crate::native) fn clixml(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(windows)]
+    fn oem_shell_fallback_preserves_utf8_and_masks_secrets() {
+        let mut s = Scrubber::new(&["secret"]);
+        s.fallback = Some(866);
+        let mut text = s.push(b"\x8f\xe0\xa8\xa2\xa5\xe2 se");
+        text += &s.push(b"cret");
+        text += &s.finish();
+        assert_eq!(text, "Привет [REDACTED]");
+        let mut s = Scrubber::new(&[]);
+        s.fallback = Some(866);
+        let mut utf8 = s.push(b"\xd1");
+        utf8 += &s.push(b"\x8f");
+        utf8 += &s.finish();
+        assert_eq!(utf8, "я");
+    }
 
     #[test]
     fn tui12_13_split() {

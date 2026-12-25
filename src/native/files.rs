@@ -16,7 +16,7 @@ pub(in crate::native) enum Kind {
     Image,
 }
 
-const TEXT_ATTACHMENT_LIMIT: u64 = 64 * 1024;
+pub(super) const TEXT_ATTACHMENT_LIMIT: u64 = 64 * 1024;
 const PROBE_BYTES: usize = 8 * 1024;
 
 pub(super) fn attachment_prefix(input: &str) -> Option<&str> {
@@ -370,8 +370,8 @@ pub(in crate::native) fn read_excerpt(
 pub(super) fn read_file(root: &Path, relative: &str) -> Result<String> {
     match inspect(root, relative)? {
         Kind::Directory => anyhow::bail!(tr!(
-            "Это папка, а не файл. Открой её в списке, чтобы выбрать файл внутри.",
-            "This path is a directory, not a file. Open it to choose a file inside."
+            "Это папка, а не файл. Используй list для просмотра содержимого.",
+            "This path is a directory, not a file. Use list to inspect it."
         )),
         Kind::Large(size) => anyhow::bail!(
             "{}",
@@ -505,75 +505,9 @@ pub(super) fn list_files(root: &Path, relative: &str) -> Result<String> {
     Ok(entries.join("\n"))
 }
 
-fn search_files(root: &Path, query: &str) -> Result<String> {
-    ensure!(
-        !query.is_empty() && query.len() <= 256,
-        tr!(
-            "Для поиска укажи от 1 до 256 байт текста",
-            "Search needs 1–256 bytes"
-        )
-    );
-    let mut pending = vec![root.to_owned()];
-    let mut results = Vec::new();
-    let mut visited = 0;
-    while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            visited += 1;
-            if visited > 2000 || results.len() >= 50 {
-                return Ok(format!("{}\nSearch limit reached", results.join("\n")));
-            }
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.')
-                || permissions::protected(Path::new(name.as_ref()))
-                || matches!(
-                    name.as_ref(),
-                    "node_modules" | "target" | "dist" | "profile" | "vendor"
-                )
-            {
-                continue;
-            }
-            let kind = fs::symlink_metadata(entry.path())?;
-            if crate::safe_files::is_link(&kind) {
-                continue;
-            }
-            let path = entry.path();
-            let relative = path.strip_prefix(root)?.to_string_lossy();
-            if kind.is_dir() {
-                pending.push(entry.path());
-            } else if kind.is_file()
-                && let Ok(text) = read_file(root, &relative)
-            {
-                for (number, line) in text.lines().enumerate() {
-                    if line.contains(query) {
-                        results.push(format!(
-                            "{}:{} {}",
-                            relative,
-                            number + 1,
-                            line.chars().take(240).collect::<String>()
-                        ));
-                        if results.len() >= 50 {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(if results.is_empty() {
-        "No matches in scanned text files".into()
-    } else {
-        results.join("\n")
-    })
-}
-
 pub(super) fn search_project(root: &Path, action: &Value) -> Result<String> {
     let query = field(action, "query");
     let regex = action["regex"] == true;
-    if !regex && action.get("path").is_none() && action.get("pattern").is_none() {
-        return search_files(root, query);
-    }
     project::search(
         root,
         field(action, "path"),

@@ -82,6 +82,10 @@ impl Selection {
         self.width
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.end
+    }
+
     pub fn extend(&mut self, viewport: &Viewport, mouse: MouseEvent) {
         if self.dragging {
             self.end = viewport.point(mouse);
@@ -377,36 +381,60 @@ fn read_hdrop_first_image(
         return Ok(None);
     }
     let payload = &bytes[offset..];
-    let path_str = if wide {
-        let mut units = Vec::new();
-        for &chunk in payload.as_chunks::<2>().0 {
-            let u = u16::from_le_bytes(chunk);
-            if u == 0 {
-                break;
-            }
-            units.push(u);
-        }
+    let names = if wide {
+        let units: Vec<_> = payload
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| u16::from_le_bytes(b))
+            .collect();
         String::from_utf16_lossy(&units)
     } else {
-        let end = payload
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(payload.len());
-        String::from_utf8_lossy(&payload[..end]).into_owned()
+        String::from_utf8_lossy(payload).into_owned()
     };
+    first_image(
+        names
+            .split('\0')
+            .take_while(|s| !s.is_empty())
+            .map(read_image_path),
+    )
+}
+
+#[cfg(windows)]
+type ClipboardImage = Option<(String, super::super::media::DecodedImage)>;
+
+#[cfg(windows)]
+fn first_image(items: impl Iterator<Item = Result<ClipboardImage>>) -> Result<ClipboardImage> {
+    let mut failure = None;
+    for item in items {
+        match item {
+            Ok(Some(image)) => return Ok(Some(image)),
+            Ok(None) => (),
+            Err(err) if failure.is_none() => failure = Some(err),
+            Err(_) => (),
+        }
+    }
+    failure.map_or(Ok(None), Err)
+}
+
+#[cfg(windows)]
+fn read_image_path(path_str: &str) -> Result<ClipboardImage> {
     let path = std::path::Path::new(path_str.trim());
     if !is_image_ext(path) || !path.is_file() {
         return Ok(None);
     }
-    let meta = std::fs::metadata(path)?;
+    use std::io::Read;
+    let mut raw = Vec::new();
+    std::fs::File::open(path)?
+        .take(super::super::media::MAX_INPUT_BYTES as u64 + 1)
+        .read_to_end(&mut raw)?;
     ensure!(
-        meta.len() <= super::super::media::MAX_INPUT_BYTES as u64,
+        raw.len() <= super::super::media::MAX_INPUT_BYTES,
         tr!(
             "Изображение в буфере обмена превышает 8 МиБ.",
             "Clipboard image exceeds 8 MiB."
         )
     );
-    let raw = std::fs::read(path)?;
     let decoded = super::super::media::decode_detailed(&raw)?;
     let label = path
         .file_name()
@@ -422,67 +450,94 @@ pub(super) fn paste_image() -> Result<Option<(String, super::super::media::Decod
         Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_DIBV5, CF_HDROP},
     };
-    if !open_clipboard_retry() {
-        return Ok(None);
-    }
-    unsafe {
-        let result = (|| {
-            let png_fmt = RegisterClipboardFormatW(windows_sys::w!("PNG"));
-            if png_fmt != 0 {
-                let memory = GetClipboardData(png_fmt);
-                if !memory.is_null() {
-                    let size = GlobalSize(memory);
-                    ensure!(
-                        size <= super::super::media::MAX_INPUT_BYTES,
-                        tr!(
-                            "Изображение в буфере обмена превышает 8 МиБ.",
-                            "Clipboard image exceeds 8 MiB."
-                        )
-                    );
-                    let src = GlobalLock(memory).cast::<u8>();
-                    ensure!(!src.is_null(), "Clipboard memory is unavailable");
-                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
-                    GlobalUnlock(memory);
-                    let decoded = super::super::media::decode_detailed(&bytes)?;
-                    return Ok(Some(("clipboard.png".to_owned(), decoded)));
+    ensure!(
+        open_clipboard_retry(),
+        "{}",
+        tr!("Буфер обмена занят.", "The clipboard is busy.")
+    );
+    // Copy handles while the clipboard is locked, then release it before disk I/O or decoding.
+    let formats = unsafe {
+        let png = RegisterClipboardFormatW(windows_sys::w!("PNG"));
+        let formats = [png, CF_DIBV5.into(), CF_DIB.into(), CF_HDROP.into()];
+        let data = formats
+            .into_iter()
+            .enumerate()
+            .map(|(index, format)| -> Result<_> {
+                if format == 0 {
+                    return Ok(None);
                 }
-            }
-            for dib_fmt in [u32::from(CF_DIBV5), u32::from(CF_DIB)] {
-                let memory = GetClipboardData(dib_fmt);
-                if !memory.is_null() {
-                    let size = GlobalSize(memory);
-                    ensure!(
-                        size <= super::super::media::MAX_INPUT_BYTES * 4,
-                        tr!(
-                            "Изображение в буфере обмена превышает допустимый размер.",
-                            "Clipboard image exceeds the size limit."
-                        )
-                    );
-                    let src = GlobalLock(memory).cast::<u8>();
-                    ensure!(!src.is_null(), "Clipboard memory is unavailable");
-                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
-                    GlobalUnlock(memory);
-                    let decoded = super::super::media::decode_dib(&bytes)?;
-                    return Ok(Some(("clipboard.png".to_owned(), decoded)));
+                let memory = GetClipboardData(format);
+                if memory.is_null() {
+                    return Ok(None);
                 }
-            }
-            let drop_mem = GetClipboardData(u32::from(CF_HDROP));
-            if !drop_mem.is_null() {
-                let size = GlobalSize(drop_mem).min(64 * 1024);
-                let src = GlobalLock(drop_mem).cast::<u8>();
-                if !src.is_null() {
-                    let bytes = std::slice::from_raw_parts(src, size).to_vec();
-                    GlobalUnlock(drop_mem);
-                    if let Some(img) = read_hdrop_first_image(&bytes)? {
-                        return Ok(Some(img));
-                    }
-                }
-            }
-            Ok(None)
-        })();
+                let size = GlobalSize(memory);
+                let limit = match index {
+                    0 => super::super::media::MAX_INPUT_BYTES,
+                    3 => 64 * 1024,
+                    _ => super::super::media::MAX_INPUT_BYTES * 4,
+                };
+                ensure!(
+                    size <= limit,
+                    "{}",
+                    tr!(
+                        "Изображение в буфере обмена превышает допустимый размер.",
+                        "Clipboard image exceeds the size limit."
+                    )
+                );
+                let src = GlobalLock(memory).cast::<u8>();
+                ensure!(
+                    !src.is_null(),
+                    "{}",
+                    tr!(
+                        "Не удалось прочитать буфер обмена.",
+                        "Cannot read clipboard data."
+                    )
+                );
+                let bytes = std::slice::from_raw_parts(src, size).to_vec();
+                GlobalUnlock(memory);
+                Ok(Some((index, bytes)))
+            })
+            .collect::<Vec<_>>();
         CloseClipboard();
-        result
-    }
+        data
+    };
+    first_image(formats.into_iter().map(|data| {
+        let Some((index, bytes)) = data? else {
+            return Ok(None);
+        };
+        let decoded = match index {
+            0 => super::super::media::decode_detailed(&bytes)?,
+            3 => return read_hdrop_first_image(&bytes),
+            _ => super::super::media::decode_dib(&bytes).context(tr!(
+                "Повреждённое изображение DIB или превышен лимит размера. Попробуй PNG до 8 МиБ.",
+                "Invalid or oversized DIB image. Try a PNG up to 8 MiB."
+            ))?,
+        };
+        Ok(Some((
+            tr!("Снимок экрана.png", "Screenshot.png").into(),
+            decoded,
+        )))
+    }))
+}
+
+#[cfg(windows)]
+#[test]
+fn broken_png_falls_back_to_dib() -> Result<()> {
+    let mut dib = [0u8; 44];
+    dib[0] = 40;
+    dib[4] = 1;
+    dib[8] = 1;
+    dib[12] = 1;
+    dib[14] = 24;
+    let fallback = first_image(
+        [
+            Err(anyhow::anyhow!("PNG")),
+            Ok(Some(("dib".into(), super::super::media::decode_dib(&dib)?))),
+        ]
+        .into_iter(),
+    )?;
+    assert_eq!(fallback.unwrap().0, "dib");
+    Ok(())
 }
 
 #[cfg(windows)]

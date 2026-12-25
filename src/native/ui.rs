@@ -12,12 +12,16 @@ mod layout;
 #[cfg(test)]
 mod legacy_tests;
 mod models;
+mod motion;
 mod overview;
 mod picker;
 mod render;
 mod selection;
+mod start;
 mod status;
 pub(super) mod theme;
+
+pub(in crate::native) use start::StartInfo;
 
 use super::{
     Message,
@@ -42,7 +46,7 @@ use crossterm::{
         EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
-pub(super) use models::{ModelAction, ModelEdit, ReasoningPick};
+pub(super) use models::{ModelAction, ModelEdit, ProviderAction, ReasoningPick};
 use render::{Line, Style};
 use selection::{Selection, Viewport};
 use std::{
@@ -522,6 +526,7 @@ struct CacheKey {
     messages: usize,
     bytes: usize,
     summary_bytes: usize,
+    reasoning_bytes: usize,
     receipts_sig: u64,
     reply_metrics: super::settings::ReplyMetricsMode,
     details_version: u64,
@@ -614,6 +619,51 @@ impl EscapeGate {
     }
 }
 
+#[cfg(test)]
+fn tab_mark(conflict: bool, asking: bool, busy: bool, done: bool, phase: u64) -> &'static str {
+    tab_mark_for(conflict, asking, busy, done, phase, true)
+}
+
+fn tab_mark_for(
+    conflict: bool,
+    asking: bool,
+    busy: bool,
+    done: bool,
+    phase: u64,
+    animated: bool,
+) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    if conflict {
+        "!"
+    } else if asking {
+        "?"
+    } else if busy {
+        if animated {
+            FRAMES[(phase % 10) as usize]
+        } else {
+            "•"
+        }
+    } else if done {
+        "✓"
+    } else {
+        " "
+    }
+}
+
+#[test]
+fn tab_indicators_keep_one_column_and_prioritize_decisions() {
+    for tick in 0..10 {
+        let mark = tab_mark(false, false, true, false, tick);
+        assert_eq!(mark.width(), 1);
+        assert_ne!(mark, tab_mark(false, false, true, false, tick + 1));
+        assert_eq!(tab_mark_for(false, false, true, false, tick, false), "•");
+        assert_eq!(tab_mark(false, true, true, false, tick), "?");
+        assert_eq!(tab_mark(true, true, true, false, tick), "!");
+    }
+    assert_eq!(tab_mark(false, false, false, true, 0), "✓");
+    assert_eq!(tab_mark(false, false, false, false, 0), " ");
+}
+
 fn newline_key(key: KeyEvent) -> bool {
     key.code == KeyCode::Enter
         && key
@@ -696,6 +746,13 @@ struct MenuItem {
     kind: MenuKind,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) enum QueueTiming {
+    #[default]
+    AfterTurn,
+    AfterStep,
+}
+
 pub struct Screen {
     draft: Draft,
     submitted_draft: Option<Draft>,
@@ -713,8 +770,18 @@ pub struct Screen {
     history_focus: Option<input::HitTarget>,
     last_details_key: Option<super::events::OpKey>,
     last_summary_key: Option<super::events::OpKey>,
+    live_reasoning_open: bool,
+    live_reasoning_active: bool,
     queued: Option<Draft>,
+    queued_timing: QueueTiming,
     submit_queued: bool,
+    deferred: Option<String>,
+    pub(super) active_tool: Option<String>,
+    stream_tool: Option<String>,
+    task_epoch: Instant,
+    task_tick: u128,
+    task_rows: Vec<overview::TaskAnimRow>,
+    activity_row: Option<(usize, usize, usize)>,
     submitted: Vec<Draft>,
     nav: Option<usize>,
     selected: usize,
@@ -753,6 +820,7 @@ pub struct Screen {
     picker: picker::Picker,
     pending_questions: Option<(super::questions::Questions, bool)>,
     overview_wanted: bool,
+    overview_mcp_open: bool,
     overview: overview::OverviewData,
     workspace_fold: overview::WorkspaceFold,
     chat_tasks_expanded: Option<bool>,
@@ -765,16 +833,34 @@ pub struct Screen {
     frame_out: Vec<u8>,
     last_model: String,
     last_streaming: bool,
+    last_start_screen: bool,
+    start_hero_y: Option<usize>,
+    start_info: start::StartInfo,
+    available_update: Option<String>,
+    update_rx: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    git_branch_cache: Option<(std::path::PathBuf, Option<String>)>,
     header_rect: Option<layout::Rect>,
+    logo_rect: Option<(usize, usize)>,
+    logo_clock: Instant,
+    logo_phase: u64,
+    logo_was_active: bool,
     permission_mode: super::permissions::Mode,
     default_permission_mode: super::permissions::Mode,
     default_permission_dirty: bool,
     reply_metrics: super::settings::ReplyMetricsMode,
+    animations: super::settings::AnimationMode,
+    animations_forced_off: bool,
     dialog_mode: DialogMode,
     recovery: bool,
     temporary: bool,
     approval_card: bool,
     tab_bar: Vec<super::tabs::TabBarItem>,
+    pub(super) resume_bg_poll: bool,
+    tab_clock: Instant,
+    tab_phase: u64,
+    tab_marquee: bool,
+    tab_marquee_epoch: Instant,
+    tab_marquee_tick: u128,
     tab_bar_has_closed: bool,
     tab_bar_scroll: usize,
     tab_bar_last_active: usize,
@@ -791,7 +877,9 @@ pub(in crate::native) struct TabUiState {
     submitted_draft: Option<Draft>,
     pub saved_draft: Option<Draft>,
     pub queued: Option<Draft>,
+    pub queued_timing: QueueTiming,
     pub submit_queued: bool,
+    deferred: Option<String>,
     submitted: Vec<Draft>,
     nav: Option<usize>,
     selected: usize,
@@ -821,6 +909,7 @@ impl TabUiState {
         self.turn = None;
         self.pending_questions = None;
         self.submit_queued = false;
+        self.queued_timing = QueueTiming::AfterTurn;
         if let Some(queued) = self.queued.take() {
             self.draft.prepend_queued(queued);
         }
@@ -832,7 +921,9 @@ impl TabUiState {
             submitted_draft: None,
             saved_draft: None,
             queued: None,
+            queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
+            deferred: None,
             submitted: Vec::new(),
             nav: None,
             selected: 0,
@@ -927,8 +1018,12 @@ impl Screen {
             history_focus: None,
             last_details_key: None,
             last_summary_key: None,
+            live_reasoning_open: true,
+            live_reasoning_active: false,
             queued: None,
+            queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
+            deferred: None,
             submitted: Vec::new(),
             nav: None,
             selected: 0,
@@ -967,6 +1062,7 @@ impl Screen {
             picker: picker::Picker::default(),
             pending_questions: None,
             overview_wanted: true,
+            overview_mcp_open: false,
             overview: overview::OverviewData::default(),
             workspace_fold: overview::WorkspaceFold::Auto,
             chat_tasks_expanded: None,
@@ -979,16 +1075,40 @@ impl Screen {
             frame_out: Vec::new(),
             last_model: String::new(),
             last_streaming: false,
+            last_start_screen: false,
+            start_hero_y: None,
+            start_info: start::StartInfo::default(),
+            available_update: None,
+            update_rx: None,
+            git_branch_cache: None,
+            active_tool: None,
+            stream_tool: None,
+            task_epoch: Instant::now(),
+            task_tick: 0,
+            task_rows: Vec::new(),
+            activity_row: None,
             header_rect: None,
+            logo_rect: None,
+            logo_clock: Instant::now(),
+            logo_phase: 0,
+            logo_was_active: false,
             permission_mode: Default::default(),
             default_permission_mode: Default::default(),
             default_permission_dirty: false,
             reply_metrics: Default::default(),
+            animations: Default::default(),
+            animations_forced_off: false,
             dialog_mode: DialogMode::Agent,
             recovery: false,
             temporary: false,
             approval_card: false,
             tab_bar: Vec::new(),
+            resume_bg_poll: false,
+            tab_clock: Instant::now(),
+            tab_phase: 0,
+            tab_marquee: false,
+            tab_marquee_epoch: Instant::now(),
+            tab_marquee_tick: 0,
             tab_bar_has_closed: false,
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
@@ -1007,6 +1127,7 @@ impl Screen {
     pub(super) fn update_panel_hover(&mut self, panel: &Panel, col: u16, row: u16) -> bool {
         let next = match panel.classify(col, row) {
             PanelTarget::Close => Some(PanelTarget::Close),
+            PanelTarget::FooterAction => Some(PanelTarget::FooterAction),
             PanelTarget::Row(r) => Some(PanelTarget::Row(r)),
             PanelTarget::Outside | PanelTarget::Frame => None,
         };
@@ -1062,9 +1183,23 @@ impl Screen {
         has_closed: bool,
     ) {
         let active = items.iter().position(|t| t.active).unwrap_or(0);
+        let titles_changed = active != self.tab_bar_last_active
+            || items.len() != self.tab_bar.len()
+            || self
+                .tab_bar
+                .iter()
+                .zip(&items)
+                .any(|(old, new)| old.title != new.title || old.queued != new.queued);
         if active != self.tab_bar_last_active || items.len() != self.tab_bar.len() {
             self.tab_bar_manual_scroll = false;
             self.tab_bar_last_active = active;
+        }
+        if titles_changed {
+            self.tab_marquee_epoch = Instant::now();
+            self.tab_marquee_tick = 0;
+        }
+        if !self.tab_bar.iter().any(|t| t.busy) && items.iter().any(|t| t.busy) {
+            self.tab_clock = Instant::now();
         }
         self.tab_bar = items;
         self.tab_bar_has_closed = has_closed;
@@ -1088,7 +1223,9 @@ impl Screen {
             submitted_draft: self.submitted_draft.take(),
             saved_draft: self.saved_draft.take(),
             queued: self.queued.take(),
+            queued_timing: std::mem::take(&mut self.queued_timing),
             submit_queued: std::mem::take(&mut self.submit_queued),
+            deferred: self.deferred.take(),
             submitted: std::mem::take(&mut self.submitted),
             nav: self.nav.take(),
             selected: std::mem::take(&mut self.selected),
@@ -1118,7 +1255,10 @@ impl Screen {
         self.submitted_draft = ui.submitted_draft;
         self.saved_draft = ui.saved_draft;
         self.queued = ui.queued;
+        self.queued_timing = ui.queued_timing;
         self.submit_queued = ui.submit_queued;
+        self.deferred = ui.deferred;
+        self.task_epoch = Instant::now();
         self.submitted = ui.submitted;
         self.nav = ui.nav;
         self.selected = ui.selected;
@@ -1284,10 +1424,10 @@ impl Screen {
                 self.probe_status = Some(status.clone());
                 self.draw(history, None, model, directory)?;
             }
-            if !event::poll(Duration::from_millis(25))? {
+            if !poll_terminal_event(Duration::from_millis(25))? {
                 continue;
             }
-            let ev = event::read()?;
+            let ev = read_terminal_event()?;
             if ignored_event(&ev) {
                 continue;
             }
@@ -1319,6 +1459,53 @@ impl Screen {
         self.has_background_turns = active;
     }
 
+    pub(in crate::native) fn set_start_info(&mut self, info: start::StartInfo) {
+        self.start_info = info;
+    }
+
+    pub(in crate::native) fn set_available_update(&mut self, version: Option<String>) {
+        self.available_update = version;
+    }
+
+    pub(in crate::native) fn attach_update_check(
+        &mut self,
+        rx: std::sync::mpsc::Receiver<Option<String>>,
+    ) {
+        self.update_rx = Some(rx);
+    }
+
+    fn poll_update_check(&mut self) -> bool {
+        let Some(rx) = &self.update_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(ver) => {
+                self.update_rx = None;
+                if self.available_update != ver {
+                    self.available_update = ver;
+                    return true;
+                }
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                false
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn cached_git_branch(&mut self, directory: &Path) -> Option<String> {
+        if let Some((cached_dir, branch)) = &self.git_branch_cache
+            && cached_dir == directory
+        {
+            return branch.clone();
+        }
+        let branch = start::detect_git_branch(directory);
+        self.git_branch_cache = Some((directory.to_path_buf(), branch.clone()));
+        branch
+    }
+
     pub(super) fn confirm_clear_conversation(&mut self) -> Result<bool> {
         let options = [
             tr!("Отмена", "Cancel").into(),
@@ -1328,44 +1515,62 @@ impl Screen {
     }
 
     fn queue_current_draft(&mut self) -> Result<()> {
-        let (title, options, confirm) = if let Some(old) = &self.queued {
+        let timing = if let Some(old) = &self.queued {
             let preview = clip(&sanitize_text(&old.plain()), 40);
-            (
-                trf!(
-                    "Заменить сообщение в очереди? · {preview}",
-                    "Replace queued message? · {preview}"
-                ),
-                [
-                    tr!("Оставить оба как есть", "Keep both as they are").into(),
-                    tr!("Заменить", "Replace").into(),
-                ],
-                1,
-            )
+            let title = trf!(
+                "Заменить сообщение в очереди? · {preview}",
+                "Replace queued message? · {preview}"
+            );
+            let options = [
+                tr!("Оставить оба как есть", "Keep both as they are").into(),
+                tr!("Заменить (в очередь)", "Replace (after turn)").into(),
+                tr!("Заменить (сразу после шага)", "Replace (after step)").into(),
+            ];
+            let was_approval = std::mem::replace(&mut self.approval_card, true);
+            let picked = self.choose(&title, &options);
+            self.approval_card = was_approval;
+            match picked? {
+                Some(1) => Some(QueueTiming::AfterTurn),
+                Some(2) => Some(QueueTiming::AfterStep),
+                _ => None,
+            }
         } else {
             let preview = clip(&sanitize_text(&self.draft.plain()), 48);
-            (
-                trf!(
-                    "Поставить в очередь? · {preview}",
-                    "Queue next message? · {preview}"
-                ),
-                [
-                    tr!("Поставить в очередь", "Queue message").into(),
-                    tr!("Оставить в черновике", "Keep in draft").into(),
-                ],
-                0,
-            )
+            let title = trf!(
+                "Поставить в очередь? · {preview}",
+                "Queue next message? · {preview}"
+            );
+            let options = [
+                tr!("Поставить в очередь", "Queue message").into(),
+                tr!(
+                    "Отправить сразу после шага",
+                    "Send right after current step"
+                )
+                .into(),
+                tr!("Оставить в черновике", "Keep in draft").into(),
+            ];
+            let was_approval = std::mem::replace(&mut self.approval_card, true);
+            let picked = self.choose(&title, &options);
+            self.approval_card = was_approval;
+            match picked? {
+                Some(0) => Some(QueueTiming::AfterTurn),
+                Some(1) => Some(QueueTiming::AfterStep),
+                _ => None,
+            }
         };
-        let was_approval = std::mem::replace(&mut self.approval_card, true);
-        let picked = self.choose(&title, &options);
-        self.approval_card = was_approval;
-        if picked? == Some(confirm) {
+        if let Some(timing) = timing {
             self.queued = Some(std::mem::take(&mut self.draft));
+            self.queued_timing = timing;
             self.submit_queued = false;
             // The clickable banner is the single source of queue status. A
             // separate notice could outlive a failed or background request.
             self.notice.clear();
         }
         Ok(())
+    }
+
+    pub(in crate::native) fn has_after_step_queued(&self) -> bool {
+        self.queued.is_some() && self.queued_timing == QueueTiming::AfterStep
     }
 
     /// Arms a previously confirmed queued draft to submit on the next idle `input()` call.
@@ -1379,6 +1584,7 @@ impl Screen {
     /// Returns any queued message back into the draft without clobbering newer draft text.
     pub(in crate::native) fn return_queued_to_draft(&mut self) -> bool {
         self.submit_queued = false;
+        self.queued_timing = QueueTiming::AfterTurn;
         let Some(queued) = self.queued.take() else {
             return false;
         };
@@ -1746,6 +1952,8 @@ impl Screen {
         self.submitted_draft = None;
         self.saved_draft = None;
         self.queued = None;
+        self.queued_timing = QueueTiming::AfterTurn;
+        self.deferred = None;
         self.submit_queued = false;
         self.submitted.clear();
         self.nav = None;
@@ -1808,14 +2016,42 @@ impl Screen {
             .overview
             .files_scroll
             .min(files.len().saturating_sub(1));
+        let steps = plan.step_summaries();
+        if self
+            .overview
+            .steps
+            .iter()
+            .map(|s| &s.title)
+            .ne(steps.iter().map(|s| &s.title))
+        {
+            self.task_epoch = Instant::now();
+        }
+        let mcp = std::mem::take(&mut self.overview.mcp);
+        let mcp_open = self.overview_mcp_open;
         self.overview = overview::OverviewData {
             project,
             goal: plan.goal().to_owned(),
-            steps: plan.step_summaries(),
+            steps,
             changes: self.change_log.entries(),
+            mcp,
+            mcp_open,
             files,
             files_scroll,
         };
+    }
+
+    pub(in crate::native) fn set_overview_mcp(&mut self, statuses: &[super::mcp::ServerStatus]) {
+        self.overview.mcp = statuses
+            .iter()
+            .map(|status| overview::McpOverviewItem {
+                name: status.name.clone(),
+                running: status.running,
+                tools: status.tools,
+                pending: status.pending.is_some(),
+                error: status.error.is_some(),
+            })
+            .collect();
+        self.overview.mcp_open = self.overview_mcp_open;
     }
 
     pub(super) fn tasks_panel(&mut self) -> Result<()> {
@@ -1948,9 +2184,13 @@ impl Screen {
             return Ok(headless.input(history));
         }
         self.diagnose = diagnose;
+        if let Some(command) = self.deferred.take() {
+            return Ok(Some(command));
+        }
         if std::mem::take(&mut self.submit_queued)
             && let Some(queued) = self.queued.take()
         {
+            self.queued_timing = QueueTiming::AfterTurn;
             if let Some(command) = queued.slash_command() {
                 if super::catalog::parse(&command).is_some_and(|(key, _)| key == "/status") {
                     self.status_panel(model, directory)?;
@@ -1963,19 +2203,61 @@ impl Screen {
                 return Ok(Some(String::new()));
             }
         }
-        self.draw(history, None, model, directory)?;
+        if !self.resume_bg_poll {
+            self.draw(history, None, model, directory)?;
+        }
+        self.resume_bg_poll = false;
         let mut redraw = false;
+        let poll_started = Instant::now();
         loop {
-            if redraw && !event::poll(Duration::ZERO)? {
+            if self.poll_update_check() {
+                redraw = true;
+            }
+            self.animate_tabs(history)?;
+            self.animate_header()?;
+            if redraw && !poll_terminal_event(Duration::ZERO)? {
                 self.draw(history, None, model, directory)?;
                 redraw = false;
             }
-            if self.has_background_turns && !event::poll(Duration::from_millis(50))? {
+            if self.has_background_turns && !poll_terminal_event(Duration::from_millis(16))? {
+                #[cfg(windows)]
+                {
+                    redraw |= self.check_image_chord();
+                }
+                if redraw || poll_started.elapsed() < Duration::from_millis(48) {
+                    continue;
+                }
                 return Ok(Some(super::tabs::encode_control(
                     super::tabs::TabCommand::PollBg,
                 )));
             }
-            let event = event::read()?;
+            #[cfg(windows)]
+            if wt_paste::enabled() && !poll_terminal_event(Duration::from_millis(12))? {
+                redraw |= self.check_image_chord();
+                continue;
+            }
+            let needs_fast_tick = !self.task_rows.is_empty()
+                || (self.effective_animations() != super::settings::AnimationMode::Off
+                    && (self.tab_marquee
+                        || self
+                            .tab_bar
+                            .iter()
+                            .any(|t| t.busy && !t.asking && !t.conflict)));
+            if needs_fast_tick && !poll_terminal_event(Duration::from_millis(75))? {
+                continue;
+            }
+            let poll_wait = match (self.header_poll_interval(), self.update_rx.is_some()) {
+                (Some(wait), true) => Some(wait.min(Duration::from_millis(200))),
+                (Some(wait), false) => Some(wait),
+                (None, true) => Some(Duration::from_millis(200)),
+                (None, false) => None,
+            };
+            if let Some(wait) = poll_wait
+                && !poll_terminal_event(wait)?
+            {
+                continue;
+            }
+            let event = read_terminal_event()?;
             if self.status.is_some() {
                 redraw |= self.handle_status_event(event);
                 continue;
@@ -2262,6 +2544,8 @@ impl Screen {
                         KeyCode::Up => {
                             if count > 0 {
                                 self.selected = (self.selected.min(count - 1) + count - 1) % count;
+                            } else if self.draft.move_up(self.composer_content_width()) {
+                                // Moved caret up within the multi-line/wrapped composer.
                             } else if !self.submitted.is_empty() {
                                 if self.nav.is_none() {
                                     self.saved_draft = Some(self.draft.clone());
@@ -2278,6 +2562,8 @@ impl Screen {
                         KeyCode::Down => {
                             if count > 0 {
                                 self.selected = (self.selected.min(count - 1) + 1) % count;
+                            } else if self.draft.move_down(self.composer_content_width()) {
+                                // Moved caret down within the multi-line/wrapped composer.
                             } else if let Some(index) = self.nav {
                                 if index + 1 < self.submitted.len() {
                                     self.draft = self.submitted[index + 1].clone();
@@ -2437,15 +2723,20 @@ impl Screen {
             return Ok(StreamControl::Continue);
         }
         if !redraw {
+            self.animate_tabs(history)?;
             self.refresh_wait_line()?;
         }
         let mut pending_draw = redraw;
-        if pending_draw && !event::poll(Duration::ZERO)? {
+        #[cfg(windows)]
+        if !poll_terminal_event(Duration::ZERO)? {
+            pending_draw |= self.check_image_chord();
+        }
+        if pending_draw && !poll_terminal_event(Duration::ZERO)? {
             self.draw(history, Some((output, reasoning)), model, directory)?;
             pending_draw = false;
         }
-        if event::poll(poll_timeout)? {
-            let ev = event::read()?;
+        if poll_terminal_event(poll_timeout)? {
+            let ev = read_terminal_event()?;
             // Must process Esc Release BEFORE `ignored_event(&ev)`, otherwise
             // `self.escape.held` stays stuck at `true` on Windows forever!
             if let Event::Key(key) = &ev
@@ -2591,7 +2882,9 @@ impl Screen {
                     if key.kind == KeyEventKind::Release {
                         self.escape.held = false;
                     }
-                    if key.kind == KeyEventKind::Press && self.escape.press(Instant::now(), release)
+                    if key.kind == KeyEventKind::Press
+                        && (self.active_tool.is_some()
+                            || self.escape.press(Instant::now(), release))
                     {
                         return Ok(StreamControl::Stop);
                     }
@@ -2695,6 +2988,12 @@ impl Screen {
                             if !items.is_empty() && key.modifiers == KeyModifiers::NONE =>
                         {
                             self.selected = (self.selected + 1) % items.len()
+                        }
+                        KeyCode::Up if key.modifiers == KeyModifiers::NONE => {
+                            self.draft.move_up(self.composer_content_width());
+                        }
+                        KeyCode::Down if key.modifiers == KeyModifiers::NONE => {
+                            self.draft.move_down(self.composer_content_width());
                         }
                         KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
                             self.scroll_anchor = None;
@@ -2823,7 +3122,14 @@ impl Screen {
     }
 
     fn paste_prompt(&mut self, text: &str) {
-        self.draft.paste(text);
+        let normalized = super::draft::normalize_paste(text);
+        let stripped = normalized.trim_end_matches('\n');
+        let cleaned = if !stripped.is_empty() && !stripped.contains('\n') {
+            stripped
+        } else {
+            &normalized
+        };
+        self.draft.paste(cleaned);
         self.notice.clear();
     }
 
@@ -2887,6 +3193,10 @@ impl Screen {
 
     fn handle_composer_paste(&mut self, text: &str) {
         #[cfg(windows)]
+        if wt_paste::duplicate(true) {
+            return;
+        }
+        #[cfg(windows)]
         if text.is_empty() {
             self.paste_clipboard();
             return;
@@ -2899,8 +3209,31 @@ impl Screen {
 
     #[cfg(windows)]
     fn paste_clipboard(&mut self) {
+        if wt_paste::duplicate(false) {
+            return;
+        }
+        self.read_clipboard(false);
+    }
+
+    #[cfg(windows)]
+    fn check_image_chord(&mut self) -> bool {
+        if self.picker.open
+            || self.status.is_some()
+            || matches!(self.pending_questions, Some((_, false)))
+            || !matches!(self.focus, input::Focus::Editor)
+            || !wt_paste::pressed()
+        {
+            return false;
+        }
+        self.read_clipboard(true);
+        true
+    }
+
+    #[cfg(windows)]
+    fn read_clipboard(&mut self, image_only: bool) {
         match selection::paste_image() {
             Ok(Some((label, decoded))) => {
+                wt_paste::attached(image_only);
                 self.draft.insert_part(Part::Image(super::draft::ImagePart {
                     label,
                     path: None,
@@ -2918,6 +3251,7 @@ impl Screen {
                 self.notice(&error.to_string());
                 return;
             }
+            Ok(None) if image_only => return,
             Ok(None) => {}
         }
         match selection::paste() {
@@ -2957,7 +3291,84 @@ impl Screen {
         }
     }
 
+    pub(super) fn set_animations(&mut self, mode: super::settings::AnimationMode) {
+        self.animations = mode;
+    }
+
+    pub(super) fn disable_animations(&mut self) {
+        self.animations_forced_off = true;
+    }
+
+    pub(super) fn effective_animations(&self) -> super::settings::AnimationMode {
+        if self.headless.is_some()
+            || self.recovery
+            || self.animations_forced_off
+            || motion::env_disables_animations()
+        {
+            super::settings::AnimationMode::Off
+        } else {
+            self.animations
+        }
+    }
+
+    fn current_logo_phase(&self) -> u64 {
+        (self.logo_clock.elapsed().as_millis() / motion::LOGO_TICK_MS) as u64
+    }
+
+    fn can_animate_header(&self) -> bool {
+        self.effective_animations() == super::settings::AnimationMode::Full
+            && self.logo_rect.is_some()
+            && self.status.is_none()
+            && self.panel_frame.is_none()
+            && self.selection.is_none()
+            && !self.picker.open
+            && self.pending_questions.is_none()
+            && !self.last_streaming
+    }
+
+    fn header_poll_interval(&self) -> Option<Duration> {
+        self.can_animate_header()
+            .then(|| motion::logo_poll_interval(self.current_logo_phase()))
+    }
+
+    fn animate_header(&mut self) -> Result<()> {
+        if !self.can_animate_header() {
+            return Ok(());
+        }
+        let Some((x, y)) = self.logo_rect else {
+            return Ok(());
+        };
+        let phase = self.current_logo_phase();
+        if phase == self.logo_phase {
+            return Ok(());
+        }
+        let active = motion::logo_shimmer_active(phase);
+        self.logo_phase = phase;
+        if !active && !self.logo_was_active {
+            return Ok(());
+        }
+        self.logo_was_active = active;
+        let mark_lines = render::logo_at(active.then_some(phase));
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        for (row, mark_line) in mark_lines.iter().enumerate() {
+            put_line(&mut self.frame_out, x, y + row, mark_line, 16)?;
+        }
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(())
+    }
+
+    pub(super) fn set_stream_tool(&mut self, label: Option<&str>) {
+        if self.stream_tool.as_deref() != label {
+            self.stream_tool = label.map(str::to_owned);
+        }
+    }
+
     pub(super) fn begin_turn(&mut self, started: Instant) {
+        self.stream_tool = None;
         self.notice.clear();
         self.turn = Some(Turn {
             started,
@@ -3426,6 +3837,10 @@ impl Screen {
                         if let Err(error) = selection::open_url(&url) {
                             self.notice(&error.to_string());
                         }
+                    } else if selection.is_empty() {
+                        // A plain click without dragging must not leave a zero-width selection
+                        // that blocks live activity-row timer redraws.
+                        self.selection = None;
                     }
                 }
                 None
@@ -3628,6 +4043,13 @@ impl Screen {
                 self.report(tr!("Изменения", "Changes"), &diff)?;
                 Ok(None)
             }
+            input::HitTarget::OverviewToggleMcp => {
+                self.overview_mcp_open = !self.overview_mcp_open;
+                self.overview.mcp_open = self.overview_mcp_open;
+                self.hits.invalidate();
+                Ok(None)
+            }
+            input::HitTarget::OverviewMcp => Ok(Some("/mcp".into())),
             input::HitTarget::OverviewFolder => Ok(Some("/cd".into())),
             input::HitTarget::OverviewToggleWorkspace => {
                 let currently_collapsed = self
@@ -3681,15 +4103,38 @@ impl Screen {
                 self.status_panel(model, directory)?;
                 Ok(None)
             }
+            input::HitTarget::DesktopPause => Ok(self
+                .desktop_active
+                .then(|| super::desktop::PAUSE_COMMAND.to_owned())),
+            input::HitTarget::DesktopStop => Ok(self
+                .desktop_active
+                .then(|| super::desktop::STOP_COMMAND.to_owned())),
             input::HitTarget::DetailsHint => {
                 self.selection = None;
                 self.toggle_latest_details();
                 Ok(None)
             }
+            input::HitTarget::McpStatusButton => {
+                let (cols, _) = terminal::size()?;
+                if overview::visible(true, cols) {
+                    if !self.overview_wanted {
+                        self.overview_wanted = true;
+                        self.overview_mcp_open = true;
+                    } else {
+                        self.overview_mcp_open = !self.overview_mcp_open;
+                    }
+                    self.overview.mcp_open = self.overview_mcp_open;
+                    self.hits.invalidate();
+                    Ok(None)
+                } else {
+                    Ok(Some("/mcp".into()))
+                }
+            }
             input::HitTarget::DismissNotice => {
                 self.notice.clear();
                 Ok(None)
             }
+            input::HitTarget::StartAction(cmd) => Ok(Some(cmd.to_owned())),
             input::HitTarget::RetractQueued => {
                 if self.return_queued_to_draft() {
                     self.notice(tr!(
@@ -3740,6 +4185,7 @@ impl Screen {
             }
             input::HitTarget::DetailsToggle(_)
             | input::HitTarget::ReasoningToggle(_)
+            | input::HitTarget::LiveReasoningToggle
             | input::HitTarget::ToolsToggle(_)
             | input::HitTarget::ToolItemToggle(_)
             | input::HitTarget::ScrollLatest => {
@@ -3968,12 +4414,16 @@ impl Screen {
     }
 
     fn toggle_latest_reasoning(&mut self) {
+        if self.last_streaming && self.live_reasoning_active {
+            self.live_reasoning_open = !self.live_reasoning_open;
+            return;
+        }
         if let Some(key) = self.last_summary_key {
             self.details.toggle_reasoning(key);
         } else {
             self.notice(tr!(
-                "Провайдер не передал пояснение рассуждений.",
-                "The provider did not return a reasoning summary."
+                "У этого ответа нет рассуждений.",
+                "This response has no reasoning."
             ));
         }
     }
@@ -3982,6 +4432,9 @@ impl Screen {
         match target {
             input::HitTarget::DetailsToggle(key) => self.details.toggle_group(key),
             input::HitTarget::ReasoningToggle(key) => self.details.toggle_reasoning(key),
+            input::HitTarget::LiveReasoningToggle => {
+                self.live_reasoning_open = !self.live_reasoning_open;
+            }
             input::HitTarget::ToolsToggle(key) => self.details.toggle_tools(key),
             input::HitTarget::ToolItemToggle(key) => self.details.toggle_tool(key),
             input::HitTarget::ScrollLatest => {
@@ -4024,6 +4477,15 @@ impl Screen {
             },
         };
         self.history_focus = self.history_actions.get(next).cloned();
+    }
+
+    fn composer_content_width(&self) -> usize {
+        let ed_w = usize::from(self.layout.editor.w);
+        if ed_w < 8 {
+            72
+        } else {
+            ed_w.saturating_sub(8).max(4)
+        }
     }
 
     pub(in crate::native) fn draw_draft(&mut self, layout: &layout::Layout) -> Result<()> {
@@ -4923,8 +5385,16 @@ impl Screen {
         self.pending_questions.get_or_insert((questions, false));
         loop {
             self.draw(history, None, model, directory)?;
-            let ev = read_ui_event()?;
             let collapsed = self.pending_questions.as_ref().is_some_and(|(_, c)| *c);
+            #[cfg(windows)]
+            if collapsed && wt_paste::enabled() && !poll_terminal_event(Duration::from_millis(12))?
+            {
+                while !self.check_image_chord() && !poll_terminal_event(Duration::from_millis(12))?
+                {
+                }
+                continue;
+            }
+            let ev = read_ui_event()?;
             match ev {
                 Event::Resize(_, _) => {
                     self.hits.invalidate();
@@ -5061,6 +5531,12 @@ impl Screen {
                             #[cfg(windows)]
                             _ if is_composer_paste_key(key) => {
                                 self.paste_clipboard();
+                            }
+                            KeyCode::Up => {
+                                self.draft.move_up(self.composer_content_width());
+                            }
+                            KeyCode::Down => {
+                                self.draft.move_down(self.composer_content_width());
                             }
                             KeyCode::Left => self.draft.left(),
                             KeyCode::Right => self.draft.right(),
@@ -5255,7 +5731,7 @@ impl Screen {
                 }
                 Event::Paste(text) => {
                     if collapsed {
-                        self.paste_prompt(&text);
+                        self.handle_composer_paste(&text);
                     } else if let Some((q, false)) = &mut self.pending_questions
                         && !q.is_summary()
                     {
@@ -5375,151 +5851,13 @@ impl Screen {
 
     /// Fast path that repaints only the composer box (~350 bytes) when a keystroke changes draft
     /// text without altering layout, picker, or history — cutting key-to-screen latency sharply.
-    fn draw_composer_fast(&mut self, directory: &Path) -> Result<bool> {
-        if self.headless.is_some()
-            || self.status.is_some()
-            || self.background.is_empty()
-            || self.picker.open
-            || self.pending_questions.is_some()
-            || self.compaction.is_some()
-            || !self.menu(directory).is_empty()
-        {
-            return Ok(false);
-        }
-        let frame = self.layout;
-        let (pct, tokens, over) = self.live_context_usage(directory);
-        if pct != self.hints.pct
-            || over != self.hints.over
-            || (frame.rail.is_some()
-                && tokens.map(render::human) != self.hints.tokens.map(render::human))
-        {
-            return Ok(false);
-        }
-        if frame.editor.w == 0 || frame.editor.h == 0 || frame.picker.is_some() {
-            return Ok(false);
-        }
-        let content_w = usize::from(frame.text.w).saturating_sub(6).max(4);
-        let wrapped_lines = self.draft.wrapped_line_count(content_w);
-        let expected = layout::compute(
-            frame.cols,
-            frame.rows,
-            self.overview_wanted,
-            wrapped_lines,
-            0,
-        );
-        if expected != frame {
-            return Ok(false);
-        }
-        self.frame_out.clear();
-        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
-        self.draw_draft(&frame)?;
-        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
-        let mut stdout = io::stdout().lock();
-        stdout.write_all(&self.frame_out)?;
-        stdout.flush()?;
-        Ok(true)
-    }
-
-    fn draw(
+    fn draw_tabs(
         &mut self,
+        frame: layout::Layout,
         history: &[Message],
-        pending: Option<(&str, &str)>,
-        model: &str,
-        directory: &Path,
+        streaming: bool,
     ) -> Result<()> {
-        if self.headless.is_some() {
-            return Ok(());
-        }
-        let (terminal_width, terminal_height) = terminal::size()?;
-        let width = usize::from(terminal_width);
-        let height = usize::from(terminal_height);
-        self.panel_frame = None;
-        self.panel_hover = None;
-        self.viewport = None;
-        self.header_rect = None;
-        self.last_model = model.to_owned();
-        let streaming = pending.is_some();
-        self.last_streaming = streaming;
-        self.frame_out.clear();
-
-        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
-        fill_canvas(&mut self.frame_out, width, height)?;
-        if width < 40 || height < 14 {
-            self.hints = Default::default();
-            put_line(
-                &mut self.frame_out,
-                0,
-                0,
-                &Line::of(
-                    tr!(
-                        "Увеличь окно: нужно минимум 40×14",
-                        "Enlarge the window: at least 40×14"
-                    ),
-                    Style::dim(),
-                ),
-                width,
-            )?;
-            queue!(self.frame_out, EndSynchronizedUpdate)?;
-            let mut stdout = io::stdout().lock();
-            stdout.write_all(&self.frame_out)?;
-            stdout.flush()?;
-            self.background = self.frame_out.clone();
-            return Ok(());
-        }
-
-        let questions_expanded = self
-            .pending_questions
-            .as_ref()
-            .is_some_and(|(_, collapsed)| !*collapsed);
-        let picker_entries = if self.picker.open && !questions_expanded {
-            self.picker.matches(self.picker_scope(streaming))
-        } else {
-            Vec::new()
-        };
-        let menu = if self.picker.open || questions_expanded {
-            Vec::new()
-        } else {
-            self.menu(directory)
-        };
-        let choices = if questions_expanded {
-            0
-        } else if self.picker.open {
-            self.picker.sync(terminal_height, picker_entries.len())
-        } else if menu.is_empty() {
-            0
-        } else {
-            picker::height(terminal_height, menu.len())
-        };
-        let frame = if let Some((q, false)) = &self.pending_questions {
-            let wanted_h = wanted_questions_height(q, terminal_height);
-            layout::compute_panel_box(
-                terminal_width,
-                terminal_height,
-                self.overview_wanted,
-                wanted_h,
-            )
-        } else {
-            let approx = layout::compute(
-                terminal_width,
-                terminal_height,
-                self.overview_wanted,
-                1,
-                choices,
-            );
-            let content_w = usize::from(approx.text.w).saturating_sub(6).max(4);
-            let wrapped_lines = self.draft.wrapped_line_count(content_w);
-            layout::compute(
-                terminal_width,
-                terminal_height,
-                self.overview_wanted,
-                wrapped_lines,
-                choices,
-            )
-        };
-        let frame_changed = self.layout != frame;
-        self.layout = frame;
-        self.hits.begin_frame(frame_changed);
-
+        self.tab_phase = (self.tab_clock.elapsed().as_millis() / 100) as u64;
         // Single top tab bar (y = 0) across left column on SURFACE fill (#1D2025),
         // matching overview.png & KarryCode-Full-Preview.py:544-565.
         if frame.tabs.h > 0 {
@@ -5577,6 +5915,12 @@ impl Screen {
                     input::HitTarget::TabScroll(-1),
                 );
             }
+            let anim = self.effective_animations();
+            let anim_tabs = anim != super::settings::AnimationMode::Off;
+            let marquee_tick = self.tab_marquee_epoch.elapsed().as_millis() / 125;
+            let mut any_marquee = false;
+            let raw_p = theme::raw_palette();
+            let peak = motion::shimmer_peak(&raw_p);
             for (j, item) in items.iter().enumerate().take(last).skip(first) {
                 let tab_hit_id = 6000 + j as u64 * 2;
                 let close_hit_id = tab_hit_id + 1;
@@ -5587,21 +5931,20 @@ impl Screen {
                 } else {
                     render::SURFACE
                 };
-                let mark = if item.conflict {
-                    "! "
-                } else if item.asking {
-                    "? "
-                } else if item.busy {
-                    "◉ "
-                } else if item.queued {
-                    tr!("↳ Очередь ", "↳ Queued ")
-                } else if item.done {
-                    "✓ "
-                } else if item.temporary {
-                    "◌ "
+                let raw_bg = if item.active || tab_hov {
+                    raw_p.chip_bg
                 } else {
-                    ""
+                    raw_p.surface
                 };
+                let asking = item.asking || (item.active && self.pending_questions.is_some());
+                let mark = tab_mark_for(
+                    item.conflict,
+                    asking,
+                    item.busy,
+                    item.done,
+                    self.tab_phase,
+                    anim_tabs,
+                );
                 let body_w = slot_w.saturating_sub(3).max(4);
                 let raw_title = if j == active_idx && item.title.is_empty() {
                     if item.temporary && history.is_empty() {
@@ -5612,13 +5955,30 @@ impl Screen {
                 } else {
                     item.title.clone()
                 };
-                let shown = clip(&format!("{mark}{raw_title}"), body_w.saturating_sub(2));
+                let prefix = if item.queued {
+                    tr!("↳ Очередь ", "↳ Queued ")
+                } else if item.temporary {
+                    "◌ "
+                } else {
+                    ""
+                };
+                let title_w = body_w.saturating_sub(3).max(1);
+                let full_title = format!("{prefix}{raw_title}");
+                let overflows = full_title.width() > title_w;
+                if overflows {
+                    any_marquee = true;
+                }
+                let shown = if overflows && anim_tabs {
+                    overview::task_label(&full_title, title_w, marquee_tick)
+                } else {
+                    clip(&full_title, title_w)
+                };
                 let text_style = if item.conflict {
                     Style::fg(render::WARN).with_bg(bg).bold()
-                } else if item.temporary && mark == "◌ " {
+                } else if item.temporary && mark == " " {
                     let s = Style::fg(render::WARN).with_bg(bg);
                     if item.active || tab_hov { s.bold() } else { s }
-                } else if !mark.is_empty() {
+                } else if mark != " " {
                     let s = Style::brand().with_bg(bg);
                     if item.active || tab_hov { s.bold() } else { s }
                 } else if item.active {
@@ -5628,9 +5988,22 @@ impl Screen {
                 } else {
                     Style::dim().with_bg(bg)
                 };
+                let mark_style = if item.busy && !item.conflict && !asking && anim_tabs {
+                    motion::breathing_style(
+                        self.tab_phase,
+                        16,
+                        raw_p.focus,
+                        peak,
+                        Some(raw_bg),
+                        item.active || tab_hov,
+                    )
+                } else {
+                    text_style
+                };
                 let tab_x = frame.tabs.x + tabs.width() as u16;
                 let mut cell = Line::of(format!(" {shown}"), text_style);
-                cell.pad_to(body_w, Style::plain().with_bg(bg));
+                cell.pad_to(body_w - 1, Style::plain().with_bg(bg));
+                cell.push(mark, mark_style);
                 tabs.extend(cell);
                 self.hits.push(
                     layout::Rect::new(tab_x, frame.tabs.y, body_w as u16, 1),
@@ -5738,20 +6111,323 @@ impl Screen {
                 &tabs,
                 tab_w,
             )?;
+            self.tab_marquee = any_marquee;
+            self.tab_marquee_tick = marquee_tick;
+        } else {
+            self.tab_marquee = false;
         }
 
-        // Optional compact header: hidden by default until `/header`, or explicit extension pack header.
+        Ok(())
+    }
+
+    fn animate_tasks(&mut self) -> Result<()> {
+        let Some(rail) = self.layout.rail else {
+            return Ok(());
+        };
+        let tick = self.task_epoch.elapsed().as_millis() / 125;
+        if self.task_rows.is_empty()
+            || tick == self.task_tick
+            || self.status.is_some()
+            || self.panel_frame.is_some()
+        {
+            return Ok(());
+        }
+        self.task_tick = tick;
+        let anim_active = self.effective_animations() != super::settings::AnimationMode::Off;
+        let raw_p = theme::raw_palette();
+        let width = usize::from(rail.w).saturating_sub(7);
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        for &item in &self.task_rows {
+            if item.active_pulse && anim_active {
+                let (glyph, color) = motion::task_spinner(tick as u64, &raw_p);
+                let glyph_style = if theme::detect_color_depth() == theme::ColorDepth::Ansi16 {
+                    Style::brand().with_bg(render::SURFACE).bold()
+                } else {
+                    Style {
+                        fg: Some(color),
+                        bg: Some(raw_p.surface),
+                        bold: true,
+                        literal_colors: true,
+                        ..Style::plain()
+                    }
+                };
+                put_line(
+                    &mut self.frame_out,
+                    usize::from(rail.x) + 3,
+                    usize::from(item.y),
+                    &Line::of(glyph, glyph_style),
+                    1,
+                )?;
+            }
+            if item.marquee
+                && let Some(step) = self.overview.steps.get(item.idx)
+            {
+                let mut row = Line::of(overview::task_label(&step.title, width, tick), item.style);
+                row.pad_to(width, item.style);
+                put_line(
+                    &mut self.frame_out,
+                    usize::from(rail.x) + 6,
+                    usize::from(item.y),
+                    &row,
+                    width,
+                )?;
+            }
+        }
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(())
+    }
+
+    fn animate_tabs(&mut self, history: &[Message]) -> Result<()> {
+        self.animate_tasks()?;
+        if self.effective_animations() == super::settings::AnimationMode::Off
+            || self.layout.tabs.h == 0
+            || self.status.is_some()
+            || self.panel_frame.is_some()
+        {
+            return Ok(());
+        }
+        let busy_due = self
+            .tab_bar
+            .iter()
+            .any(|t| t.busy && !t.asking && !t.conflict)
+            && self.tab_phase != (self.tab_clock.elapsed().as_millis() / 100) as u64;
+        let marquee_due = self.tab_marquee
+            && self.tab_marquee_tick != self.tab_marquee_epoch.elapsed().as_millis() / 125;
+        if !busy_due && !marquee_due {
+            return Ok(());
+        }
+        self.hits.remove_row(self.layout.tabs.y);
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        self.draw_tabs(self.layout, history, self.last_streaming)?;
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(())
+    }
+
+    fn draw_composer_fast(&mut self, directory: &Path) -> Result<bool> {
+        if self.headless.is_some()
+            || self.status.is_some()
+            || self.background.is_empty()
+            || self.picker.open
+            || self.pending_questions.is_some()
+            || self.compaction.is_some()
+            || !self.menu(directory).is_empty()
+        {
+            return Ok(false);
+        }
+        let frame = self.layout;
+        let (pct, tokens, over) = self.live_context_usage(directory);
+        if pct != self.hints.pct
+            || over != self.hints.over
+            || (frame.rail.is_some()
+                && tokens.map(render::human) != self.hints.tokens.map(render::human))
+        {
+            return Ok(false);
+        }
+        if frame.editor.w == 0 || frame.editor.h == 0 || frame.picker.is_some() {
+            return Ok(false);
+        }
+        let content_w = usize::from(frame.text.w).saturating_sub(6).max(4);
+        let wrapped_lines = self.draft.wrapped_line_count(content_w);
+        let expected = if self.last_start_screen {
+            let Some(start) = layout::compute_start(
+                frame.cols,
+                frame.rows,
+                self.overview_wanted,
+                wrapped_lines,
+                0,
+            ) else {
+                return Ok(false);
+            };
+            start.frame
+        } else {
+            layout::compute(
+                frame.cols,
+                frame.rows,
+                self.overview_wanted,
+                wrapped_lines,
+                0,
+            )
+        };
+        if expected != frame {
+            return Ok(false);
+        }
+        self.frame_out.clear();
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        self.draw_draft(&frame)?;
+        queue!(self.frame_out, Hide, EndSynchronizedUpdate)?;
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&self.frame_out)?;
+        stdout.flush()?;
+        Ok(true)
+    }
+
+    fn draw(
+        &mut self,
+        history: &[Message],
+        pending: Option<(&str, &str)>,
+        model: &str,
+        directory: &Path,
+    ) -> Result<()> {
+        if self.headless.is_some() {
+            return Ok(());
+        }
+        let (terminal_width, terminal_height) = terminal::size()?;
+        let width = usize::from(terminal_width);
+        let height = usize::from(terminal_height);
+        self.panel_frame = None;
+        self.panel_hover = None;
+        self.viewport = None;
+        self.header_rect = None;
+        self.logo_rect = None;
+        self.last_model = model.to_owned();
+        let streaming = pending.is_some();
+        self.last_streaming = streaming;
+        self.task_rows.clear();
+        self.activity_row = None;
+        self.task_tick = self.task_epoch.elapsed().as_millis() / 125;
+        self.frame_out.clear();
+
+        queue!(self.frame_out, BeginSynchronizedUpdate, Hide)?;
+        fill_canvas(&mut self.frame_out, width, height)?;
+        if width < 40 || height < 14 {
+            self.hints = Default::default();
+            put_line(
+                &mut self.frame_out,
+                0,
+                0,
+                &Line::of(
+                    tr!(
+                        "Увеличь окно: нужно минимум 40×14",
+                        "Enlarge the window: at least 40×14"
+                    ),
+                    Style::dim(),
+                ),
+                width,
+            )?;
+            queue!(self.frame_out, EndSynchronizedUpdate)?;
+            let mut stdout = io::stdout().lock();
+            stdout.write_all(&self.frame_out)?;
+            stdout.flush()?;
+            self.background = self.frame_out.clone();
+            return Ok(());
+        }
+
+        let questions_expanded = self
+            .pending_questions
+            .as_ref()
+            .is_some_and(|(_, collapsed)| !*collapsed);
+        let picker_entries = if self.picker.open && !questions_expanded {
+            self.picker.matches(self.picker_scope(streaming))
+        } else {
+            Vec::new()
+        };
+        let menu = if self.picker.open || questions_expanded {
+            Vec::new()
+        } else {
+            self.menu(directory)
+        };
+        let choices = if questions_expanded {
+            0
+        } else if self.picker.open {
+            self.picker.sync(terminal_height, picker_entries.len())
+        } else if menu.is_empty() {
+            0
+        } else {
+            picker::height(terminal_height, menu.len())
+        };
         let ext_header = self
             .appearance
             .as_ref()
             .and_then(|appearance| appearance.layout().header);
-        let show_header = match ext_header {
-            Some(super::appearance::Header::Hidden) => false,
-            Some(super::appearance::Header::Full | super::appearance::Header::Compact) => {
-                !self.header_hidden || self.appearance.is_some()
+        let use_start_screen = history.is_empty()
+            && !streaming
+            && !questions_expanded
+            && self.compaction.is_none()
+            && self.queued.is_none()
+            && !matches!(ext_header, Some(super::appearance::Header::Hidden));
+        let mut start_layout = None;
+        let frame = if let Some((q, false)) = &self.pending_questions {
+            let wanted_h = wanted_questions_height(q, terminal_height);
+            layout::compute_panel_box(
+                terminal_width,
+                terminal_height,
+                self.overview_wanted,
+                wanted_h,
+            )
+        } else {
+            let approx = if use_start_screen {
+                layout::compute_start(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    1,
+                    choices,
+                )
+                .map(|sl| sl.frame)
+            } else {
+                None
             }
-            None => !self.header_hidden,
+            .unwrap_or_else(|| {
+                layout::compute(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    1,
+                    choices,
+                )
+            });
+            let content_w = usize::from(approx.text.w).saturating_sub(6).max(4);
+            let wrapped_lines = self.draft.wrapped_line_count(content_w);
+            if use_start_screen
+                && let Some(sl) = layout::compute_start(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    wrapped_lines,
+                    choices,
+                )
+            {
+                let f = sl.frame;
+                start_layout = Some(sl);
+                f
+            } else {
+                layout::compute(
+                    terminal_width,
+                    terminal_height,
+                    self.overview_wanted,
+                    wrapped_lines,
+                    choices,
+                )
+            }
         };
+        self.last_start_screen = start_layout.is_some();
+        self.start_hero_y = start_layout.map(|sl| usize::from(sl.hero.y));
+        let frame_changed = self.layout != frame;
+        if self.layout.rail != frame.rail {
+            self.task_epoch = Instant::now();
+        }
+        self.layout = frame;
+        self.hits.begin_frame(frame_changed);
+
+        self.draw_tabs(frame, history, streaming)?;
+
+        // Optional compact header: hidden by default until `/header`, or explicit extension pack header.
+        let show_header = start_layout.is_none()
+            && match ext_header {
+                Some(super::appearance::Header::Hidden) => false,
+                Some(super::appearance::Header::Full | super::appearance::Header::Compact) => {
+                    !self.header_hidden || self.appearance.is_some()
+                }
+                None => !self.header_hidden,
+            };
         let mut hist_y = usize::from(frame.history.y);
         let mut hist_h = usize::from(frame.history.h);
         let hist_x = usize::from(frame.history.x);
@@ -5805,13 +6481,23 @@ impl Screen {
             let dismissible = !text.is_empty();
             (text, dismissible, false)
         };
-        let notice_y = if !notice.is_empty() && hist_h >= 2 {
+        let notice_y = if start_layout.is_some() {
+            let row = usize::from(frame.hints.y).saturating_sub(1);
+            if !notice.is_empty()
+                && frame.picker.is_none()
+                && row >= usize::from(frame.editor.bottom())
+            {
+                Some(row)
+            } else {
+                None
+            }
+        } else if !notice.is_empty() && hist_h >= 2 {
             hist_h -= 1;
             Some(hist_y + hist_h)
         } else {
             None
         };
-        let queued_y = if self.queued.is_some() && hist_h >= 2 {
+        let queued_y = if start_layout.is_none() && self.queued.is_some() && hist_h >= 2 {
             hist_h -= 1;
             Some(hist_y + hist_h)
         } else {
@@ -5860,7 +6546,48 @@ impl Screen {
             None
         };
 
-        if hist_h > 0 && hist_w > 0 {
+        if let Some(sl) = start_layout {
+            let branch = self.cached_git_branch(directory);
+            let phase = self.current_logo_phase();
+            let animate_logo = self.effective_animations() == super::settings::AnimationMode::Full;
+            let logo_rect = start::draw_hero(
+                &mut self.frame_out,
+                &start::HeroContext {
+                    layout: sl,
+                    directory,
+                    branch: branch.as_deref(),
+                    info: &self.start_info,
+                    appearance: self.appearance.as_ref(),
+                    phase,
+                    animate_logo,
+                    planning: self.planning,
+                    diagnose: self.diagnose,
+                    recovery: self.recovery,
+                    temporary: self.temporary,
+                    available_update: self.available_update.as_deref(),
+                    hovered_id: self.hovered_id,
+                },
+                &mut self.hits,
+            )?;
+            self.logo_rect = logo_rect;
+            if logo_rect.is_some() {
+                self.logo_phase = phase;
+                self.logo_was_active = animate_logo && motion::logo_shimmer_active(phase);
+            }
+            if let Some(chips_y) = sl.chips_y
+                && notice_y != Some(usize::from(chips_y))
+            {
+                start::draw_chips(
+                    &mut self.frame_out,
+                    sl.hero,
+                    chips_y,
+                    self.recovery,
+                    self.planning,
+                    self.hovered_id,
+                    &mut self.hits,
+                )?;
+            }
+        } else if hist_h > 0 && hist_w > 0 {
             let receipts_sig = history
                 .iter()
                 .enumerate()
@@ -5885,6 +6612,10 @@ impl Screen {
                             .as_deref()
                             .map_or(0, |summary| summary.len())
                     })
+                    .sum(),
+                reasoning_bytes: history
+                    .iter()
+                    .map(|message| message.reasoning.as_deref().map_or(0, str::len))
                     .sum(),
                 receipts_sig,
                 reply_metrics: self.reply_metrics,
@@ -5921,8 +6652,8 @@ impl Screen {
                     self.history_focus = None;
                 }
             }
-            // During live streaming, NEVER render raw internal reasoning; only stream assistant text.
-            if let Some((text, _reasoning)) = pending
+            let live_reasoning = pending.map(|(_, r)| r).unwrap_or("");
+            if let Some((text, _)) = pending
                 && !text.is_empty()
             {
                 let tail_hash = hash_tail(text);
@@ -5940,12 +6671,34 @@ impl Screen {
             } else {
                 self.pending_cache = None;
             }
-            let pending_lines: &[Line] = self
-                .pending_cache
-                .as_ref()
-                .map_or(&[], |pc| pc.lines.as_slice());
+            let waiting = streaming
+                && self.turn.is_some()
+                && self.pending_cache.is_none()
+                && self.pending_questions.is_none();
+            let mut pending_rows: Vec<(Line, Option<input::HitTarget>)> = Vec::new();
+            if let Some(pc) = &self.pending_cache {
+                self.live_reasoning_active = false;
+                pending_rows.extend(pc.lines.iter().cloned().map(|l| (l, None)));
+            } else if waiting {
+                pending_rows.push((self.activity_line(hist_w), None));
+                if self.active_tool.is_none()
+                    && self.stream_tool.is_none()
+                    && !live_reasoning.trim().is_empty()
+                {
+                    self.live_reasoning_active = true;
+                    pending_rows.extend(live_reasoning_preview(
+                        live_reasoning,
+                        hist_w,
+                        self.live_reasoning_open,
+                    ));
+                } else {
+                    self.live_reasoning_active = false;
+                }
+            } else {
+                self.live_reasoning_active = false;
+            }
             let cached_len = self.cache.as_ref().map_or(0, |cache| cache.rows.len());
-            let total = cached_len + pending_lines.len();
+            let total = cached_len + pending_rows.len();
             let max_scroll = total.saturating_sub(hist_h);
             let start = if self.scroll > 0 {
                 if let Some(anchor) = self.scroll_anchor
@@ -5972,6 +6725,9 @@ impl Screen {
             } else {
                 self.scroll_anchor = None;
             }
+            if waiting && (start..start + hist_h).contains(&cached_len) {
+                self.activity_row = Some((hist_x, hist_y + cached_len - start, hist_w));
+            }
             if let Some(cache) = &self.cache {
                 let viewport = Viewport {
                     top: hist_y,
@@ -5982,7 +6738,7 @@ impl Screen {
                         .rows
                         .iter()
                         .map(|r| &r.line)
-                        .chain(pending_lines.iter())
+                        .chain(pending_rows.iter().map(|(l, _)| l))
                         .skip(start)
                         .take(hist_h)
                         .cloned()
@@ -6011,9 +6767,18 @@ impl Screen {
                     } else {
                         put_line(&mut self.frame_out, hist_x, hist_y + row, line, hist_w)?;
                     }
-                    if let Some(hist_row) = cache.rows.get(start + row)
-                        && let Some(target) = &hist_row.action
-                    {
+                    let abs_idx = start + row;
+                    let target = cache
+                        .rows
+                        .get(abs_idx)
+                        .and_then(|hist_row| hist_row.action.as_ref())
+                        .or_else(|| {
+                            abs_idx
+                                .checked_sub(cached_len)
+                                .and_then(|pi| pending_rows.get(pi))
+                                .and_then(|(_, action)| action.as_ref())
+                        });
+                    if let Some(target) = target {
                         self.hits.push(
                             layout::Rect::new(
                                 frame.history.x,
@@ -6077,10 +6842,16 @@ impl Screen {
                 &sanitize_text(&queued.plain()),
                 hist_w.saturating_sub(24).max(10),
             );
-            let label = trf!(
-                " ↳ В очереди: «{preview}»  × вернуть ",
-                " ↳ Queued: \"{preview}\"  × retract "
-            );
+            let label = match self.queued_timing {
+                QueueTiming::AfterTurn => trf!(
+                    " ↳ В очереди: «{preview}»  × вернуть ",
+                    " ↳ Queued: \"{preview}\"  × retract "
+                ),
+                QueueTiming::AfterStep => trf!(
+                    " ↳ После шага: «{preview}»  × вернуть ",
+                    " ↳ After step: \"{preview}\"  × retract "
+                ),
+            };
             let style = if q_hov {
                 Style::fg(render::BG).with_bg(render::BRAND).bold()
             } else {
@@ -6103,10 +6874,15 @@ impl Screen {
         }
 
         if let Some(y) = notice_y {
+            let notice_is_mcp = notice_dismissible && notice.starts_with("MCP:");
             let notice_hov = notice_dismissible && self.is_hovered(1028);
             let mut line = Line::of(
                 notice,
-                if notice_warn && !notice_hov {
+                if notice_is_mcp && notice_hov {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                } else if notice_is_mcp && self.overview_mcp_open && frame.rail.is_some() {
+                    Style::brand()
+                } else if notice_warn && !notice_hov {
                     Style::fg(render::WARN)
                 } else if notice_hov {
                     Style::fg(render::FG).with_bg(render::CHIP_BG)
@@ -6124,7 +6900,11 @@ impl Screen {
                 self.hits.push(
                     layout::Rect::new(hist_x as u16, y as u16, nw as u16, 1),
                     1028,
-                    input::HitTarget::DismissNotice,
+                    if notice_is_mcp {
+                        input::HitTarget::McpStatusButton
+                    } else {
+                        input::HitTarget::DismissNotice
+                    },
                 );
             }
         }
@@ -6138,6 +6918,7 @@ impl Screen {
 
         // Right overview rail on wide screens (>= 100 cols)
         let (live_ctx_pct, live_ctx_tokens, live_ctx_over) = self.live_context_usage(directory);
+        let animate_tasks = self.effective_animations() != super::settings::AnimationMode::Off;
         if let Some(rail) = frame.rail {
             overview::draw_rail(
                 &mut self.frame_out,
@@ -6149,6 +6930,9 @@ impl Screen {
                 live_ctx_over,
                 self.hovered_id,
                 &mut self.hits,
+                self.task_tick,
+                animate_tasks,
+                &mut self.task_rows,
             )?;
         }
 
@@ -6446,6 +7230,44 @@ impl Screen {
                         ),
                         Style::fg(render::WARN),
                     );
+                } else if self.desktop_active {
+                    for (id, label, target) in [
+                        (
+                            1040,
+                            tr!("[Пауза]", "[Pause]"),
+                            input::HitTarget::DesktopPause,
+                        ),
+                        (
+                            1041,
+                            tr!("[F8 Стоп]", "[F8 Stop]"),
+                            input::HitTarget::DesktopStop,
+                        ),
+                        (
+                            1042,
+                            tr!("[F2 Подробнее]", "[F2 Details]"),
+                            input::HitTarget::DetailsHint,
+                        ),
+                    ] {
+                        if hints.width() + label.width() > hint_w {
+                            break;
+                        }
+                        let x = frame.hints.x + hints.width() as u16;
+                        let style = if self.is_hovered(id) {
+                            Style::brand().with_bg(render::CHIP_BG)
+                        } else {
+                            Style::fg(render::WARN)
+                        };
+                        hints.push(label, style.bold());
+                        self.hits.push(
+                            layout::Rect::new(x, frame.hints.y, label.width() as u16, 1),
+                            id,
+                            target,
+                        );
+                        hints.push(" ", Style::plain());
+                    }
+                    if hints.width() + 13 < hint_w {
+                        hints.push("Computer Use", Style::dim());
+                    }
                 } else if streaming {
                     hints.extend(self.spinner_line(hint_w.saturating_sub(12)));
                 } else if self.armed {
@@ -6456,14 +7278,23 @@ impl Screen {
                         ),
                         Style::fg(render::WARN),
                     );
-                } else if self.desktop_active {
-                    hints.push(
-                        tr!("F8 остановить управление окном", "F8 stop window control"),
-                        Style::fg(render::WARN).bold(),
-                    );
                 } else {
                     let show_ctx_in_hints = frame.rail.is_none();
-                    let ctx_reserve = if show_ctx_in_hints { 11 } else { 2 };
+                    let ctx_reserve = if show_ctx_in_hints { 11 } else { 1 };
+                    let update_badge = (!self.last_start_screen)
+                        .then_some(self.available_update.as_deref())
+                        .flatten()
+                        .map(|ver| {
+                            let full =
+                                trf!("↑ Обновление {ver} · /update", "↑ Update {ver} · /update");
+                            let mid = format!("↑ {ver} · /update");
+                            let short = "↑ /update".to_owned();
+                            (full, mid, short)
+                        });
+                    let update_min_reserve = update_badge
+                        .as_ref()
+                        .map_or(0, |(_, _, short)| short.width() + 3);
+                    let right_reserve = ctx_reserve + update_min_reserve;
                     let hovered_id = self.hovered_id;
                     let hint_style = |id: u64| {
                         if hovered_id == Some(id) {
@@ -6485,7 +7316,7 @@ impl Screen {
                     } else {
                         tr!("Alt+S Обзор", "Alt+S Overview")
                     };
-                    if hints.width() + 3 + ov_label.width() + ctx_reserve <= hint_w {
+                    if hints.width() + 3 + ov_label.width() + right_reserve <= hint_w {
                         hints.push("   ", Style::plain());
                         let ov_x = frame.hints.x + hints.width() as u16;
                         hints.push(ov_label, hint_style(1031));
@@ -6507,8 +7338,12 @@ impl Screen {
                             input::HitTarget::AccessButton,
                         ),
                     ];
+                    let extra_reserve = ctx_reserve
+                        + update_badge
+                            .as_ref()
+                            .map_or(0, |(full, _, _)| full.width() + 3);
                     for (extra, id, target) in extra_items {
-                        if hints.width() + 3 + extra.width() + ctx_reserve <= hint_w {
+                        if hints.width() + 3 + extra.width() + extra_reserve <= hint_w {
                             hints.push("   ", Style::plain());
                             let ex_x = frame.hints.x + hints.width() as u16;
                             hints.push(extra, hint_style(id));
@@ -6516,6 +7351,44 @@ impl Screen {
                                 layout::Rect::new(ex_x, frame.hints.y, extra.width() as u16, 1),
                                 id,
                                 target,
+                            );
+                        }
+                    }
+                    if let Some((full, mid, short)) = update_badge {
+                        let ctx_w = if show_ctx_in_hints {
+                            render::context_indicator(self.hints.pct, self.hints.over).width() + 2
+                        } else {
+                            1
+                        };
+                        let avail = hint_w.saturating_sub(hints.width() + 2 + ctx_w);
+                        let chosen = if full.width() <= avail {
+                            Some(full)
+                        } else if mid.width() <= avail {
+                            Some(mid)
+                        } else if short.width() <= avail {
+                            Some(short)
+                        } else {
+                            None
+                        };
+                        if let Some(badge_text) = chosen {
+                            let badge_w = badge_text.width();
+                            let badge_start = hint_w.saturating_sub(ctx_w + badge_w);
+                            if badge_start > hints.width() {
+                                hints.pad_to(badge_start, Style::plain());
+                            } else {
+                                hints.push("  ", Style::plain());
+                            }
+                            let badge_x = frame.hints.x + hints.width() as u16;
+                            let style = if hovered_id == Some(1045) {
+                                Style::fg(render::BG).with_bg(render::WARN).bold()
+                            } else {
+                                Style::fg(render::WARN).bold()
+                            };
+                            hints.push(badge_text, style);
+                            self.hits.push(
+                                layout::Rect::new(badge_x, frame.hints.y, badge_w as u16, 1),
+                                1045,
+                                input::HitTarget::StartAction("/update"),
                             );
                         }
                     }
@@ -6627,11 +7500,18 @@ impl Screen {
             .as_ref()
             .map(|appearance| &appearance.layout().logo);
         let mark_lines = if let Some(rows) = logos.filter(|rows| !rows.is_empty()) {
+            self.logo_rect = None;
             (0..8)
                 .map(|index| Line::of(rows.get(index).map_or("", String::as_str), Style::brand()))
                 .collect()
         } else {
-            render::logo()
+            self.logo_rect = Some((margin, top_row));
+            let phase = self.current_logo_phase();
+            let active = self.effective_animations() == super::settings::AnimationMode::Full
+                && motion::logo_shimmer_active(phase);
+            self.logo_phase = phase;
+            self.logo_was_active = active;
+            render::logo_at(active.then_some(phase))
         };
         for (row, mark_line) in mark_lines.iter().enumerate() {
             put_line(&mut self.frame_out, margin, top_row + row, mark_line, 16)?;
@@ -6800,29 +7680,129 @@ impl Screen {
         self.escape = EscapeGate::default();
     }
 
+    fn activity_line(&self, width: usize) -> Line {
+        use super::settings::AnimationMode;
+        let anim = self.effective_animations();
+        let phase = self.spinner_phase();
+        let elapsed = render::dur(self.turn_elapsed_secs());
+        let label = format!(
+            "{}…",
+            self.active_tool
+                .as_deref()
+                .or(self.stream_tool.as_deref())
+                .unwrap_or(tr!("Думаю", "Thinking"))
+        );
+        let mut row = Line::new();
+        match anim {
+            AnimationMode::Off => {
+                row.push("●", Style::brand().bold());
+                row.push(format!("  {label}"), Style::brand());
+            }
+            AnimationMode::Subtle => {
+                let p = theme::raw_palette();
+                let spin_style = motion::breathing_style(
+                    phase,
+                    16,
+                    p.focus,
+                    motion::shimmer_peak(&p),
+                    None,
+                    true,
+                );
+                row.push(
+                    render::SPIN[phase as usize % render::SPIN.len()],
+                    spin_style,
+                );
+                row.push(format!("  {label}"), Style::brand());
+            }
+            AnimationMode::Full => {
+                let p = theme::raw_palette();
+                let peak = motion::shimmer_peak(&p);
+                let spin_style = motion::breathing_style(phase, 16, p.focus, peak, None, true);
+                row.push(
+                    render::SPIN[phase as usize % render::SPIN.len()],
+                    spin_style,
+                );
+                row.push("  ", Style::plain());
+                row.extend(motion::shimmer_text(&label, phase, p.focus, peak, true));
+            }
+        }
+        row.push(format!("  {elapsed}"), Style::dim());
+        row.truncate(width)
+    }
+
     fn spinner_line(&self, width: usize) -> Line {
+        use super::settings::AnimationMode;
         let Some(turn) = &self.turn else {
             return Line::of(tr!("  Думаю…", "  Thinking…"), Style::brand());
         };
+        let anim = self.effective_animations();
         let phase = self.spinner_phase();
-        let frame = render::SPIN[phase as usize % render::SPIN.len()];
-        let elapsed = render::dur(phase / 10);
-        let stage = if turn.writing {
+        let elapsed = render::dur(self.turn_elapsed_secs());
+        let stage = if self.active_tool.is_some() {
+            tr!("Работаю", "Working")
+        } else if turn.writing || self.stream_tool.is_some() {
             tr!("Пишу", "Writing")
         } else {
             tr!("Думаю", "Thinking")
         };
-        if width < 58 {
-            let mut line = Line::new();
-            line.push("  ", Style::plain());
-            line.push(frame, Style::brand());
-            line.push(format!(" {stage}… {elapsed} · Esc ×2"), Style::dim());
+        let stage_text = format!("{stage}…");
+        let p = theme::raw_palette();
+        let peak = motion::shimmer_peak(&p);
+        let (frame, frame_style) = if anim == AnimationMode::Off {
+            ("●", Style::brand().bold())
+        } else {
+            (
+                render::SPIN[phase as usize % render::SPIN.len()],
+                motion::breathing_style(phase, 16, p.focus, peak, None, true),
+            )
+        };
+        let mut line = Line::of("  ", Style::plain());
+        line.push(frame, frame_style);
+        line.push(" ", Style::plain());
+        if self.active_tool.is_some() {
+            if anim == AnimationMode::Full {
+                line.extend(motion::shimmer_text(
+                    &stage_text,
+                    phase,
+                    p.focus,
+                    peak,
+                    true,
+                ));
+            } else {
+                line.push(&stage_text, Style::brand());
+            }
+            line.push(
+                trf!(" {elapsed} · Esc — прервать", " {elapsed} · Esc to stop"),
+                Style::dim(),
+            );
             return line.truncate(width);
         }
-        let mut line = Line::new();
-        line.push("  ", Style::plain());
-        line.push(frame, Style::brand());
-        line.push(format!(" {stage}…"), Style::brand());
+        if width < 58 {
+            if anim == AnimationMode::Full {
+                line.extend(motion::shimmer_text(
+                    &stage_text,
+                    phase,
+                    p.focus,
+                    peak,
+                    false,
+                ));
+            } else {
+                line.push(&stage_text, Style::dim());
+            }
+            line.push(format!(" {elapsed} · Esc ×2"), Style::dim());
+            return line.truncate(width);
+        }
+        if anim == AnimationMode::Full {
+            line.extend(motion::shimmer_text(
+                &stage_text,
+                phase,
+                p.focus,
+                peak,
+                true,
+            ));
+        } else {
+            line.push(&stage_text, Style::brand());
+        }
         line.push(
             trf!(
                 " ({elapsed} · Esc ×2 — прервать)",
@@ -6902,6 +7882,7 @@ pub(super) struct Panel {
     pub(super) width: usize,
     pub(super) scroll: usize,
     pub(super) close_rect: layout::Rect,
+    pub(super) footer_action_rect: Option<layout::Rect>,
     pub(super) box_rect: layout::Rect,
 }
 
@@ -6916,6 +7897,11 @@ impl Panel {
     pub(super) fn classify(&self, column: u16, row: u16) -> PanelTarget {
         if self.close_rect.contains(column, row) {
             PanelTarget::Close
+        } else if self
+            .footer_action_rect
+            .is_some_and(|rect| rect.contains(column, row))
+        {
+            PanelTarget::FooterAction
         } else if let Some(idx) = self.hit(column, row) {
             PanelTarget::Row(idx)
         } else if !self.box_rect.contains(column, row) {
@@ -6930,6 +7916,7 @@ impl Panel {
 pub(super) enum PanelTarget {
     Row(usize),
     Close,
+    FooterAction,
     Outside,
     Frame,
 }
@@ -7003,6 +7990,18 @@ impl Screen {
         scroll: usize,
         cursor: Option<(usize, usize)>,
     ) -> Result<Panel> {
+        self.draw_panel_with_action(title, footer, None, body, scroll, cursor)
+    }
+
+    pub(super) fn draw_panel_with_action(
+        &mut self,
+        title: &str,
+        footer: &str,
+        footer_action: Option<&str>,
+        body: &[Line],
+        scroll: usize,
+        cursor: Option<(usize, usize)>,
+    ) -> Result<Panel> {
         // Panels wait for keys; reaching one headless means a prompt was missed.
         anyhow::ensure!(
             self.headless.is_none(),
@@ -7017,7 +8016,7 @@ impl Screen {
         // Bottom-docked inline panel inside the left column (never overlaps Overview rail),
         // matching access.png & KarryCode-Full-Preview.py:639-770.
         let compact = terminal_height < 19;
-        let has_footer = !footer.trim().is_empty();
+        let has_footer = !footer.trim().is_empty() || footer_action.is_some();
         let footer_rows = usize::from(has_footer);
         let gap_needed = usize::from(!compact);
         let wanted_h =
@@ -7099,7 +8098,7 @@ impl Screen {
             rows.push(gap);
         }
 
-        // Body rows on clean canvas BG (preserving CHIP_BG on selected rows, SURFACE on hover)
+        // Body rows on clean canvas BG (preserving CHIP_BG/INPUT_BG on styled rows, SURFACE on hover)
         for row in 0..visible {
             let mut line = Line::of(frame.side, border);
             line.push(" ", Style::plain());
@@ -7108,7 +8107,7 @@ impl Screen {
                     .spans()
                     .first()
                     .and_then(|s| s.style.bg)
-                    .filter(|bg| *bg == render::CHIP_BG);
+                    .filter(|bg| *bg == render::CHIP_BG || *bg == render::INPUT_BG);
                 let row_hovered = row_fill_bg.is_none()
                     && self.panel_hover == Some(PanelTarget::Row(scroll + row));
                 let fill_style = match row_fill_bg {
@@ -7144,13 +8143,44 @@ impl Screen {
             rows.push(line);
         }
 
-        // Optional hint row inside the bottom of the panel
+        // Optional hint row inside the bottom of the panel (with optional right-aligned action chip)
+        let mut footer_action_rect = None;
         if has_footer {
+            let hint_y = top + rows.len();
             let mut hint_row = Line::of(frame.side, border);
             hint_row.push("  ", Style::plain());
-            hint_row.push(clip(footer.trim(), inner.saturating_sub(1)), Style::dim());
-            hint_row.pad_to(panel_width.saturating_sub(1), Style::plain());
-            hint_row.push(frame.side, border);
+            if let Some(action_label) = footer_action {
+                let chip_text = clip(action_label, inner.saturating_sub(2).max(4));
+                let chip_w = chip_text.width();
+                let hint_budget = inner.saturating_sub(chip_w + 2);
+                if hint_budget >= 4 && !footer.trim().is_empty() {
+                    hint_row.push(clip(footer.trim(), hint_budget), Style::dim());
+                }
+                let chip_start = panel_width.saturating_sub(2 + chip_w);
+                if hint_row.width() > chip_start {
+                    hint_row = hint_row.truncate(chip_start);
+                }
+                hint_row.pad_to(chip_start, Style::plain());
+                let chip_x = left + hint_row.width();
+                let chip_style = if self.panel_hover == Some(PanelTarget::FooterAction) {
+                    Style::fg(render::BG).with_bg(render::BRAND).bold()
+                } else {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                };
+                hint_row.push(chip_text, chip_style);
+                hint_row.push(" ", Style::plain());
+                hint_row.push(frame.side, border);
+                footer_action_rect = Some(layout::Rect::new(
+                    chip_x as u16,
+                    hint_y as u16,
+                    chip_w as u16,
+                    1,
+                ));
+            } else {
+                hint_row.push(clip(footer.trim(), inner.saturating_sub(1)), Style::dim());
+                hint_row.pad_to(panel_width.saturating_sub(1), Style::plain());
+                hint_row.push(frame.side, border);
+            }
             rows.push(hint_row);
         }
 
@@ -7168,6 +8198,8 @@ impl Screen {
             ))
         });
         let size = (terminal_width, terminal_height);
+        let status_already_open = self.status.as_ref().is_some_and(status::View::is_open);
+        let opening_fresh = self.panel_frame.is_none() && !status_already_open;
         let previous = self.panel_frame.as_ref().filter(|previous| {
             previous.size == size
                 && previous.left == left
@@ -7178,8 +8210,8 @@ impl Screen {
         let changed = |row: usize| previous.is_none_or(|frame| frame.rows[row] != rows[row]);
         if (0..rows.len()).any(changed) || previous.is_none_or(|frame| frame.cursor != cursor) {
             let mut out = io::BufWriter::new(io::stdout().lock());
-            queue!(out, BeginSynchronizedUpdate)?;
             if previous.is_none() {
+                queue!(out, BeginSynchronizedUpdate, Hide)?;
                 if self.background.is_empty()
                     || self
                         .panel_frame
@@ -7194,16 +8226,58 @@ impl Screen {
                 } else {
                     out.write_all(&self.background)?;
                     queue!(out, BeginSynchronizedUpdate)?;
-                    // Clear the entire old composer zone in the left column so zero scraps
-                    // of the composer bleed around the bottom-docked inline panel.
+                    // Clear the entire old composer + hints zone in the left column so zero scraps
+                    // of the composer or slash-picker hints bleed around/under the inline panel.
                     let clear_w = usize::from(box_layout.tabs.w);
-                    let clear_top = top.min(usize::from(self.layout.editor.y));
-                    let clear_bottom = usize::from(box_layout.hints.y);
+                    let mut clear_top = top.min(usize::from(self.layout.editor.y));
+                    if let Some(hero_y) = self.start_hero_y
+                        && top < usize::from(self.layout.editor.y)
+                    {
+                        clear_top = clear_top.min(hero_y);
+                    }
+                    let clear_bottom =
+                        usize::from(box_layout.hints.bottom()).min(usize::from(terminal_height));
                     let blank = Line::of(" ".repeat(clear_w), Style::plain());
                     for y in clear_top..clear_bottom {
                         put_line(&mut out, 0, y, &blank, clear_w)?;
                     }
                 }
+                // Fast 3-frame bottom-up reveal (~54 ms total) on fresh panel open in Full mode;
+                // immediately skipped if any input event is already waiting or arrives mid-reveal.
+                if opening_fresh
+                    && self.effective_animations() == super::settings::AnimationMode::Full
+                    && rows.len() >= 5
+                    && !poll_terminal_event(Duration::ZERO)?
+                {
+                    let total_h = rows.len();
+                    let bottom = top + total_h;
+                    let mut prev_h = 0usize;
+                    for pct in [45usize, 75, 92] {
+                        if poll_terminal_event(Duration::ZERO)? {
+                            break;
+                        }
+                        let step_h = ((total_h * pct) / 100).max(3).min(total_h - 1);
+                        if step_h <= prev_h {
+                            continue;
+                        }
+                        prev_h = step_h;
+                        let step_top = bottom - step_h;
+                        put_line(&mut out, left, step_top, &rows[0], panel_width)?;
+                        for (r, row) in rows.iter().enumerate().take(step_h - 1).skip(1) {
+                            put_line(&mut out, left, step_top + r, row, panel_width)?;
+                        }
+                        put_line(&mut out, left, bottom - 1, &rows[total_h - 1], panel_width)?;
+                        queue!(out, Hide, EndSynchronizedUpdate)?;
+                        out.flush()?;
+                        if poll_terminal_event(Duration::from_millis(18))? {
+                            queue!(out, BeginSynchronizedUpdate)?;
+                            break;
+                        }
+                        queue!(out, BeginSynchronizedUpdate)?;
+                    }
+                }
+            } else {
+                queue!(out, BeginSynchronizedUpdate)?;
             }
             for (row, line) in rows.iter().enumerate().filter(|(row, _)| changed(*row)) {
                 put_line(&mut out, left, top + row, line, panel_width)?;
@@ -7231,6 +8305,7 @@ impl Screen {
             width: panel_width,
             scroll,
             close_rect: layout::Rect::new(close_x as u16, (top + 1) as u16, close_w as u16, 1),
+            footer_action_rect,
             box_rect: ed,
         })
     }
@@ -7242,8 +8317,8 @@ impl Screen {
         let release = cfg!(windows);
         #[cfg(unix)]
         let release = release || self.enhanced_keys;
-        while event::poll(Duration::ZERO)? {
-            let ev = event::read()?;
+        while poll_terminal_event(Duration::ZERO)? {
+            let ev = read_terminal_event()?;
             if let Event::Key(key) = ev {
                 if key.kind == KeyEventKind::Release {
                     if key.code == KeyCode::Esc {
@@ -7279,7 +8354,52 @@ impl Screen {
         if self.headless.is_some() {
             return Ok(());
         }
-        self.draw_panel(text, "", &[Line::new()], 0, None)?;
+        self.busy_frame(text, "", Instant::now(), 0)
+    }
+
+    fn busy_frame(&mut self, text: &str, footer: &str, started: Instant, phase: u64) -> Result<()> {
+        use super::settings::AnimationMode;
+        if self.headless.is_some() {
+            return Ok(());
+        }
+        let inner = self.panel_inner_width()?;
+        let anim = self.effective_animations();
+        let p = theme::raw_palette();
+        let peak = motion::shimmer_peak(&p);
+        let secs = started.elapsed().as_secs_f32();
+        let elapsed = trf!("{secs:.1} с", "{secs:.1}s");
+
+        let mut status_line = Line::of("  ", Style::plain());
+        let (spin, spin_style) = if anim == AnimationMode::Off {
+            ("●", Style::brand().bold())
+        } else {
+            (
+                render::SPIN[phase as usize % render::SPIN.len()],
+                motion::breathing_style(phase, 16, p.focus, peak, None, true),
+            )
+        };
+        status_line.push(spin, spin_style);
+        status_line.push(" ", Style::plain());
+        let label_budget = inner.saturating_sub(elapsed.width() + 7).max(4);
+        let label = clip(text, label_budget);
+        if anim == AnimationMode::Full {
+            status_line.extend(motion::shimmer_text(&label, phase, p.focus, peak, true));
+        } else {
+            status_line.push(label, Style::fg(render::FG));
+        }
+        status_line.push(format!(" · {elapsed}"), Style::dim());
+
+        let bar_w = inner.saturating_sub(6).clamp(8, 44).min(inner);
+        let bar_pad = inner.saturating_sub(bar_w) / 2;
+        let mut bar_line = Line::of(" ".repeat(bar_pad), Style::plain());
+        if anim == AnimationMode::Off {
+            bar_line.push("─".repeat(bar_w), Style::fg(render::LINE));
+        } else {
+            bar_line.extend(motion::progress_bar(bar_w, phase, &p));
+        }
+
+        let body = [status_line, bar_line];
+        self.draw_panel(tr!("Выполняется", "Working"), footer, &body, 0, None)?;
         Ok(())
     }
 }
@@ -7292,6 +8412,40 @@ pub enum McpAction {
 }
 
 impl Screen {
+    pub(super) fn defer_command(&mut self, input: String) {
+        if super::catalog::parse(&input).is_none() {
+            self.notice(tr!(
+                "Неизвестная команда. /help — справка.",
+                "Unknown command. See /help."
+            ));
+            return;
+        }
+        let cmd_name = input.split_whitespace().next().unwrap_or_default();
+        if self.deferred.as_deref() == Some(input.trim()) {
+            self.notice(&trf!(
+                "Команда {} уже откроется после ответа.",
+                "{} is already scheduled after the reply.",
+                cmd_name
+            ));
+            return;
+        }
+        let replaced = self.deferred.is_some();
+        self.deferred = Some(input.trim().to_owned());
+        if replaced {
+            self.notice(&trf!(
+                "Отложенная команда обновлена: после ответа откроется {}",
+                "Pending command updated: after reply {}",
+                cmd_name
+            ));
+        } else {
+            self.notice(&trf!(
+                "После ответа откроется {}",
+                "After reply: {}",
+                cmd_name
+            ));
+        }
+    }
+
     /// Do not overwrite an explicitly confirmed message with a deferred command.
     pub fn stage_input(&mut self, input: String) -> bool {
         if self.queued.is_some() {
@@ -7302,8 +8456,11 @@ impl Screen {
             ));
             return false;
         }
-        self.queued = Some(Draft::from_text(&input));
-        self.submit_queued = true;
+        if self.deferred.is_some() {
+            self.draft.prepend_queued(Draft::from_text(&input));
+            return false;
+        }
+        self.deferred = Some(input);
         true
     }
 
@@ -7523,6 +8680,150 @@ impl Screen {
         }
     }
 
+    pub fn choose_columns(
+        &mut self,
+        title: &str,
+        rows: &[(String, String)],
+    ) -> Result<Option<usize>> {
+        if let Some(headless) = &self.headless {
+            headless.declined(title);
+            return Ok(None);
+        }
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let mut selected = rows
+            .iter()
+            .position(|(left, _)| left.starts_with('●'))
+            .unwrap_or(0);
+        let mut scroll = 0usize;
+        let mut click = PanelClick::default();
+        loop {
+            let visible_cap = self.panel_visible_cap()?.max(1);
+            scroll = scroll
+                .min(selected)
+                .max(selected.saturating_add(1).saturating_sub(visible_cap))
+                .min(rows.len().saturating_sub(visible_cap));
+            let inner = self.panel_inner_width()?;
+            let lines: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .map(|(index, (left, right))| {
+                    let on = index == selected;
+                    let pad_style = if on {
+                        Style::plain().with_bg(render::CHIP_BG)
+                    } else {
+                        Style::plain()
+                    };
+                    let right_clip = if right.is_empty() || inner < 18 {
+                        String::new()
+                    } else {
+                        clip(right, (inner / 3).max(8))
+                    };
+                    let right_w = right_clip.width();
+                    let left_cap =
+                        inner.saturating_sub(3 + if right_w > 0 { right_w + 2 } else { 0 });
+                    let left_text = clip(left, left_cap.max(4));
+                    let mut row = Line::new();
+                    if on {
+                        row.push(" › ", Style::brand().with_bg(render::CHIP_BG).bold());
+                        row.push(&left_text, Style::brand().with_bg(render::CHIP_BG).bold());
+                    } else {
+                        row.push("   ", Style::plain());
+                        row.push(&left_text, Style::fg(render::FG));
+                    }
+                    if right_w > 0 {
+                        let target = inner.saturating_sub(right_w);
+                        if row.width() < target {
+                            row.pad_to(target, pad_style);
+                        } else {
+                            row.push("  ", pad_style);
+                        }
+                        let right_style = if on {
+                            Style::fg(render::FG).with_bg(render::CHIP_BG)
+                        } else {
+                            Style::dim()
+                        };
+                        row.push(&right_clip, right_style);
+                    }
+                    if on && row.width() < inner {
+                        row.pad_to(inner, pad_style);
+                    }
+                    row
+                })
+                .collect();
+            let panel = self.draw_panel(
+                title,
+                tr!(
+                    "↑↓ — выбор · Enter — открыть · Esc — назад",
+                    "↑↓ select · Enter open · Esc back"
+                ),
+                &lines,
+                scroll,
+                None,
+            )?;
+            scroll = panel.scroll;
+            match self.read_panel_event(&panel)? {
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    let key = normalize_key(key);
+                    match key.code {
+                        KeyCode::Up => {
+                            selected = (selected + rows.len() - 1) % rows.len();
+                        }
+                        KeyCode::Down => selected = (selected + 1) % rows.len(),
+                        KeyCode::Home => selected = 0,
+                        KeyCode::End => selected = rows.len() - 1,
+                        KeyCode::PageUp => selected = selected.saturating_sub(panel.visible.max(1)),
+                        KeyCode::PageDown => {
+                            selected = (selected + panel.visible.max(1)).min(rows.len() - 1)
+                        }
+                        KeyCode::Char(c @ '1'..='9') => {
+                            let idx = (c as u8 - b'1') as usize;
+                            if idx < rows.len() {
+                                return Ok(Some(idx));
+                            }
+                        }
+                        KeyCode::Enter => return Ok(Some(selected)),
+                        KeyCode::Esc => return Ok(None),
+                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
+                            return Ok(None);
+                        }
+                        _ => {}
+                    }
+                }
+                Event::Mouse(mouse) => match mouse.kind {
+                    MouseEventKind::Moved => {
+                        self.update_panel_hover(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
+                    MouseEventKind::ScrollDown => selected = (selected + 1).min(rows.len() - 1),
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        if let PanelTarget::Row(row) = click.down(&panel, mouse.column, mouse.row)
+                            && row < rows.len()
+                        {
+                            selected = row;
+                        }
+                    }
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        click.drag(&panel, mouse.column, mouse.row);
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        match click.up(&panel, mouse.column, mouse.row) {
+                            Some(PanelTarget::Row(row)) if row < rows.len() => {
+                                return Ok(Some(row));
+                            }
+                            Some(PanelTarget::Close | PanelTarget::Outside) => return Ok(None),
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                },
+                Event::Resize(_, _) => click.invalidate(),
+                _ => {}
+            }
+        }
+    }
+
     pub fn tool_background(
         &mut self,
         history: &[Message],
@@ -7534,249 +8835,6 @@ impl Screen {
             return Ok(());
         }
         self.draw(history, None, model, directory)
-    }
-
-    /// Waits for a scoped isolation probe without covering the screen with a modal.
-    /// Shows a single status line above the composer after 300 ms while keeping typing,
-    /// pasting, scrolling, F6 permissions, and Esc cancellation active.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn wait_for_probe<T: Send + 'static>(
-        &mut self,
-        history: &[Message],
-        model: &str,
-        directory: &Path,
-        label: &str,
-        probe: &mut super::events::Probe,
-        cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-        receiver: std::sync::mpsc::Receiver<(super::events::OpKey, T)>,
-    ) -> Result<Option<T>> {
-        if self.headless.is_some() {
-            return match receiver.recv() {
-                Ok((key, value)) => Ok(probe.accept(key).then_some(value)),
-                Err(_) => Ok(None),
-            };
-        }
-        let started = Instant::now();
-        let mut shown = false;
-        let status_text = trf!(
-            "{} · F6 — разрешения · Esc — отменить",
-            "{} · F6 permissions · Esc to cancel",
-            label
-        );
-        loop {
-            match receiver.try_recv() {
-                Ok((key, value)) => {
-                    self.probe_status = None;
-                    if shown {
-                        self.draw(history, None, model, directory)?;
-                    }
-                    return Ok(probe.accept(key).then_some(value));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.probe_status = None;
-                    if shown {
-                        self.draw(history, None, model, directory)?;
-                    }
-                    return Ok(None);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-            }
-
-            let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-            if !shown && probe.visible(elapsed_ms) {
-                shown = true;
-                self.probe_status = Some(status_text.clone());
-                self.draw(history, None, model, directory)?;
-            }
-
-            if !event::poll(Duration::from_millis(40))? {
-                continue;
-            }
-            let ev = event::read()?;
-            if ignored_event(&ev) {
-                continue;
-            }
-            let mut redraw = false;
-            match ev {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    let key = normalize_key(key);
-                    match key.code {
-                        KeyCode::Esc => {
-                            probe.cancel();
-                            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                            self.probe_status = None;
-                            self.draw(history, None, model, directory)?;
-                            return Ok(None);
-                        }
-                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            if !self.copy_selection() {
-                                probe.cancel();
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                self.probe_status = None;
-                                self.draw(history, None, model, directory)?;
-                                return Ok(None);
-                            }
-                            redraw = true;
-                        }
-                        KeyCode::F(4) => {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('s' | 'S' | 'ы' | 'Ы')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::F(6) => {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::F(2) => {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::Char('d' | 'D' | 'в' | 'В')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::F(3) => {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e' | 'E' | 'у' | 'У')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('r' | 'R' | 'к' | 'К')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_reasoning();
-                            redraw = true;
-                        }
-                        _ if newline_key(key) => {
-                            self.draft.insert("\n");
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        KeyCode::F(7) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        _ if is_composer_paste_key(key) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll = self.scroll.saturating_add(5);
-                            redraw = true;
-                        }
-                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll = self.scroll.saturating_sub(5);
-                            redraw = true;
-                        }
-                        KeyCode::PageUp => {
-                            self.scroll = self.scroll.saturating_add(10);
-                            redraw = true;
-                        }
-                        KeyCode::PageDown => {
-                            self.scroll = self.scroll.saturating_sub(10);
-                            redraw = true;
-                        }
-                        KeyCode::Left => {
-                            self.draft.left();
-                            redraw = true;
-                        }
-                        KeyCode::Right => {
-                            self.draft.right();
-                            redraw = true;
-                        }
-                        KeyCode::Home => {
-                            self.draft.home();
-                            redraw = true;
-                        }
-                        KeyCode::End => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Backspace => {
-                            self.draft.backspace();
-                            redraw = true;
-                        }
-                        KeyCode::Delete => {
-                            self.draft.delete();
-                            redraw = true;
-                        }
-                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.select_all();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_start();
-                            redraw = true;
-                        }
-                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_word();
-                            redraw = true;
-                        }
-                        KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
-                            let mut buf = [0u8; 4];
-                            self.draft.insert(ch.encode_utf8(&mut buf));
-                            redraw = true;
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Paste(text) => {
-                    self.selection = None;
-                    self.handle_composer_paste(&text);
-                    redraw = true;
-                }
-                Event::Mouse(mouse) => {
-                    if matches!(mouse.kind, MouseEventKind::Moved) {
-                        if self.update_hover(mouse.column, mouse.row) {
-                            redraw = true;
-                        }
-                    } else {
-                        let _ = self.chat_mouse(mouse, 0);
-                        redraw = true;
-                    }
-                }
-                Event::Resize(_, _) => {
-                    self.hits.invalidate();
-                    self.selection = None;
-                    redraw = true;
-                }
-                _ => {}
-            }
-            if redraw {
-                self.draw(history, None, model, directory)?;
-            }
-        }
     }
 
     pub(super) fn apply_command_event(
@@ -7799,303 +8857,21 @@ impl Screen {
         self.commands_version = self.commands_version.wrapping_add(1);
     }
 
-    pub(super) fn wait_for_command<T>(
-        &mut self,
-        context: (&[Message], &str, &Path),
-        op_key: super::events::OpKey,
-        cancel: &std::sync::atomic::AtomicBool,
-        rx: std::sync::mpsc::Receiver<(super::events::OpKey, super::events::CommandEvent)>,
-        worker: std::thread::ScopedJoinHandle<'_, T>,
-    ) -> Result<T> {
-        let (history, model, directory) = context;
-        let mut cancelling = false;
-        if self.headless.is_some() {
-            while !worker.is_finished() {
-                while let Ok((key, ev)) = rx.try_recv() {
-                    if key == op_key {
-                        self.apply_command_event(key, ev);
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(30));
-            }
-            while let Ok((key, ev)) = rx.try_recv() {
-                if key == op_key {
-                    self.apply_command_event(key, ev);
-                }
-            }
-            return worker.join().map_err(|_| {
-                anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped"))
-            });
-        }
-
-        let mut redraw = true;
-        let mut last_draw = Instant::now()
-            .checked_sub(Duration::from_millis(100))
-            .unwrap_or_else(Instant::now);
-        loop {
-            let mut drained = 0usize;
-            while drained < super::runtime::EVENT_BATCH_LIMIT {
-                match rx.try_recv() {
-                    Ok((key, ev)) => {
-                        drained += 1;
-                        if key == op_key {
-                            self.apply_command_event(key, ev);
-                            redraw = true;
-                        }
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty)
-                    | Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
-                }
-            }
-            let hit_limit = drained == super::runtime::EVENT_BATCH_LIMIT;
-            if worker.is_finished() && !hit_limit {
-                break;
-            }
-            if redraw && (!hit_limit || last_draw.elapsed() >= Duration::from_millis(33)) {
-                self.draw(history, None, model, directory)?;
-                last_draw = Instant::now();
-                redraw = false;
-            }
-            let wait = if hit_limit {
-                Duration::ZERO
-            } else {
-                Duration::from_millis(16)
-            };
-            if !event::poll(wait)? {
-                continue;
-            }
-            let ev = event::read()?;
-            if ignored_event(&ev) {
-                continue;
-            }
-            match ev {
-                Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    let key = normalize_key(key);
-                    match key.code {
-                        KeyCode::Esc => {
-                            if self.history_focus.take().is_some() {
-                                redraw = true;
-                                continue;
-                            }
-                            if !cancelling {
-                                cancelling = true;
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                self.notice(tr!("Останавливаю команду…", "Stopping command…"));
-                                redraw = true;
-                            }
-                        }
-                        KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => {
-                            if !self.copy_selection() && !cancelling {
-                                cancelling = true;
-                                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-                                self.notice(tr!("Останавливаю команду…", "Stopping command…"));
-                            }
-                            redraw = true;
-                        }
-                        KeyCode::F(4) => {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('s' | 'S' | 'ы' | 'Ы')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.toggle_overview(model, directory)?;
-                            redraw = true;
-                        }
-                        KeyCode::F(6) => {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.access_menu()?;
-                            redraw = true;
-                        }
-                        KeyCode::F(2) => {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::Char('d' | 'D' | 'в' | 'В')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_details();
-                            redraw = true;
-                        }
-                        KeyCode::F(3) => {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e' | 'E' | 'у' | 'У')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_tools();
-                            redraw = true;
-                        }
-                        KeyCode::Char('r' | 'R' | 'к' | 'К')
-                            if key.modifiers == KeyModifiers::ALT =>
-                        {
-                            self.selection = None;
-                            self.toggle_latest_reasoning();
-                            redraw = true;
-                        }
-                        KeyCode::Tab => {
-                            self.cycle_history_focus(false);
-                            redraw = true;
-                        }
-                        KeyCode::BackTab => {
-                            self.cycle_history_focus(true);
-                            redraw = true;
-                        }
-                        KeyCode::Enter if self.history_focus.is_some() => {
-                            if let Some(target) = self.history_focus.clone() {
-                                self.apply_history_target(target);
-                            }
-                            redraw = true;
-                        }
-                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_add(5);
-                            redraw = true;
-                        }
-                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_sub(5);
-                            redraw = true;
-                        }
-                        KeyCode::PageUp => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_add(10);
-                            redraw = true;
-                        }
-                        KeyCode::PageDown => {
-                            self.scroll_anchor = None;
-                            self.scroll = self.scroll.saturating_sub(10);
-                            redraw = true;
-                        }
-                        _ if newline_key(key) => {
-                            self.draft.insert("\n");
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        KeyCode::F(7) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        #[cfg(windows)]
-                        _ if is_composer_paste_key(key) => {
-                            self.paste_clipboard();
-                            redraw = true;
-                        }
-                        KeyCode::Left => {
-                            self.draft.left();
-                            redraw = true;
-                        }
-                        KeyCode::Right => {
-                            self.draft.right();
-                            redraw = true;
-                        }
-                        KeyCode::Home => {
-                            self.draft.home();
-                            redraw = true;
-                        }
-                        KeyCode::End => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Backspace => {
-                            self.draft.backspace();
-                            redraw = true;
-                        }
-                        KeyCode::Delete => {
-                            self.draft.delete();
-                            redraw = true;
-                        }
-                        KeyCode::Char('a') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.select_all();
-                            redraw = true;
-                        }
-                        KeyCode::Char('e') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_start();
-                            redraw = true;
-                        }
-                        KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_to_end();
-                            redraw = true;
-                        }
-                        KeyCode::Char('w') if key.modifiers == KeyModifiers::CONTROL => {
-                            self.draft.kill_word();
-                            redraw = true;
-                        }
-                        KeyCode::Char(ch) if text_key(key) && !ch.is_control() => {
-                            let mut buf = [0u8; 4];
-                            self.draft.insert(ch.encode_utf8(&mut buf));
-                            redraw = true;
-                        }
-                        _ => {}
-                    }
-                }
-                Event::Paste(text) => {
-                    self.selection = None;
-                    self.handle_composer_paste(&text);
-                    redraw = true;
-                }
-                Event::Mouse(mouse) => {
-                    if matches!(mouse.kind, MouseEventKind::Moved) {
-                        if self.update_hover(mouse.column, mouse.row) {
-                            redraw = true;
-                        }
-                    } else {
-                        if let Some(target) = self.chat_mouse(mouse, 0) {
-                            let _ = self.handle_hit(target, directory, model)?;
-                        }
-                        redraw = true;
-                    }
-                }
-                Event::Resize(_, _) => {
-                    self.hits.invalidate();
-                    self.selection = None;
-                    redraw = true;
-                }
-                _ => {}
-            }
-        }
-        while let Ok((key, ev)) = rx.try_recv() {
-            if key == op_key {
-                self.apply_command_event(key, ev);
-            }
-        }
-        if cancelling {
-            self.notice.clear();
-        }
-        self.draw(history, None, model, directory)?;
-        worker
-            .join()
-            .map_err(|_| anyhow::anyhow!(tr!("Инструмент остановился", "Tool worker stopped")))
-    }
-
     pub fn wait_for_tool<T>(
         &mut self,
         label: &str,
         cancel: &std::sync::atomic::AtomicBool,
         worker: std::thread::ScopedJoinHandle<'_, T>,
     ) -> Result<T> {
-        let message = trf!(
-            "{} · F6 — разрешения · Esc — остановить",
-            "{} · F6 permissions · Esc to stop",
-            label
+        let footer = tr!(
+            "F6 — разрешения · Esc — остановить",
+            "F6 permissions · Esc to stop"
         );
-        self.busy(&message)?;
+        let started = Instant::now();
+        let mut last_phase = 0u64;
+        self.busy_frame(label, footer, started, 0)?;
         while !worker.is_finished() {
-            if self.poll_tool_stop(&message)? {
+            if self.poll_tool_stop(label, footer, started, &mut last_phase)? {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -8147,14 +8923,15 @@ impl Screen {
                     super::provider::Delta::Content(s) | super::provider::Delta::Reasoning(s) => {
                         s.len()
                     }
+                    super::provider::Delta::ToolStream { .. } => 0,
                 };
                 if let Some(b) = &mut self.compaction {
                     b.streamed_bytes = b.streamed_bytes.saturating_add(bytes);
                 }
                 dirty = true;
             }
-            if event::poll(Duration::from_millis(45))? {
-                match event::read()? {
+            if poll_terminal_event(Duration::from_millis(45))? {
+                match read_terminal_event()? {
                     Event::Key(key) if key.kind == KeyEventKind::Release => {
                         if key.code == KeyCode::Esc {
                             self.escape.held = false;
@@ -8235,7 +9012,7 @@ impl Screen {
             let slice = until
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(40));
-            if event::poll(slice)? {
+            if poll_terminal_event(slice)? {
                 // Leave the user's key/click in the queue and dismiss the beat immediately.
                 break;
             }
@@ -8800,28 +9577,37 @@ impl Screen {
         label: &str,
         task: impl FnOnce(&std::sync::atomic::AtomicBool) -> Result<T> + Send + 'static,
     ) -> Result<Option<Result<T>>> {
+        self.wait_for_web_with_timeout(label, super::web::TIMEOUT, task)
+    }
+
+    pub(super) fn wait_for_web_with_timeout<T: Send + 'static>(
+        &mut self,
+        label: &str,
+        timeout: Duration,
+        task: impl FnOnce(&std::sync::atomic::AtomicBool) -> Result<T> + Send + 'static,
+    ) -> Result<Option<Result<T>>> {
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         };
 
-        let message = trf!(
-            "{} · F6 — разрешения · Esc — отменить",
-            "{} · F6 permissions · Esc to cancel",
-            label
+        let footer = tr!(
+            "F6 — разрешения · Esc — отменить",
+            "F6 permissions · Esc to cancel"
         );
-        self.busy(&message)?;
+        let started = Instant::now();
+        let mut last_phase = 0u64;
+        self.busy_frame(label, footer, started, 0)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let worker = std::thread::spawn(move || task(&worker_cancel));
-        let started = Instant::now();
         while !worker.is_finished() {
-            let stop = self.poll_tool_stop(&message);
+            let stop = self.poll_tool_stop(label, footer, started, &mut last_phase);
             if !matches!(stop, Ok(false)) {
                 cancel.store(true, Ordering::Relaxed);
                 return stop.map(|_| None);
             }
-            if started.elapsed() >= super::web::TIMEOUT && !worker.is_finished() {
+            if started.elapsed() >= timeout && !worker.is_finished() {
                 cancel.store(true, Ordering::Relaxed);
                 return Ok(Some(Err(anyhow::anyhow!(tr!(
                     "Веб-запрос занял слишком много времени. Проверь соединение и настройку /search.",
@@ -8837,25 +9623,49 @@ impl Screen {
         })))
     }
 
-    fn poll_tool_stop(&mut self, message: &str) -> Result<bool> {
+    fn poll_tool_stop(
+        &mut self,
+        label: &str,
+        footer: &str,
+        started: Instant,
+        last_phase: &mut u64,
+    ) -> Result<bool> {
         if self.headless.is_some() {
             std::thread::sleep(Duration::from_millis(55));
             return Ok(false);
         }
-        if !event::poll(Duration::from_millis(55))? {
+        let current_phase = |anim: super::settings::AnimationMode| {
+            if anim == super::settings::AnimationMode::Off {
+                started.elapsed().as_secs()
+            } else {
+                (started.elapsed().as_millis() / 80) as u64
+            }
+        };
+        if !poll_terminal_event(Duration::from_millis(55))? {
+            let next_phase = current_phase(self.effective_animations());
+            if next_phase != *last_phase {
+                *last_phase = next_phase;
+                self.busy_frame(label, footer, started, next_phase)?;
+            }
             return Ok(false);
         }
-        match event::read()? {
+        match read_terminal_event()? {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 let key = normalize_key(key);
                 if key.code == KeyCode::F(6) {
                     self.access_menu()?;
-                    self.busy(message)?;
+                    let next_phase = current_phase(self.effective_animations());
+                    *last_phase = next_phase;
+                    self.busy_frame(label, footer, started, next_phase)?;
                 }
                 return Ok(key.code == KeyCode::Esc
                     || (key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL));
             }
-            Event::Resize(_, _) => self.busy(message)?,
+            Event::Resize(_, _) => {
+                let next_phase = current_phase(self.effective_animations());
+                *last_phase = next_phase;
+                self.busy_frame(label, footer, started, next_phase)?;
+            }
             _ => {}
         }
         Ok(false)
@@ -9398,13 +10208,31 @@ impl Screen {
             .iter()
             .position(|&item| item == current)
             .unwrap_or_default();
+        let mut scroll = 0usize;
         let mut click = PanelClick::default();
+        let label_col = theme::Theme::ALL
+            .iter()
+            .map(|item| UnicodeWidthStr::width(item.label()))
+            .max()
+            .unwrap_or(18)
+            .max(18);
         loop {
+            let visible_cap = self.panel_visible_cap()?.max(1);
+            scroll = scroll
+                .min(selected)
+                .max(selected.saturating_add(1).saturating_sub(visible_cap))
+                .min(theme::Theme::ALL.len().saturating_sub(visible_cap));
+            let active_chip_bg = theme::raw_palette().chip_bg;
             let rows: Vec<_> = theme::Theme::ALL
                 .iter()
                 .enumerate()
                 .map(|(index, &item)| {
                     let on = index == selected;
+                    let row_plain = if on {
+                        Style::plain().with_bg(render::CHIP_BG)
+                    } else {
+                        Style::plain()
+                    };
                     let mut line = if on {
                         Line::of(" › ", Style::brand().with_bg(render::CHIP_BG).bold())
                     } else {
@@ -9419,19 +10247,33 @@ impl Screen {
                             Style::dim()
                         },
                     );
-                    let mut label_style = item.preview(Style::brand().bold());
-                    if on {
-                        label_style = label_style.with_bg(render::CHIP_BG);
-                    }
-                    line.push(item.label(), label_style);
-                    line.push(
-                        "  ",
-                        if on {
-                            Style::plain().with_bg(render::CHIP_BG)
-                        } else {
-                            Style::plain()
-                        },
-                    );
+                    let p = item.palette();
+                    let label = item.label();
+                    let label_style = Style {
+                        fg: Some(p.focus),
+                        bg: on.then_some(active_chip_bg),
+                        bold: true,
+                        literal_colors: true,
+                        ..Style::plain()
+                    };
+                    line.push(label, label_style);
+                    let pad = label_col
+                        .saturating_sub(UnicodeWidthStr::width(label))
+                        .saturating_add(2);
+                    line.push(" ".repeat(pad), row_plain);
+                    let swatch = |fg, bg| Style {
+                        fg: Some(fg),
+                        bg,
+                        literal_colors: true,
+                        ..Style::plain()
+                    };
+                    line.push(" Aa ", swatch(p.fg, Some(p.bg)));
+                    line.push(" ", row_plain);
+                    line.push("██", swatch(p.focus, on.then_some(active_chip_bg)));
+                    line.push("██", swatch(p.warn, on.then_some(active_chip_bg)));
+                    line.push("██", swatch(p.add, on.then_some(active_chip_bg)));
+                    line.push("██", swatch(p.del, on.then_some(active_chip_bg)));
+                    line.push(" ", row_plain);
                     line.push(
                         " code ",
                         item.preview(Style::fg(render::CODEFG).with_bg(render::CODE)),
@@ -9446,9 +10288,10 @@ impl Screen {
                     "↑↓ Select · Enter Apply · Esc Back"
                 ),
                 &rows,
-                selected.saturating_sub(1),
+                scroll,
                 None,
             )?;
+            scroll = panel.scroll;
             match self.read_panel_event(&panel)? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let key = normalize_key(key);
@@ -9731,8 +10574,8 @@ impl Screen {
             return Ok(ReviewOutcome::DeclineStep);
         }
         // Drain stale buffered events without discarding an Esc/Ctrl+C stop request!
-        while event::poll(Duration::ZERO)? {
-            let ev = event::read()?;
+        while poll_terminal_event(Duration::ZERO)? {
+            let ev = read_terminal_event()?;
             if in_turn && let Event::Key(key) = ev {
                 if key.kind == KeyEventKind::Release {
                     if key.code == KeyCode::Esc {
@@ -10582,6 +11425,7 @@ impl Screen {
         let display = execute!(
             io::stdout(),
             DisableMouseCapture,
+            event::DisableFocusChange,
             DisableBracketedPaste,
             SetAttribute(Attribute::Reset),
             ResetColor,
@@ -10601,6 +11445,7 @@ fn restore_terminal() {
     let _ = execute!(
         io::stdout(),
         DisableMouseCapture,
+        event::DisableFocusChange,
         DisableBracketedPaste,
         SetAttribute(Attribute::Reset),
         ResetColor,
@@ -10628,6 +11473,7 @@ fn enter() -> io::Result<()> {
         io::stdout(),
         EnterAlternateScreen,
         Hide,
+        event::EnableFocusChange,
         EnableBracketedPaste,
         EnableMouseCapture
     )
@@ -10671,9 +11517,357 @@ fn is_paste_key(event: &Event) -> bool {
     is_paste_key_event(*key)
 }
 
+#[cfg(windows)]
+thread_local! {
+    static PENDING_EVENTS: std::cell::RefCell<std::collections::VecDeque<Event>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+fn poll_terminal_event(timeout: Duration) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        wt_paste::note_paste_chord();
+        if PENDING_EVENTS.with_borrow(|q| !q.is_empty()) {
+            return Ok(true);
+        }
+    }
+    event::poll(timeout)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn paste_body_char(event: &Event) -> Option<char> {
+    let Event::Key(key) = event else {
+        return None;
+    };
+    if key.kind == KeyEventKind::Release {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char(ch)
+            if !ch.is_control()
+                && (key.modifiers == KeyModifiers::NONE
+                    || key.modifiers == KeyModifiers::SHIFT) =>
+        {
+            Some(ch)
+        }
+        KeyCode::Tab if key.modifiers == KeyModifiers::NONE => Some('\t'),
+        KeyCode::Enter if key.modifiers == KeyModifiers::NONE => Some('\n'),
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_clipboard_match(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' => out.push('\n'),
+            '\t' => out.push('\t'),
+            other if !other.is_control() => out.push(other),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Classifies a buffered burst of Win32 key events as a pasted string (`Some((text, expected_len))`)
+/// vs normal typing (`None`). On Windows, `crossterm` reads Win32 `INPUT_RECORD`s and never produces
+/// `Event::Paste`, so Windows Terminal / Conhost pastes arrive as raw key events — often split across
+/// multiple ConPTY chunks — where `\r`/`\n` becomes `KeyCode::Enter`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_windows_paste_burst(
+    burst: &[Event],
+    chord_recent: bool,
+    clipboard: impl FnOnce() -> Option<String>,
+) -> Option<(String, Option<usize>)> {
+    if burst.is_empty() {
+        return None;
+    }
+    let mut text = String::with_capacity(burst.len());
+    let mut has_enter = false;
+    let mut chars_after_enter = false;
+    for ev in burst {
+        let ch = paste_body_char(ev)?;
+        if has_enter {
+            chars_after_enter = true;
+        }
+        if ch == '\n' {
+            has_enter = true;
+        }
+        text.push(ch);
+    }
+    // 1. Multi-line buffered burst (e.g. `line1\rline2` or `\r\r`): always a paste.
+    if chars_after_enter {
+        return Some((text, None));
+    }
+    // 2. Active Ctrl+V / Shift+Insert paste chord with 2+ buffered chars: paste.
+    if chord_recent && burst.len() >= 2 {
+        let expected = clipboard()
+            .map(|c| normalize_clipboard_match(&c))
+            .filter(|c| c.starts_with(&text) && c.len() > text.len())
+            .map(|c| c.len());
+        return Some((text, expected));
+    }
+    // 3. Clipboard prefix/match check:
+    //    - First chunk of a large/multi-line Windows Terminal paste before its first `\r`
+    //      (e.g. "Create a highly realistic, " followed milliseconds later by 200+ lines).
+    //    - Standalone trailing Enter right after Ctrl+V, or burst ending in Enter matching
+    //      clipboard text containing a newline (catches `"line\r\n"` & right-click paste
+    //      without breaking normal Enter or ConPTY `send("hello\r")` tests).
+    let check_clipboard = burst.len() >= 3 || (has_enter && (burst.len() >= 2 || chord_recent));
+    if check_clipboard && let Some(raw_clip) = clipboard() {
+        let clip = normalize_clipboard_match(&raw_clip);
+        if !has_enter {
+            if !clip.is_empty()
+                && clip.starts_with(&text)
+                && (clip.len() > text.len() || clip.contains('\n') || clip.len() >= 32)
+            {
+                return Some((text, Some(clip.len())));
+            }
+        } else if clip.contains('\n') {
+            if burst.len() == 1 {
+                return Some((text, None));
+            }
+            let trimmed_clip = clip.trim_end_matches('\n');
+            let trimmed_text = text.trim_end_matches('\n');
+            if clip == text
+                || clip.starts_with(&text)
+                || (!trimmed_text.is_empty() && trimmed_clip == trimmed_text)
+            {
+                return Some((text, Some(clip.len())));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn is_non_esc_release(ev: &Event) -> bool {
+    matches!(
+        ev,
+        Event::Key(KeyEvent {
+            kind: KeyEventKind::Release,
+            code,
+            ..
+        }) if *code != KeyCode::Esc
+    )
+}
+
+#[cfg(windows)]
+fn read_terminal_event() -> io::Result<Event> {
+    if let Some(queued) = PENDING_EVENTS.with_borrow_mut(|q| q.pop_front()) {
+        wt_paste::track(&queued);
+        return Ok(queued);
+    }
+    wt_paste::note_paste_chord();
+    let first = event::read()?;
+    wt_paste::track(&first);
+    let chord_recent = wt_paste::paste_chord_recent(Duration::from_millis(140));
+
+    // Handle leaked raw VT bracketed-paste sequences (`ESC [ 2 0 0 ~ ... ESC [ 2 0 1 ~`).
+    if matches!(
+        first,
+        Event::Key(KeyEvent {
+            code: KeyCode::Esc,
+            modifiers: KeyModifiers::NONE,
+            kind,
+            ..
+        }) if kind != KeyEventKind::Release
+    ) && event::poll(Duration::ZERO)?
+    {
+        const START_SEQ: [char; 5] = ['[', '2', '0', '0', '~'];
+        let mut peeked = Vec::new();
+        let mut matched = 0usize;
+        while matched < START_SEQ.len() && event::poll(Duration::ZERO)? {
+            let ev = event::read()?;
+            wt_paste::track(&ev);
+            if is_non_esc_release(&ev) {
+                continue;
+            }
+            if paste_body_char(&ev) == Some(START_SEQ[matched]) {
+                matched += 1;
+                peeked.push(ev);
+            } else {
+                peeked.push(ev);
+                break;
+            }
+        }
+        if matched == START_SEQ.len() {
+            let mut body = String::new();
+            let mut trailing = Vec::new();
+            let mut esc_tail = String::new();
+            let mut in_esc = false;
+            while body.len() < super::draft::MESSAGE_LIMIT
+                && event::poll(Duration::from_millis(12))?
+            {
+                let ev = event::read()?;
+                wt_paste::track(&ev);
+                if is_non_esc_release(&ev) {
+                    continue;
+                }
+                if matches!(
+                    ev,
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Esc,
+                        modifiers: KeyModifiers::NONE,
+                        kind,
+                        ..
+                    }) if kind != KeyEventKind::Release
+                ) {
+                    in_esc = true;
+                    esc_tail.clear();
+                    continue;
+                }
+                if in_esc {
+                    if let Some(ch) = paste_body_char(&ev) {
+                        esc_tail.push(ch);
+                        if esc_tail == "[201~" {
+                            break;
+                        }
+                        if !"[201~".starts_with(&esc_tail) {
+                            body.push_str(&esc_tail);
+                            esc_tail.clear();
+                            in_esc = false;
+                        }
+                    } else {
+                        trailing.push(ev);
+                        break;
+                    }
+                } else if let Some(ch) = paste_body_char(&ev) {
+                    body.push(ch);
+                } else {
+                    trailing.push(ev);
+                    break;
+                }
+            }
+            if !trailing.is_empty() {
+                PENDING_EVENTS.with_borrow_mut(|q| q.extend(trailing));
+            }
+            return Ok(Event::Paste(body));
+        }
+        if !peeked.is_empty() {
+            PENDING_EVENTS.with_borrow_mut(|q| q.extend(peeked));
+        }
+        return Ok(first);
+    }
+
+    if paste_body_char(&first).is_none() {
+        return Ok(first);
+    }
+    let is_first_enter = matches!(
+        first,
+        Event::Key(KeyEvent {
+            code: KeyCode::Enter,
+            ..
+        })
+    );
+    if is_first_enter && !chord_recent && !event::poll(Duration::ZERO)? {
+        return Ok(first);
+    }
+
+    let mut burst = vec![first];
+    let mut trailing = Vec::new();
+    while burst.len() < 131_072 && event::poll(Duration::ZERO)? {
+        let ev = event::read()?;
+        wt_paste::track(&ev);
+        if is_non_esc_release(&ev) {
+            continue;
+        }
+        if paste_body_char(&ev).is_some() {
+            burst.push(ev);
+        } else {
+            trailing.push(ev);
+            break;
+        }
+    }
+    // If 2+ printable keys arrived simultaneously (0 ms gap), allow a 4 ms settle window so the
+    // first ConPTY chunk finishes arriving before classification (zero latency on human typing).
+    if burst.len() >= 2 && trailing.is_empty() && event::poll(Duration::from_millis(4))? {
+        while burst.len() < 131_072 && event::poll(Duration::ZERO)? {
+            let ev = event::read()?;
+            wt_paste::track(&ev);
+            if is_non_esc_release(&ev) {
+                continue;
+            }
+            if paste_body_char(&ev).is_some() {
+                burst.push(ev);
+            } else {
+                trailing.push(ev);
+                break;
+            }
+        }
+    }
+
+    let chord_window = if burst.len() >= 2 {
+        Duration::from_millis(280)
+    } else {
+        Duration::from_millis(120)
+    };
+    let chord_now = chord_recent || wt_paste::paste_chord_recent(chord_window);
+    if let Some((mut pasted, expected_len)) =
+        classify_windows_paste_burst(&burst, chord_now, || selection::paste().ok().flatten())
+    {
+        // Stitch continuation chunks of large multi-line Windows Terminal pastes into one event.
+        let stitch_deadline = Instant::now() + Duration::from_millis(1500);
+        while trailing.is_empty()
+            && pasted.len() < super::draft::MESSAGE_LIMIT
+            && Instant::now() < stitch_deadline
+        {
+            let wait = if expected_len.is_some_and(|n| pasted.len() < n) {
+                Duration::from_millis(25)
+            } else {
+                Duration::from_millis(10)
+            };
+            if !event::poll(wait)? {
+                break;
+            }
+            while pasted.len() < super::draft::MESSAGE_LIMIT && event::poll(Duration::ZERO)? {
+                let ev = event::read()?;
+                wt_paste::track(&ev);
+                if is_non_esc_release(&ev) {
+                    continue;
+                }
+                if let Some(ch) = paste_body_char(&ev) {
+                    pasted.push(ch);
+                } else {
+                    trailing.push(ev);
+                    break;
+                }
+            }
+        }
+        if !trailing.is_empty() {
+            PENDING_EVENTS.with_borrow_mut(|q| q.extend(trailing));
+        }
+        return Ok(Event::Paste(pasted));
+    }
+
+    let mut iter = burst.into_iter();
+    let head = iter.next().expect("non-empty burst");
+    PENDING_EVENTS.with_borrow_mut(|q| {
+        q.extend(iter);
+        q.extend(trailing);
+    });
+    Ok(head)
+}
+
+#[cfg(not(windows))]
+fn read_terminal_event() -> io::Result<Event> {
+    event::read()
+}
+
+#[cfg(windows)]
+mod wt_paste;
+
 fn read_ui_event() -> io::Result<Event> {
     loop {
-        let event = event::read()?;
+        let event = read_terminal_event()?;
         if !ignored_event(&event) {
             return Ok(event);
         }
@@ -10757,6 +11951,26 @@ fn apply_style(out: &mut impl Write, style: Style, current: &mut Style) -> io::R
             })
         )?;
     }
+    if style.italic != current.italic {
+        queue!(
+            out,
+            SetAttribute(if style.italic {
+                Attribute::Italic
+            } else {
+                Attribute::NoItalic
+            })
+        )?;
+    }
+    if style.crossed != current.crossed {
+        queue!(
+            out,
+            SetAttribute(if style.crossed {
+                Attribute::CrossedOut
+            } else {
+                Attribute::NotCrossedOut
+            })
+        )?;
+    }
     if style.fg != current.fg {
         queue!(out, SetForegroundColor(style.fg.unwrap_or(Color::Reset)))?;
     }
@@ -10811,10 +12025,93 @@ fn wanted_questions_height(q: &super::questions::Questions, terminal_height: u16
     (body as u16 + 2).clamp(7, 15)
 }
 
+fn live_reasoning_preview(
+    reasoning: &str,
+    width: usize,
+    open: bool,
+) -> Vec<(Line, Option<input::HitTarget>)> {
+    let trimmed = reasoning.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let total_raw_lines = trimmed
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+        .max(1);
+    let mut header = Line::of("  ", Style::plain());
+    header.push(if open { "⌄ " } else { "› " }, Style::brand());
+    header.push(tr!("Рассуждения", "Reasoning"), Style::dim().bold());
+    if !open {
+        let unit = if !crate::language::english() {
+            if total_raw_lines % 10 == 1 && total_raw_lines % 100 != 11 {
+                "строка"
+            } else if (2..=4).contains(&(total_raw_lines % 10))
+                && !(12..=14).contains(&(total_raw_lines % 100))
+            {
+                "строки"
+            } else {
+                "строк"
+            }
+        } else if total_raw_lines == 1 {
+            "line"
+        } else {
+            "lines"
+        };
+        header.push(format!("  ·  {total_raw_lines} {unit}"), Style::dim());
+    }
+    header.push("  ·  Alt+R", Style::dim());
+    let mut out = vec![(
+        header.truncate(width),
+        Some(input::HitTarget::LiveReasoningToggle),
+    )];
+    if !open {
+        return out;
+    }
+    // Keep wrapping O(1) by slicing the trailing 2 KiB on a valid UTF-8 boundary.
+    let mut tail_start = trimmed.len().saturating_sub(2048);
+    while tail_start > 0 && !trimmed.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let mut clipped = tail_start > 0;
+    let slice = if tail_start > 0 {
+        trimmed[tail_start..]
+            .find('\n')
+            .map_or(&trimmed[tail_start..], |i| &trimmed[tail_start + i + 1..])
+    } else {
+        trimmed
+    };
+    let wrap_w = width.saturating_sub(6).max(12);
+    let mut wrapped: Vec<Line> = Vec::new();
+    for raw in slice.lines() {
+        let line = raw.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        wrapped.extend(render::wrap(&Line::of(line, Style::dim()), wrap_w));
+    }
+    const MAX_LIVE_LINES: usize = 5;
+    if wrapped.len() > MAX_LIVE_LINES {
+        clipped = true;
+        let drop = wrapped.len() - MAX_LIVE_LINES;
+        wrapped.drain(..drop);
+    }
+    if clipped {
+        out.push((Line::of("    │ …", Style::dim()).truncate(width), None));
+    }
+    for line in wrapped {
+        let mut prefixed = Line::of("    │ ", Style::dim());
+        prefixed.extend(line);
+        out.push((prefixed.truncate(width), None));
+    }
+    out
+}
+
 fn history_hit_id(target: &input::HitTarget) -> u64 {
     match target {
         input::HitTarget::DetailsToggle(k) => 0x10_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
         input::HitTarget::ReasoningToggle(k) => 0x20_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
+        input::HitTarget::LiveReasoningToggle => 0x25_0000_0000,
         input::HitTarget::ToolsToggle(k) => 0x30_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
         input::HitTarget::ToolItemToggle(k) => 0x40_0000_0000 ^ (k.turn.wrapping_shl(16)) ^ k.op,
         input::HitTarget::ScrollLatest => 0x50_0000_0000,
@@ -11089,8 +12386,12 @@ mod tests {
             history_focus: None,
             last_details_key: None,
             last_summary_key: None,
+            live_reasoning_open: true,
+            live_reasoning_active: false,
             queued: None,
+            queued_timing: QueueTiming::AfterTurn,
             submit_queued: false,
+            deferred: None,
             submitted: Vec::new(),
             nav: None,
             selected: 0,
@@ -11129,6 +12430,7 @@ mod tests {
             picker: picker::Picker::default(),
             pending_questions: None,
             overview_wanted: true,
+            overview_mcp_open: false,
             overview: overview::OverviewData::default(),
             workspace_fold: overview::WorkspaceFold::Auto,
             chat_tasks_expanded: None,
@@ -11141,16 +12443,40 @@ mod tests {
             frame_out: Vec::new(),
             last_model: String::new(),
             last_streaming: false,
+            last_start_screen: false,
+            start_hero_y: None,
+            start_info: start::StartInfo::default(),
+            available_update: None,
+            update_rx: None,
+            git_branch_cache: None,
+            active_tool: None,
+            stream_tool: None,
+            task_epoch: Instant::now(),
+            task_tick: 0,
+            task_rows: Vec::new(),
+            activity_row: None,
             header_rect: None,
+            logo_rect: None,
+            logo_clock: Instant::now(),
+            logo_phase: 0,
+            logo_was_active: false,
             permission_mode: crate::native::permissions::Mode::Ask,
             default_permission_mode: crate::native::permissions::Mode::Auto,
             default_permission_dirty: false,
             reply_metrics: Default::default(),
+            animations: Default::default(),
+            animations_forced_off: false,
             dialog_mode: crate::native::permissions::DialogMode::Agent,
             recovery: false,
             temporary: false,
             approval_card: false,
             tab_bar: Vec::new(),
+            resume_bg_poll: false,
+            tab_clock: Instant::now(),
+            tab_phase: 0,
+            tab_marquee: false,
+            tab_marquee_epoch: Instant::now(),
+            tab_marquee_tick: 0,
             tab_bar_has_closed: false,
             tab_bar_scroll: 0,
             tab_bar_last_active: 0,
@@ -11160,6 +12486,38 @@ mod tests {
             panel_hover: None,
             headless: None,
         }
+    }
+
+    #[test]
+    fn deferred_command_is_separate_from_message() {
+        let mut screen = test_screen();
+        screen.queued = Some(Draft::from_text("confirmed"));
+        screen.defer_command("/plugins".into());
+        assert_eq!(screen.deferred.as_deref(), Some("/plugins"));
+        assert_eq!(screen.queued.as_ref().unwrap().plain(), "confirmed");
+        assert!(!screen.submit_queued);
+        // Repeated clicks/calls must never dump slash commands into the composer draft.
+        screen.defer_command("/plugins".into());
+        screen.defer_command("/browser".into());
+        assert_eq!(screen.deferred.as_deref(), Some("/browser"));
+        assert!(screen.draft.is_empty());
+    }
+
+    #[test]
+    fn after_step_queue_timing_preserves_across_tabs_and_resets_on_retract() {
+        let mut screen = test_screen();
+        assert!(!screen.has_after_step_queued());
+        screen.queued = Some(Draft::from_text("stop editing"));
+        screen.queued_timing = QueueTiming::AfterStep;
+        assert!(screen.has_after_step_queued());
+        let saved = screen.take_tab_ui();
+        assert!(!screen.has_after_step_queued());
+        screen.load_tab_ui(saved);
+        assert!(screen.has_after_step_queued());
+        assert!(screen.return_queued_to_draft());
+        assert!(!screen.has_after_step_queued());
+        assert_eq!(screen.queued_timing, QueueTiming::AfterTurn);
+        assert_eq!(screen.draft.plain(), "stop editing");
     }
 
     #[test]
@@ -11863,5 +13221,103 @@ mod tests {
             KeyCode::Char('v'),
             KeyModifiers::CONTROL | KeyModifiers::ALT
         )));
+    }
+
+    #[test]
+    fn windows_paste_burst_coalescer_prevents_auto_submit_and_preserves_normal_enter() {
+        let key_char = |c: char| Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        let key_enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        // 1. Multi-line buffered burst (line1\rline2) -> always coalesced into Event::Paste
+        let multi = vec![
+            key_char('a'),
+            key_char('b'),
+            key_enter(),
+            key_char('c'),
+            key_char('d'),
+        ];
+        assert_eq!(
+            classify_windows_paste_burst(&multi, false, || None),
+            Some(("ab\ncd".into(), None))
+        );
+
+        // 2. Single-line burst ending in Enter with recent Ctrl+V chord -> coalesced, never submits
+        let single_ctrl_v = vec![key_char('h'), key_char('i'), key_enter()];
+        assert_eq!(
+            classify_windows_paste_burst(&single_ctrl_v, true, || None),
+            Some(("hi\n".into(), None))
+        );
+
+        // 3. Single-line burst ending in Enter matching clipboard (e.g. right-click paste) -> coalesced
+        assert_eq!(
+            classify_windows_paste_burst(&single_ctrl_v, false, || Some("hi\r\n".into())),
+            Some(("hi\n".into(), Some(3)))
+        );
+
+        // 4. First chunk of a large multi-line Windows Terminal paste before its first `\r`
+        let chunk1: Vec<Event> = "Create a highly realistic, "
+            .chars()
+            .map(key_char)
+            .collect();
+        let full_clip = "Create a highly realistic, interactive 3D plush\r\nsecond line\r\nthird";
+        assert_eq!(
+            classify_windows_paste_burst(&chunk1, false, || Some(full_clip.into())),
+            Some((
+                "Create a highly realistic, ".into(),
+                Some(normalize_clipboard_match(full_clip).len())
+            ))
+        );
+
+        // 5. ConPTY-style `send("hi\r")` without Ctrl+V chord and without matching clipboard -> NOT paste
+        assert_eq!(
+            classify_windows_paste_burst(&single_ctrl_v, false, || Some("unrelated".into())),
+            None
+        );
+
+        // 6. Standalone Enter immediately after Ctrl+V when clipboard has NO newline -> submits normally
+        let lone_enter = vec![key_enter()];
+        assert_eq!(
+            classify_windows_paste_burst(&lone_enter, true, || Some("plain text".into())),
+            None
+        );
+        // 7. Standalone Enter immediately after Ctrl+V when clipboard HAS newline -> coalesced as paste
+        assert_eq!(
+            classify_windows_paste_burst(&lone_enter, true, || Some("line\r\n".into())),
+            Some(("\n".into(), None))
+        );
+    }
+
+    #[test]
+    fn paste_prompt_trims_single_line_trailing_newline_and_keeps_multiline() {
+        let mut screen = test_screen();
+        screen.paste_prompt("single line prompt\r\n");
+        assert_eq!(screen.draft.plain(), "single line prompt");
+
+        screen.draft.clear();
+        screen.paste_prompt("line 1\r\nline 2\r\n");
+        assert_eq!(screen.draft.plain(), "line 1\nline 2\n");
+    }
+
+    #[test]
+    fn live_reasoning_preview_omits_non_reasoning_and_caps_active_reasoning() {
+        // Non-reasoning model (ChatGPT / Gemini without thoughts) -> empty preview
+        assert!(live_reasoning_preview("", 80, true).is_empty());
+        assert!(live_reasoning_preview("   \n  ", 80, true).is_empty());
+
+        // Active reasoning -> header + capped 5-line tail when open, 1-line header when collapsed
+        let text = "line1\nline2\nline3\nline4\nline5\nline6\nline7";
+        let open_rows = live_reasoning_preview(text, 80, true);
+        assert_eq!(open_rows[0].1, Some(input::HitTarget::LiveReasoningToggle));
+        let rendered: Vec<String> = open_rows.iter().map(|(l, _)| l.plain_text()).collect();
+        assert!(rendered.iter().any(|l| l.contains("line7")));
+        assert!(!rendered.iter().any(|l| l.contains("line1")));
+        assert!(rendered.iter().any(|l| l.contains("…")));
+
+        let closed_rows = live_reasoning_preview(text, 80, false);
+        assert_eq!(closed_rows.len(), 1);
+        assert_eq!(
+            closed_rows[0].1,
+            Some(input::HitTarget::LiveReasoningToggle)
+        );
     }
 }

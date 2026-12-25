@@ -23,6 +23,8 @@ pub(in crate::native) struct CommandDone {
     pub code: Option<i32>,
     pub ms: u64,
     pub cancelled: bool,
+    pub timed_out: bool,
+    pub output_limited: bool,
 }
 
 /// Live or completed scrubbed command output tracked per `OpKey`.
@@ -61,6 +63,8 @@ impl CommandStream {
                 code,
                 ms,
                 cancelled,
+                timed_out,
+                output_limited,
             } => {
                 self.flush_partial(false);
                 self.flush_partial(true);
@@ -68,6 +72,8 @@ impl CommandStream {
                     code,
                     ms,
                     cancelled,
+                    timed_out,
+                    output_limited,
                 });
             }
         }
@@ -153,6 +159,16 @@ impl CommandStream {
                 trf!(
                     "Остановлено пользователем   ·   {dur}",
                     "Stopped by user   ·   {dur}"
+                ),
+                false,
+            ))
+        } else if done.timed_out {
+            Some((trf!("Таймаут   ·   {dur}", "Timed out   ·   {dur}"), false))
+        } else if done.output_limited {
+            Some((
+                trf!(
+                    "Лимит вывода 16 МиБ   ·   {dur}",
+                    "16 MiB output limit   ·   {dur}"
                 ),
                 false,
             ))
@@ -484,11 +500,16 @@ pub(in crate::native) fn render_history_with_metrics(
                 duration_secs = Some(receipt.duration);
                 group_receipt = Some((idx, receipt));
             }
-            // ONLY explicit provider user summary (`public_summary`), NEVER raw_reasoning!
-            if let Some(pub_sum) = m.public_summary.as_deref()
-                && !pub_sum.trim().is_empty()
+            // Prefer explicit provider summary (`public_summary`), falling back to provider-emitted
+            // reasoning/thinking (`reasoning`: DeepSeek, Anthropic, OpenRouter, Gemini thinking).
+            // Models that emit neither (standard ChatGPT, non-thinking Gemini) leave this empty.
+            if let Some(reason_text) = m
+                .public_summary
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| m.reasoning.as_deref().filter(|s| !s.trim().is_empty()))
             {
-                summaries.push(pub_sum.trim().to_owned());
+                summaries.push(reason_text.trim().to_owned());
             }
             if m.content.starts_with("Tool result") {
                 let body = m
@@ -497,14 +518,30 @@ pub(in crate::native) fn render_history_with_metrics(
                     .and_then(|rest| rest.split_once('\n').map(|(_, body)| body))
                     .unwrap_or(&m.content)
                     .trim_start()
+                    .trim_end_matches(crate::native::actions::RETRY_HINT)
                     .to_owned();
-                let failed = body.contains("Exit code") && !body.contains("Exit code 0")
-                    || body.contains("Код выхода") && !body.contains("Код выхода 0")
-                    || body.starts_with("Error:")
-                    || body.starts_with("Ошибка");
+                let project_error = m.content.starts_with("Tool result (project error)\n");
+                let failed = m.tool_failed.unwrap_or_else(|| {
+                    project_error
+                        || body.starts_with("Exit code ") && !body.starts_with("Exit code 0")
+                        || body.starts_with("Код выхода ") && !body.starts_with("Код выхода 0")
+                        || body.starts_with("Error:")
+                        || body.starts_with("Ошибка")
+                });
                 if let Some(last_tool) = tools.last_mut()
                     && last_tool.output.is_empty()
                 {
+                    if project_error
+                        && tools.len() >= 2
+                        && tools[tools.len() - 2].failed
+                        && tools[tools.len() - 2].output == body
+                        && tools[tools.len() - 2].name == tools.last().unwrap().name
+                    {
+                        tools.pop();
+                        idx += 1;
+                        continue;
+                    }
+                    let last_tool = tools.last_mut().unwrap();
                     last_tool.output = body;
                     last_tool.failed = failed;
                 } else {
@@ -527,7 +564,7 @@ pub(in crate::native) fn render_history_with_metrics(
                     op_counter += 1;
                     let raw_name = action["action"].as_str().unwrap_or("action");
                     let is_command = matches!(raw_name, "shell" | "run" | "run_task");
-                    let target = ["command", "path", "query", "task", "text"]
+                    let target = ["command", "path", "query", "task", "operation", "text"]
                         .iter()
                         .find_map(|k| action[*k].as_str())
                         .or_else(|| {
@@ -584,9 +621,9 @@ pub(in crate::native) fn render_history_with_metrics(
                 tr!("Подробности", "Details"),
                 apply_bg(Style::brand().bold(), bg),
             );
-            let any_running = tools
-                .iter()
-                .any(|t| commands.get(&t.key).is_some_and(CommandStream::is_running));
+            let any_running = tools.iter().any(|t| {
+                t.is_command && commands.get(&t.key).is_some_and(CommandStream::is_running)
+            });
             let mut meta = Vec::new();
             if any_running {
                 meta.push(tr!("выполняется", "running").to_owned());
@@ -609,6 +646,8 @@ pub(in crate::native) fn render_history_with_metrics(
                     "actions"
                 };
                 meta.push(format!("{n} {unit}"));
+            } else if has_summary {
+                meta.push(tr!("рассуждения", "reasoning").to_owned());
             }
             if !meta.is_empty() {
                 head.push(
@@ -642,6 +681,25 @@ pub(in crate::native) fn render_history_with_metrics(
                     let r_open = details.reasoning_open(turn_key);
                     let r_target = HitTarget::ReasoningToggle(turn_key);
                     let r_bg = (focused == Some(&r_target)).then_some(render::CHIP_BG);
+                    let total_raw_lines: usize = summaries
+                        .iter()
+                        .map(|b| b.lines().filter(|l| !l.trim().is_empty()).count().max(1))
+                        .sum();
+                    let line_unit = if !crate::language::english() {
+                        if total_raw_lines % 10 == 1 && total_raw_lines % 100 != 11 {
+                            "строка"
+                        } else if (2..=4).contains(&(total_raw_lines % 10))
+                            && !(12..=14).contains(&(total_raw_lines % 100))
+                        {
+                            "строки"
+                        } else {
+                            "строк"
+                        }
+                    } else if total_raw_lines == 1 {
+                        "line"
+                    } else {
+                        "lines"
+                    };
                     let mut r_head = Line::of("  ", Style::plain());
                     r_head.push(
                         if r_open { "⌄ " } else { "› " },
@@ -651,6 +709,10 @@ pub(in crate::native) fn render_history_with_metrics(
                         tr!("Рассуждения", "Reasoning"),
                         apply_bg(Style::brand().bold(), r_bg),
                     );
+                    r_head.push(
+                        format!("  ·  {total_raw_lines} {line_unit}"),
+                        apply_bg(Style::dim(), r_bg),
+                    );
                     rows.push(HistoryRow {
                         line: r_head,
                         action: Some(r_target),
@@ -659,23 +721,60 @@ pub(in crate::native) fn render_history_with_metrics(
                     });
                     offset += 1;
                     if r_open {
-                        for block in &summaries {
-                            for raw in block.lines() {
-                                for line in render::wrap(
-                                    &Line::of(raw, Style::dim()),
-                                    width.saturating_sub(6),
-                                ) {
-                                    let mut prefixed = Line::of("    │ ", Style::dim());
-                                    prefixed.extend(line);
+                        const MAX_RENDERED_REASONING_LINES: usize = 240;
+                        let mut rendered_lines = 0usize;
+                        let mut clipped_lines = 0usize;
+                        for (bi, block) in summaries.iter().enumerate() {
+                            if bi > 0 {
+                                if rendered_lines < MAX_RENDERED_REASONING_LINES {
                                     rows.push(HistoryRow {
-                                        line: prefixed,
+                                        line: Line::of("    ┄", Style::dim()),
                                         action: None,
                                         message_id: group_start_msg,
                                         line_offset: offset,
                                     });
                                     offset += 1;
+                                    rendered_lines += 1;
+                                } else {
+                                    clipped_lines += 1;
                                 }
                             }
+                            for raw in block.lines() {
+                                for line in render::wrap(
+                                    &Line::of(raw, Style::dim()),
+                                    width.saturating_sub(6),
+                                ) {
+                                    if rendered_lines < MAX_RENDERED_REASONING_LINES {
+                                        let mut prefixed = Line::of("    │ ", Style::dim());
+                                        prefixed.extend(line);
+                                        rows.push(HistoryRow {
+                                            line: prefixed,
+                                            action: None,
+                                            message_id: group_start_msg,
+                                            line_offset: offset,
+                                        });
+                                        offset += 1;
+                                        rendered_lines += 1;
+                                    } else {
+                                        clipped_lines += 1;
+                                    }
+                                }
+                            }
+                        }
+                        if clipped_lines > 0 {
+                            rows.push(HistoryRow {
+                                line: Line::of(
+                                    trf!(
+                                        "    │ … ещё {clipped_lines} строк",
+                                        "    │ … {clipped_lines} more lines"
+                                    ),
+                                    Style::dim(),
+                                ),
+                                action: None,
+                                message_id: group_start_msg,
+                                line_offset: offset,
+                            });
+                            offset += 1;
                         }
                     }
                 }
@@ -702,7 +801,7 @@ pub(in crate::native) fn render_history_with_metrics(
                     offset += 1;
                     if t_open {
                         for tool in &tools {
-                            let stream = commands.get(&tool.key);
+                            let stream = commands.get(&tool.key).filter(|_| tool.is_command);
                             let is_failed =
                                 tool.failed || stream.is_some_and(CommandStream::failed);
                             let item_open = details.tool_open(tool.key);
@@ -966,12 +1065,13 @@ pub(in crate::native) fn render_history_with_metrics(
 
             // Failed command/tool error summary stays visible even when collapsed!
             if !open {
-                for tool in tools
-                    .iter()
-                    .filter(|t| t.failed || commands.get(&t.key).is_some_and(CommandStream::failed))
-                {
-                    let stream = commands.get(&tool.key);
+                for tool in tools.iter().filter(|t| {
+                    t.failed
+                        || t.is_command && commands.get(&t.key).is_some_and(CommandStream::failed)
+                }) {
+                    let stream = commands.get(&tool.key).filter(|_| tool.is_command);
                     let first_err = stream
+                        .filter(|s| s.failed())
                         .and_then(|s| {
                             s.lines
                                 .iter()
@@ -992,7 +1092,7 @@ pub(in crate::native) fn render_history_with_metrics(
                         .map(|s| s.command.as_str())
                         .filter(|s| !s.is_empty())
                         .unwrap_or(tool.target.as_str());
-                    if !shown_target.is_empty() {
+                    if !tool.is_command && !shown_target.is_empty() {
                         err_line.push(shown_target, Style::fg(render::WARN));
                         err_line.push(" · ", Style::dim());
                     }
@@ -1251,6 +1351,9 @@ fn tool_label(raw: &str) -> &'static str {
         "shell" | "run" | "run_task" => tr!("Команда", "Command"),
         "search" | "glob" | "list" | "stat" => tr!("Поиск", "Search"),
         "web_search" | "web_fetch" => tr!("Веб", "Web"),
+        "computer_list" => tr!("Список окон", "List windows"),
+        "computer_observe" => tr!("Наблюдение за окном", "Observe window"),
+        "computer_input" => tr!("Управление компьютером", "Computer Use"),
         "ask_user" => tr!("Вопросы", "Questions"),
         _ => tr!("Действие", "Action"),
     }
@@ -1278,8 +1381,12 @@ mod tests {
     }
 
     #[test]
-    fn tui12_12_renders_only_public_summary_and_keeps_errors_visible() {
-        let history = vec![
+    fn tui12_12_renders_reasoning_when_present_and_hides_when_absent() {
+        let cmds = HashMap::new();
+        let mut d = Details::default();
+
+        // 1. Model without reasoning (e.g. non-reasoning ChatGPT / Gemini) -> no Details/Reasoning
+        let no_reasoning = vec![
             Message {
                 role: "user".into(),
                 content: "check".into(),
@@ -1288,8 +1395,7 @@ mod tests {
             Message {
                 role: "assistant".into(),
                 content: "final answer".into(),
-                // Internal raw reasoning must NEVER appear as public summary
-                reasoning: Some("SECRET_INTERNAL_COT".into()),
+                reasoning: None,
                 public_summary: None,
                 ..Default::default()
             },
@@ -1299,9 +1405,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let mut d = Details::default();
-        let cmds = HashMap::new();
-        let (rows, last_det, last_sum) = render_history(&history, 60, 1, &d, &cmds, None);
+        let (rows, last_det, last_sum) = render_history(&no_reasoning, 60, 1, &d, &cmds, None);
         assert!(last_det.is_none());
         assert!(last_sum.is_none());
         let joined: String = rows
@@ -1309,14 +1413,33 @@ mod tests {
             .map(|r| r.line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!joined.contains("SECRET_INTERNAL_COT"));
         assert!(joined.contains("Disk full"));
         assert!(joined.contains("final answer"));
+        assert!(!joined.contains("Рассуждения") && !joined.contains("Reasoning"));
 
-        // With an explicit public summary, Alt+R (toggle_reasoning) reveals it
-        let mut with_summary = history;
-        with_summary[1].public_summary = Some("Checked the parser limits.".into());
-        let (collapsed, last_det, last_sum) = render_history(&with_summary, 60, 1, &d, &cmds, None);
+        // 2. Provider reasoning (DeepSeek / Anthropic / OpenRouter) -> collapsed by default,
+        //    revealed via Alt+R (toggle_reasoning), keeping errors visible
+        let with_reasoning = vec![
+            Message {
+                role: "user".into(),
+                content: "check".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: "final answer".into(),
+                reasoning: Some("Inspecting parser limits step by step.".into()),
+                public_summary: None,
+                ..Default::default()
+            },
+            Message {
+                role: "error".into(),
+                content: "Disk full".into(),
+                ..Default::default()
+            },
+        ];
+        let (collapsed, last_det, last_sum) =
+            render_history(&with_reasoning, 60, 1, &d, &cmds, None);
         let key = last_det.unwrap();
         assert_eq!(last_sum, Some(key));
         let text_collapsed: String = collapsed
@@ -1324,17 +1447,29 @@ mod tests {
             .map(|r| r.line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(!text_collapsed.contains("Checked the parser limits."));
+        assert!(!text_collapsed.contains("Inspecting parser limits step by step."));
+        assert!(text_collapsed.contains("Disk full"));
 
         d.toggle_reasoning(key);
-        let (expanded, _, _) = render_history(&with_summary, 60, 1, &d, &cmds, None);
+        let (expanded, _, _) = render_history(&with_reasoning, 60, 1, &d, &cmds, None);
         let text_expanded: String = expanded
             .iter()
             .map(|r| r.line.plain_text())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text_expanded.contains("Checked the parser limits."));
-        assert!(!text_expanded.contains("SECRET_INTERNAL_COT"));
+        assert!(text_expanded.contains("Inspecting parser limits step by step."));
+
+        // 3. When explicit public_summary is also present, prefer public_summary over raw reasoning
+        let mut with_summary = with_reasoning;
+        with_summary[1].public_summary = Some("Checked the parser limits.".into());
+        let (expanded_summary, _, _) = render_history(&with_summary, 60, 1, &d, &cmds, None);
+        let text_summary: String = expanded_summary
+            .iter()
+            .map(|r| r.line.plain_text())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text_summary.contains("Checked the parser limits."));
+        assert!(!text_summary.contains("Inspecting parser limits step by step."));
     }
 
     #[test]
@@ -1366,6 +1501,8 @@ mod tests {
             code: Some(7),
             ms: 1400,
             cancelled: false,
+            timed_out: false,
+            output_limited: false,
         });
         let mut cmds = HashMap::new();
         cmds.insert(key, stream);
@@ -1382,6 +1519,22 @@ mod tests {
         assert!(text.contains("Compiling app"));
         assert!(text.contains("error: broken"));
         assert!(text.contains("7"));
+
+        let mut timed_out_stream = CommandStream::started("slow command".into());
+        timed_out_stream.apply(CommandEvent::Done {
+            code: None,
+            ms: 120_000,
+            cancelled: false,
+            timed_out: true,
+            output_limited: false,
+        });
+        let (status, ok) = timed_out_stream.status_line().unwrap();
+        assert!(!ok);
+        assert!(
+            status.contains("Таймаут") || status.contains("Timed out"),
+            "{status}"
+        );
+        assert!(status.contains("120.0"), "{status}");
 
         // Clicking the command hides ONLY its output; parent & tools remain open
         details.toggle_tool(key);

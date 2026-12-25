@@ -89,3 +89,27 @@ arguments = { key = "sign_in" }
 Available widgets are `text`, `list`, `table`, `plan`, `last_check`, `progress` and `button`. A button can also open a supported built-in command such as `/tasks`. `/panels translations/verify` opens the example. `/theme` previews an installed appearance before applying it.
 
 Locale files have a `name` and a `[messages]` table keyed by the ID shown in `/theme`. Keep format placeholders and their order. Missing entries use English. Start with `karrycode --safe-ui` to recover the built-in layout and language.
+
+## OpenCode
+
+Open `/plugins` to install a server plugin, import a selected entry from the OpenCode `plugin` array, or manage a native `extension.toml` folder. `/extensions` still manages native packages. OpenCode server plugins require Node.js 24 and Windows AppContainer or Linux bubblewrap. A project grant takes precedence over a profile grant, including when disabled.
+
+```sh
+karrycode plugin add ./plugin.ts
+karrycode plugin add context-mode@2.2.22
+karrycode plugin list
+karrycode plugin check context-mode
+karrycode plugin disable context-mode
+karrycode plugin enable context-mode
+karrycode plugin update context-mode
+karrycode plugin rollback context-mode
+karrycode plugin remove context-mode
+```
+
+Run these in the project directory. Use `--global` for profile grants. Review the source, version, SHA-256 and access before approval. `--yes` confirms a reviewed installation in scripts. An update re-reads the source. Supply a new exact npm spec after the ID to change a pinned version. For a native package, Update reads the saved source directory, checks the package ID, shows a diff and runs the package tests before switching revisions. For older grants with no saved directory, choose a folder in the menu or use `karrycode plugin update ID PATH`. Updating a disabled package keeps it disabled. Removal revokes the grant. Downloaded revision files can remain in the profile. npm lifecycle scripts and binary links are disabled.
+
+The [server API](https://opencode.ai/docs/build/plugins/server) subset includes `Plugin.define`, `setup`, cleanup, `tool.transform` with `add`, execution hooks, prompt, context, generation, compaction and session events. A legacy factory may return a tool map and legacy server hooks. Standalone TypeScript must use syntax Node can strip. GUI and TUI plugins, full SDK clients, provider transforms and arbitrary OpenCode services are unsupported. Use a package directory for imports and dependencies.
+
+An approved plugin receives user text, tool arguments, results and hooks during interactive agent work. The CLI validates modified arguments against the tool definition and checks the resulting project root again before dispatch. The tool list and chat suggestions use the scoped installation metadata. Tool execution requires a live host with the approved revision. It can affect the model context. Each tab and plugin has private temporary storage, a separate process, no provider credentials from the host, no host project mount and no network capability. Approve plugin tool calls separately. File, shell and network permission requests outside this subset are denied. In particular, registration of `ctx_execute` does not grant host command access. Use `--safe` for recovery. A stopped or failed host is recreated on the next turn. No failed tool invocation is automatically replayed.
+
+For the original package regression, point `KARRY_TEST_CONTEXT_MODE` at an unmodified 2.2.22 folder and run `cargo test --locked context_mode_original_package -- --ignored`. The test uses synthetic prompts and checks registration, hook output, SQLite and an index/search round trip.

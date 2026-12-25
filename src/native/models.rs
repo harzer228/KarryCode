@@ -7,7 +7,7 @@ use super::{
     endpoint,
     permissions::DialogMode,
     probe_provider, provider_transport_error,
-    ui::{ModelAction, ModelEdit, Screen},
+    ui::{ModelAction, ModelEdit, ProviderAction, Screen},
     web,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -69,13 +69,31 @@ impl Connection {
     pub(super) fn authorize(&self, mut request: ureq::Request) -> ureq::Request {
         if self.protocol == Protocol::AnthropicMessages {
             request = request.set("anthropic-version", "2023-06-01");
-            if !self.key.is_empty() {
-                request = request.set("x-api-key", &self.key);
+            if !self.key.is_empty() && !super::provider_catalog::messages_bearer(&self.url) {
+                return request.set("x-api-key", &self.key);
             }
-        } else if !self.key.is_empty() {
+        }
+        if !self.key.is_empty() {
             request = request.set("Authorization", &format!("Bearer {}", self.key));
         }
         request
+    }
+
+    pub(super) fn authorize_chat(
+        &self,
+        request: ureq::Request,
+        session_id: Option<u128>,
+    ) -> Result<ureq::Request> {
+        let request = self.authorize(request);
+        if self.url != super::provider_catalog::COMMAND_CODE {
+            return Ok(request);
+        }
+        // Probes and standalone requests have no chat. Keep their IDs separate.
+        let id = match session_id {
+            Some(id) => id,
+            None => super::tabs::fresh_id()?,
+        };
+        Ok(request.set("CommandCode-Session-Id", &super::tabs::format_id(id)))
     }
 
     pub(super) fn host_is(&self, host: &str) -> bool {
@@ -434,7 +452,8 @@ pub(super) struct CatalogModel {
 }
 
 pub(super) fn catalog(connection: &Connection) -> Result<Vec<CatalogModel>> {
-    let mut url = url::Url::parse(&format!("{}/models", connection.url))?;
+    let base = super::provider_catalog::catalog_base(&connection.url);
+    let mut url = url::Url::parse(&format!("{base}/models"))?;
     if connection.host_is("api.melious.ai") {
         url.query_pairs_mut().append_pair("include_meta", "true");
     }
@@ -718,88 +737,165 @@ impl CatalogModel {
 }
 
 pub(super) fn provider_menu(screen: &mut Screen, state: &mut State) -> Result<bool> {
-    let mut options = vec![tr!("Добавить провайдера", "Add provider").into()];
-    options.extend(state.connections.iter().map(|connection| {
-        format!(
-            "{} · {}",
-            connection.display_name(&state.connections),
-            connection.url
-        )
-    }));
-    let Some(choice) = screen.choose(tr!("Провайдеры", "Providers"), &options)? else {
-        return Ok(false);
-    };
-    if choice == 0 {
-        if let Some(connection) = screen.edit_connection(state.next_connection_id()?, None)? {
-            state.connections.push(connection);
-            screen.notice(tr!(
-                "Провайдер сохранён. Добавь его модели в /model.",
-                "Provider saved. Add its models in /model."
-            ));
-            return Ok(true);
-        }
-        return Ok(false);
-    }
-    let index = choice - 1;
-    let connection = &state.connections[index];
-    let choices = [
-        tr!("Изменить подключение", "Edit connection").into(),
-        tr!("Удалить провайдера", "Delete provider").into(),
-    ];
-    match screen.choose(&connection.name, &choices)? {
-        Some(0) => {
-            if let Some(edited) = screen.edit_connection(connection.id, Some(connection))? {
-                if (
-                    connection.url.as_str(),
-                    connection.protocol,
-                    connection.key.as_str(),
-                ) != (edited.url.as_str(), edited.protocol, edited.key.as_str())
-                {
-                    state.settings.provider_limits.remove(&connection.id);
+    let mut dirty = false;
+    let mut selected = 0usize;
+    loop {
+        let active_connection = state
+            .active_model
+            .and_then(|idx| state.models.get(idx))
+            .map(|model| model.connection);
+        let (action, next_selected) = screen.providers(
+            &state.connections,
+            &state.models,
+            active_connection,
+            selected,
+        )?;
+        selected = next_selected;
+        match action {
+            ProviderAction::Close => return Ok(dirty),
+            ProviderAction::AddCatalog => {
+                let Some(connection) =
+                    super::provider_catalog::connect(screen, state.next_connection_id()?, false)?
+                else {
+                    return Ok(dirty);
+                };
+                let model = setup_model(screen, &connection, false)?;
+                let id = connection.id;
+                state.connections.push(connection);
+                if let Some(model) = model {
+                    add_models(state, id, vec![model]);
+                    screen.notice(tr!(
+                        "Провайдер и модель сохранены.",
+                        "Provider and model saved."
+                    ));
+                } else {
+                    screen.notice(tr!(
+                        "Провайдер сохранён. Добавь его модели в /model.",
+                        "Provider saved. Add its models in /model."
+                    ));
                 }
-                if edited.key.is_empty()
-                    && state.settings.needs_model_key.contains(&edited.id)
-                    && !screen.confirm(
-                        tr!("Работать без ключа?", "Use keyless access?"),
-                        &edited.url,
-                    )?
-                {
-                    return Ok(false);
-                }
-                state.settings.needs_model_key.remove(&edited.id);
-                state.connections[index] = edited;
-                screen.notice(tr!("Провайдер сохранён.", "Provider saved."));
                 return Ok(true);
             }
-        }
-        Some(1) => {
-            if state
-                .models
-                .iter()
-                .any(|model| model.connection == connection.id)
-            {
-                screen.report(
-                    tr!("Удаление провайдера", "Delete provider"),
+            ProviderAction::AddCustom => {
+                let Some(connection) = super::provider_catalog::connect_custom(
+                    screen,
+                    state.next_connection_id()?,
+                    false,
+                )?
+                else {
+                    continue;
+                };
+                let model = setup_model(screen, &connection, false)?;
+                let id = connection.id;
+                state.connections.push(connection);
+                if let Some(model) = model {
+                    add_models(state, id, vec![model]);
+                    screen.notice(tr!(
+                        "Провайдер и модель сохранены.",
+                        "Provider and model saved."
+                    ));
+                } else {
+                    screen.notice(tr!(
+                        "Провайдер сохранён. Добавь его модели в /model.",
+                        "Provider saved. Add its models in /model."
+                    ));
+                }
+                return Ok(true);
+            }
+            ProviderAction::Edit(index) => {
+                let Some(connection) = state.connections.get(index) else {
+                    continue;
+                };
+                if let Some(edited) = screen.edit_connection(connection)? {
+                    if (
+                        connection.url.as_str(),
+                        connection.protocol,
+                        connection.key.as_str(),
+                    ) != (edited.url.as_str(), edited.protocol, edited.key.as_str())
+                    {
+                        state.settings.provider_limits.remove(&connection.id);
+                    }
+                    if edited.key.is_empty()
+                        && state.settings.needs_model_key.contains(&edited.id)
+                        && !screen.confirm(
+                            tr!("Работать без ключа?", "Use keyless access?"),
+                            &edited.url,
+                        )?
+                    {
+                        continue;
+                    }
+                    state.settings.needs_model_key.remove(&edited.id);
+                    state.connections[index] = edited;
+                    dirty = true;
+                }
+            }
+            ProviderAction::Delete(index) => {
+                let Some(connection) = state.connections.get(index) else {
+                    continue;
+                };
+                if state
+                    .models
+                    .iter()
+                    .any(|model| model.connection == connection.id)
+                {
+                    screen.report(
+                        tr!("Удаление провайдера", "Delete provider"),
+                        tr!(
+                            "Сначала удали сохранённые модели этого провайдера через /model.",
+                            "Remove this provider's saved models through /model first."
+                        ),
+                    )?;
+                } else if screen.confirm(
                     tr!(
-                        "Сначала удали сохранённые модели этого провайдера через /model.",
-                        "Remove this provider's saved models through /model first."
+                        "Удалить подключение и его ключ?",
+                        "Delete the connection and its key?"
                     ),
-                )?;
-            } else if screen.confirm(
-                tr!(
-                    "Удалить подключение и его ключ?",
-                    "Delete the connection and its key?"
-                ),
-                &connection.name,
-            )? {
-                state.settings.remove_connection(connection.id);
-                state.connections.remove(index);
-                return Ok(true);
+                    &connection.name,
+                )? {
+                    state.settings.remove_connection(connection.id);
+                    state.connections.remove(index);
+                    selected = selected.min(state.connections.len());
+                    dirty = true;
+                }
+            }
+            ProviderAction::Test(index) => {
+                let Some(connection) = state.connections.get(index).cloned() else {
+                    continue;
+                };
+                let name = connection.display_name(&state.connections);
+                let test_conn = connection.clone();
+                let started = std::time::Instant::now();
+                match screen.wait_for_web(
+                    tr!("Проверяю подключение…", "Testing connection…"),
+                    move |_| catalog(&test_conn),
+                )? {
+                    Some(Ok(models)) => {
+                        let secs = started.elapsed().as_secs_f32();
+                        let body = if models.is_empty() {
+                            trf!(
+                                "{name}\nОтвет получен за {secs:.2} с.\nКаталог /models пуст или не поддерживается — ID модели можно указать вручную.",
+                                "{name}\nResponded in {secs:.2}s.\nThe /models catalog is empty or unsupported — you can enter a model ID manually."
+                            )
+                        } else {
+                            trf!(
+                                "{name}\nОтвет получен за {secs:.2} с.\nДоступно моделей в каталоге: {}",
+                                "{name}\nResponded in {secs:.2}s.\nModels available in catalog: {}",
+                                models.len()
+                            )
+                        };
+                        screen.report(tr!("Проверка провайдера", "Provider test"), &body)?;
+                    }
+                    Some(Err(error)) => {
+                        screen.report(
+                            tr!("Ошибка подключения", "Connection error"),
+                            &format!("{name}\n{error:#}"),
+                        )?;
+                    }
+                    None => {}
+                }
             }
         }
-        _ => {}
     }
-    Ok(false)
 }
 
 pub(super) fn choose_connection(screen: &mut Screen, state: &State) -> Result<Option<u32>> {
@@ -1054,6 +1150,7 @@ fn edit_settings(
 pub(super) fn setup_model(
     screen: &mut Screen,
     connection: &Connection,
+    onboarding: bool,
 ) -> Result<Option<ModelSettings>> {
     let modes = [
         tr!(
@@ -1062,13 +1159,20 @@ pub(super) fn setup_model(
         )
         .into(),
         tr!("Ввести ID модели вручную", "Enter the model ID manually").into(),
-        tr!("Пропустить настройку", "Skip setup").into(),
+        if onboarding {
+            tr!("Пропустить настройку", "Skip setup")
+        } else {
+            tr!("Сохранить только подключение", "Save connection only")
+        }
+        .into(),
     ];
+    let title = if onboarding {
+        tr!("3/3 · Модель по умолчанию", "3/3 · Default model").to_owned()
+    } else {
+        trf!("Добавить модель · {}", "Add a model · {}", connection.name)
+    };
     let (draft, catalog) = loop {
-        match screen.choose(
-            tr!("3/3 · Модель по умолчанию", "3/3 · Default model"),
-            &modes,
-        )? {
+        match screen.choose(&title, &modes)? {
             Some(0) => {
                 let title = tr!("Каталог моделей", "Model catalog");
                 let conn = connection.clone();
@@ -1893,11 +1997,17 @@ mod tests {
                     && sent.get("system").is_none()
                     && sent.get("instructions").is_none()
             );
-            if protocol == Protocol::Responses {
-                assert!(sent["input"].is_string());
+            let task = if protocol == Protocol::Responses {
+                &sent["input"]
             } else {
                 assert_eq!(sent["messages"].as_array().unwrap().len(), 1);
-            }
+                &sent["messages"][0]["content"]
+            };
+            assert!(
+                task.as_str()
+                    .unwrap()
+                    .contains(crate::native::prompts::REASONING)
+            );
         }
         Ok(())
     }

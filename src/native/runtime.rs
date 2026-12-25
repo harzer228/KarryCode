@@ -246,14 +246,50 @@ impl Runtime {
             Payload::Delta(Delta::Content(text)) => {
                 if !text.is_empty() {
                     state.output.push_str(&text);
+                    state.tool_label = None;
                     state.dirty = true;
                 }
             }
             Payload::Delta(Delta::Reasoning(text)) => {
                 if !text.is_empty() {
                     state.reasoning.push_str(&text);
+                    // Keep a rolling 16–24 KiB live tail so multi-minute thinking stays O(1) RAM
+                    // and never freezes after the 32 KiB history cap.
+                    const MAX_LIVE_REASONING: usize = 24 * 1024;
+                    const KEEP_LIVE_REASONING: usize = 16 * 1024;
+                    if state.reasoning.len() > MAX_LIVE_REASONING {
+                        let mut cut = state.reasoning.len() - KEEP_LIVE_REASONING;
+                        while cut < state.reasoning.len() && !state.reasoning.is_char_boundary(cut)
+                        {
+                            cut += 1;
+                        }
+                        state.reasoning.drain(..cut);
+                    }
                     state.dirty = true;
                 }
+            }
+            Payload::Delta(Delta::ToolStream { name, bytes }) => {
+                let verb = match name.as_str() {
+                    "create_file" | "edit" | "apply_patch" | "apply_changes" => {
+                        tr!("Пишу файл", "Writing file").to_owned()
+                    }
+                    "shell" | "run_task" | "run" => {
+                        tr!("Готовлю команду", "Preparing command").to_owned()
+                    }
+                    "plan" => tr!("Обновляю план", "Updating plan").to_owned(),
+                    "read" | "read_many" | "search" | "glob" | "list" => {
+                        tr!("Готовлю чтение", "Preparing read").to_owned()
+                    }
+                    "" => tr!("Готовлю действие", "Preparing action").to_owned(),
+                    other => trf!("Готовлю {other}", "Preparing {other}"),
+                };
+                let label = if bytes >= 512 {
+                    format!("{verb} · {}", super::draft::human_bytes(bytes as u64))
+                } else {
+                    verb
+                };
+                state.tool_label = Some(label);
+                state.dirty = true;
             }
             Payload::Command(cmd) => {
                 state.phase = Phase::ToolRunning;
@@ -427,10 +463,11 @@ impl Runtime {
         &mut self,
         key: OpKey,
         provider: Provider,
-        plan: RequestPlan,
+        mut plan: RequestPlan,
         pool_batch: Arc<PoolBatch>,
         tx: mpsc::Sender<Envelope>,
     ) -> Arc<AtomicBool> {
+        plan.session_id = Some(key.session);
         if !self.try_begin(key) {
             self.start(key);
         }

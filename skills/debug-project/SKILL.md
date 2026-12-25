@@ -9,38 +9,25 @@ description: "Diagnose a failing build, test, command or runtime behavior in the
 
 - Evidence first. A hypothesis is not a cause until a file, a log or a command
   result supports it.
-- In «diagnose» mode you can read, list and search, but you cannot edit or run
-  commands. Ask the user to switch to `/code` for a fix.
+- In `/diagnose`, use read-only inspection. Explain how to verify the fix
+  in `/code` if it requires edits or commands.
 - Never claim that a command ran or a test passed without its output.
 
 ## Workflow
 
-1. Restate the symptom in one sentence: what was expected, what happened, and
-   how to reproduce it.
-2. Collect evidence with the narrowest tool:
-   - `action: read` for the file named in the traceback;
-   - `action: search` for the exact error string, test name or symbol;
-   - `action: list` to confirm the project layout and the entry point.
-3. Build two or three competing explanations and look for the observation that
-   separates them. Prefer the explanation that also predicts a second symptom.
-4. Name the root cause and the smallest safe fix. If the fix touches more than
-   one file, split it into separate `action: edit` proposals and explain the
-   order.
-5. Propose verification: `cargo-check`, `cargo-test`, `npm-test`, `npm-build`
-   or `python-test` through `action: run`. The user confirms the command.
-6. If the evidence is insufficient, say exactly which file, log or command
-   output is missing. Do not guess.
+1. Establish the expected result, actual symptom and shortest known reproduction.
+2. Use `inspect_project` to locate the package. Trace the first relevant error
+   with `search` and `read`. For a running web app, check the browser snapshot
+   and console when available.
+3. Identify the observation that distinguishes plausible causes. If evidence
+   is missing, name the exact file, input or command output needed.
+4. Propose the smallest fix. If asked to implement it and permitted to do so,
+   reproduce the failure, fix it and rerun the same check with `run_task`
+   or another available tool.
+5. Check a nearby boundary case and report any remaining uncertainty.
 
 ## Output format
 
-```
-Симптом: ...
-Причина: ... (file:line или вывод команды)
-Почему это причина: ...
-Исправление: ...
-Проверка: ...
-```
-
-If nothing is found, list what was checked and the next concrete probe.
-
-Use inspect_project to identify the relevant package. For a running web app, inspect the hidden browser snapshot and console before claiming a cause.
+Write in the user's language. Give the symptom, the confirmed cause or current
+hypothesis, evidence with a file location or observed output, and the proposed
+or applied fix. Distinguish checks you ran from the next suggested check.

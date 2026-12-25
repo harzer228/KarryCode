@@ -22,6 +22,7 @@ const MAX_STAGED_FILE_BYTES: u64 = 16 * 1024 * 1024;
 pub(super) struct Workspace {
     temp: tempfile::TempDir,
     before: Snapshot,
+    prefix: PathBuf,
     baseline: super::writes::Baseline,
     skipped_large: usize,
     #[cfg(windows)]
@@ -35,13 +36,33 @@ impl Workspace {
     }
 
     pub fn prepare_cancellable(root: &Path, cancel: &AtomicBool) -> Result<Self> {
+        Self::prepare_under(root, cancel, PathBuf::new())
+    }
+
+    pub(super) fn prepare_shell(root: &Path, cancel: &AtomicBool) -> Result<Self> {
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            let canonical = root.canonicalize()?;
+            let mut parts = canonical.components();
+            if let Some(Component::Prefix(p)) = parts.next()
+                && matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+                && matches!(parts.next(), Some(Component::RootDir))
+            {
+                return Self::prepare_under(root, cancel, parts.as_path().to_path_buf());
+            }
+        }
+        Self::prepare_cancellable(root, cancel)
+    }
+
+    fn prepare_under(root: &Path, cancel: &AtomicBool, prefix: PathBuf) -> Result<Self> {
         ensure!(
             !cancel.load(std::sync::atomic::Ordering::Relaxed),
             tr!("Команда отменена.", "Command canceled.")
         );
         let temp = crate::platform::private_dir()?;
-        let work = temp.path().join("work");
-        fs::create_dir(&work)?;
+        let work = temp.path().join("work").join(&prefix);
+        fs::create_dir_all(&work)?;
         let mut skipped_large = 0usize;
         let before = snapshot(root, Some(&work), Some(cancel), Some(&mut skipped_large))?;
         let mut baseline = super::writes::Baseline::default();
@@ -50,6 +71,7 @@ impl Workspace {
         }
         Ok(Self {
             temp,
+            prefix,
             before,
             baseline,
             skipped_large,
@@ -91,7 +113,7 @@ impl Workspace {
         return self.with_profile(cancel, |profile| {
             windows::execute(
                 self.temp.path(),
-                relative,
+                &self.prefix.join(relative),
                 command,
                 timeout,
                 cancel,
@@ -118,7 +140,7 @@ impl Workspace {
         return self.with_profile(cancel, |profile| {
             windows::execute_streamed(
                 self.temp.path(),
-                relative,
+                &self.prefix.join(relative),
                 command,
                 timeout,
                 cancel,
@@ -160,6 +182,7 @@ impl Workspace {
             before.insert(path.to_owned(), text.clone());
         }
         Ok(Self {
+            prefix: PathBuf::new(),
             temp,
             before,
             baseline: super::writes::Baseline::default(),
@@ -167,6 +190,10 @@ impl Workspace {
             #[cfg(windows)]
             profile: std::sync::Mutex::new(None),
         })
+    }
+
+    pub(super) fn staged_root(&self) -> PathBuf {
+        self.temp.path().join("work")
     }
 
     pub fn execute_extension(
@@ -230,10 +257,19 @@ impl Workspace {
         return self.with_profile(cancel, |profile| {
             windows::probe_cancellable(
                 self.temp.path(),
-                relative,
+                &self.prefix.join(relative),
                 command,
                 cancel,
-                15,
+                // On Windows a portable PowerShell 7 installation may need
+                // to be staged with its own .NET runtime before the probe.
+                if Path::new(command.get_program())
+                    .file_name()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("pwsh.exe"))
+                {
+                    60
+                } else {
+                    15
+                },
                 false,
                 Some(profile),
             )
@@ -254,7 +290,15 @@ impl Workspace {
     }
 
     pub fn changes(&self) -> Result<Vec<Change>> {
-        let work = self.temp.path().join("work");
+        let mut work = self.temp.path().join("work");
+        for part in self.prefix.components() {
+            work.push(part);
+            let meta = fs::symlink_metadata(&work)?;
+            ensure!(
+                meta.is_dir() && !crate::safe_files::is_link(&meta),
+                "Invalid staged project root"
+            );
+        }
         let after = snapshot(&work, None, None, None)?;
         let mut changes = Vec::new();
         for (path, before) in &self.before {
@@ -509,6 +553,7 @@ mod tests {
         assert!(!stage.join(".env").exists());
         fs::write(stage.join("notes.txt"), "changed")?;
         let workspace = Workspace {
+            prefix: PathBuf::new(),
             temp,
             before,
             baseline: super::super::writes::Baseline::default(),
@@ -531,6 +576,7 @@ mod tests {
         let before = snapshot(root.path(), Some(&stage), None, None)?;
         fs::write(stage.join("notes.txt"), b"bin\0ary")?;
         let workspace = Workspace {
+            prefix: PathBuf::new(),
             temp,
             before,
             baseline: super::super::writes::Baseline::default(),
@@ -565,6 +611,7 @@ mod tests {
         fs::remove_file(stage.join("notes.txt"))?;
         std::os::unix::fs::symlink("missing-target", stage.join("notes.txt"))?;
         let workspace = Workspace {
+            prefix: PathBuf::new(),
             temp,
             before,
             baseline: super::super::writes::Baseline::default(),
@@ -595,6 +642,94 @@ mod tests {
         assert!(!ws.temp.path().join("work/incremental").exists());
         assert!(!ws.temp.path().join("work/build").exists());
         // Untouched skipped binary must never be treated as a deletion.
+        assert!(ws.changes()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn powershell_project_paths_are_virtual_and_native_commands_resolve() -> Result<()> {
+        if crate::platform::is_elevated()? {
+            return Ok(());
+        }
+        for parent in [
+            std::env::temp_dir(),
+            std::env::current_dir()?.join("target"),
+        ] {
+            let root = tempfile::Builder::new()
+                .prefix("тест проекта ")
+                .tempdir_in(parent)?;
+            let dir = root.path();
+            fs::write(dir.join("seed.txt"), "OK")?;
+            fs::write(dir.join(".env"), "PRIVATE")?;
+            fs::create_dir(dir.join("sub"))?;
+            let script = format!(
+                r#"
+$ErrorActionPreference='Stop'
+Write-Output "CWD=$PWD"
+if (-not (Test-Path -LiteralPath '{0}\seed.txt')) {{throw 'missing seed'}}
+if (Test-Path -LiteralPath '{0}\.env') {{throw 'leak'}}
+Get-Content -LiteralPath '{0}\seed.txt'
+cmd /d /c "echo NATIVE_OK"
+Set-Content -LiteralPath '{0}\out.txt' -Value 'ok'
+Set-Content -LiteralPath '.\delete.txt' -Value 'test'
+Remove-Item -LiteralPath '.\delete.txt' -Force
+Remove-Item -LiteralPath '{0}\seed.txt' -Force
+"#,
+                dir.display().to_string().replace('\'', "''")
+            );
+            let cancel = AtomicBool::new(false);
+            let ws = Workspace::prepare_shell(dir, &cancel)?;
+            let cmd = tasks::project_shell(&script, dir, &ws.staged_root())?;
+            ws.probe(Path::new("sub"), &cmd)?;
+            let out = ws.execute(Path::new("sub"), &cmd, 15, &cancel)?;
+            assert!(
+                out.success && out.text.contains("NATIVE_OK"),
+                "{}",
+                out.text
+            );
+            assert!(
+                out.text
+                    .contains(&format!("{}\\sub", &dir.display().to_string()[1..])),
+                "{}",
+                out.text
+            );
+            assert!(dir.join("seed.txt").exists() && !dir.join("out.txt").exists());
+            assert_eq!(ws.changes()?.len(), 2);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires installed Node.js with npm and CPython under a standard account"]
+    fn installed_runtimes_execute_inside_project_shell() -> Result<()> {
+        crate::platform::require_standard_user()?;
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join("sample.js"), "console.log('NODE_OK')")?;
+        fs::write(root.path().join(".env"), "fixture")?;
+        let cancel = AtomicBool::new(false);
+        let ws = Workspace::prepare_shell(root.path(), &cancel)?;
+        let cmd = tasks::project_shell(
+            r#"$ErrorActionPreference='Stop'
+node sample.js
+if ($LASTEXITCODE) { exit 1 }
+npm --version
+if ($LASTEXITCODE) { exit 2 }
+python -c "import os; assert not os.path.exists('.env'); print('PYTHON_OK')"
+exit $LASTEXITCODE"#,
+            root.path(),
+            &ws.staged_root(),
+        )?;
+        ws.probe(Path::new(""), &cmd)?;
+        let result = ws.execute(Path::new(""), &cmd, 30, &cancel)?;
+        assert!(
+            result.success
+                && result.stdout.contains("NODE_OK")
+                && result.stdout.contains("PYTHON_OK"),
+            "{}",
+            result.text
+        );
         assert!(ws.changes()?.is_empty());
         Ok(())
     }

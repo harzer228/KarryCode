@@ -36,7 +36,7 @@ Rules for `description`:
 
 - 1–2 sentences, under 400 characters;
 - says **when** to use it, not what the skill contains;
-- includes two or three trigger phrases in the user's language;
+- includes short English examples of the intent the skill handles;
 - no secrets and no file paths that only exist on one machine.
 
 ## Body
@@ -46,10 +46,11 @@ Rules for `description`:
 3. `## Output format` — the exact shape of the answer.
 4. Limits and safety rules: what the skill must never do.
 
-KarryCode actions available to a skill: `read`, `list`, `search`, `edit`,
-`run` (confirmed), `plan`, `skill`, and `mcp`. A skill must not promise
-anything outside that list. `run` tasks are limited to `cargo-test`,
-`cargo-check`, `npm-test`, `npm-build`, `python-test`.
+Write agent instructions in English and keep user-facing replies in the
+requested language. Use the actual tool schemas for the active mode.
+For example, `read` and `search` inspect files, `apply_changes` groups edits
+and `run_task` lists standard tasks when called without a task name.
+State what to do when a required tool or permission is unavailable.
 
 Keep the body under 6 KiB. Long checklists make the model skim.
 
@@ -67,7 +68,7 @@ Project: [language, framework, tests and constraints]
 Output: [for example, findings with severity and file locations]
 Restrictions: [for example, require permission before edits]
 
-Return one SKILL.md in the user's language, with YAML front matter containing
+Use only English for private reasoning. Return one SKILL.md in English, with YAML front matter containing
 a kebab-case name and a short description. Include usage, workflow, output
 format and limitations. Name only tools that KarryCode provides, respect
 confirmation rules, and keep the body under 6 KiB. Ask at most two questions

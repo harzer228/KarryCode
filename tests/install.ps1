@@ -9,6 +9,12 @@ $ErrorActionPreference = 'Stop'
 $KarryFixtureBinary = (Resolve-Path -LiteralPath $Executable).Path
 $KarryFixtureHash = (Get-FileHash -LiteralPath $KarryFixtureBinary -Algorithm SHA256).Hash.ToLowerInvariant()
 $KarryFixtureTag = "v$Version"
+$KarryPinnedAsset = 'karrycode-windows-x64.exe'
+$KarryPinnedManifest = 'SHA256SUMS'
+if ($Version -cmatch '-[A-Za-z0-9-]+\.[0-9]{6}$') {
+    $KarryPinnedAsset = "karrycode-$Version-windows-x64.exe"
+    $KarryPinnedManifest = "SHA256SUMS-$Version"
+}
 $KarryFixtureMode = ' '
 
 function Invoke-WebRequest {
@@ -16,9 +22,11 @@ function Invoke-WebRequest {
     $base = 'https://github.com/harzer228/KarryCode/releases'
     $latest = "$base/latest/download"
     $pinned = "$base/download/$KarryFixtureTag"
-    if ($Uri -cin @("$latest/SHA256SUMS", "$pinned/SHA256SUMS")) {
+    if ($Uri -ceq "$latest/SHA256SUMS") {
         Set-Content -LiteralPath $OutFile -Encoding ascii -Value "$KarryFixtureHash ${KarryFixtureMode}karrycode-windows-x64.exe"
-    } elseif ($Uri -cin @("$latest/karrycode-windows-x64.exe", "$pinned/karrycode-windows-x64.exe")) {
+    } elseif ($Uri -ceq "$pinned/$KarryPinnedManifest") {
+        Set-Content -LiteralPath $OutFile -Encoding ascii -Value "$KarryFixtureHash ${KarryFixtureMode}$KarryPinnedAsset"
+    } elseif ($Uri -cin @("$latest/karrycode-windows-x64.exe", "$pinned/$KarryPinnedAsset")) {
         Copy-Item -LiteralPath $KarryFixtureBinary -Destination $OutFile
     } else {
         throw "Unexpected asset URL: $Uri"
@@ -40,7 +48,7 @@ try {
 
     & $installer -NoUserPath
     $expected = Join-Path $local 'Programs\KarryCode\bin\karrycode.exe'
-    if ((Get-Command karrycode -CommandType Application).Source -cne $expected) {
+    if ((Get-Command karrycode -CommandType Application | Select-Object -First 1).Source -cne $expected) {
         throw 'The installed karrycode was not on the current PATH.'
     }
     if ((& karrycode --version) -cne "KarryCode CLI $Version") { throw 'Unexpected version.' }

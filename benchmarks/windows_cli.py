@@ -283,8 +283,6 @@ def seed_karrycode(exe, workspace, env, endpoint, dimensions=(34, 120)):
     terminal = Terminal([exe], workspace, env, dimensions=dimensions)
     try:
         terminal.wait(r"First launch|Первый запуск")
-        terminal.type("\x1b[B")
-        terminal.type("\x1b[B")
         terminal.type("\r")
         terminal.wait("2/3")
         terminal.type(f"{endpoint}/v1\tfixture-key\r")

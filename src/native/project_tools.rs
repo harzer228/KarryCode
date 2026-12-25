@@ -5,6 +5,10 @@ use std::{collections::VecDeque, fs, io::Read, path::Path};
 
 const INLINE: usize = 6 * 1024;
 const RESULT_BYTES: usize = 1024 * 1024;
+const RESULTS_CACHE_BYTES: usize = 8 * 1024 * 1024;
+const RESULTS_MAX_ENTRIES: usize = 64;
+const PERSISTED_RESULTS_BYTES: usize = 256 * 1024;
+const PERSISTED_RESULTS_ENTRIES: usize = 6;
 const RANGE_CHUNK_BYTES: usize = 8 * 1024;
 
 fn utf8_start(text: &str, mut index: usize) -> usize {
@@ -21,7 +25,13 @@ fn utf8_end(text: &str, mut index: usize) -> usize {
     index
 }
 
-fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Result<String> {
+fn read_range(
+    root: &Path,
+    relative: &str,
+    offset: usize,
+    limit: usize,
+    auto: bool,
+) -> Result<String> {
     let path = files::safe_path(root, relative)?;
     files::check_not_credentials(&path)?;
     let meta = fs::metadata(&path)?;
@@ -135,7 +145,11 @@ fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Resul
             Err(_) => anyhow::bail!(tr!("Файл не в кодировке UTF-8", "File is not valid UTF-8")),
         };
         let text = &std::str::from_utf8(&combined[..valid_len])?;
-        let mut rest = *text;
+        let mut rest = if line_index == 0 && current_line.is_empty() {
+            text.strip_prefix('\u{feff}').unwrap_or(text)
+        } else {
+            *text
+        };
         while !rest.is_empty() {
             if let Some(nl) = rest.find('\n') {
                 let segment = &rest[..nl];
@@ -216,6 +230,12 @@ fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Resul
         }
     }
 
+    if auto && has_more_lines && !truncated_by_budget {
+        output.push_str(&format!(
+            "\n[More lines · next offset: {}]",
+            offset + collected
+        ));
+    }
     if truncated_by_budget {
         let next_offset = offset + collected.max(1);
         let note = if has_more_lines {
@@ -235,12 +255,17 @@ fn read_range(root: &Path, relative: &str, offset: usize, limit: usize) -> Resul
 
 pub(super) fn read(root: &Path, arguments: &Value) -> Result<String> {
     let path = field(arguments, "path");
-    if arguments.get("offset").is_none() && arguments.get("limit").is_none() {
-        return read_file(root, path);
+    let auto = arguments.get("offset").is_none() && arguments.get("limit").is_none();
+    if auto && fs::metadata(files::safe_path(root, path)?)?.len() <= files::TEXT_ATTACHMENT_LIMIT {
+        let mut text = read_file(root, path)?;
+        if text.starts_with('\u{feff}') {
+            text.remove(0);
+        }
+        return Ok(text);
     }
     let offset = arguments["offset"].as_u64().unwrap_or(0).min(100_000) as usize;
     let limit = arguments["limit"].as_u64().unwrap_or(200).clamp(1, 2_000) as usize;
-    read_range(root, path, offset, limit)
+    read_range(root, path, offset, limit, auto)
 }
 
 pub(super) fn read_many(root: &Path, arguments: &Value) -> Result<String> {
@@ -276,7 +301,56 @@ pub(super) struct Results {
     bytes: usize,
 }
 
+fn normalize_result_id(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("Result ")
+        .or_else(|| trimmed.strip_prefix("result "))
+        .unwrap_or(trimmed)
+        .trim()
+}
+
 impl Results {
+    pub fn from_persisted(items: &[(String, String)]) -> Self {
+        let mut out = Self::default();
+        for (id, text) in items {
+            if id.is_empty() || text.is_empty() || text.len() > RESULT_BYTES {
+                continue;
+            }
+            if out.entries.iter().any(|(existing, _)| existing == id) {
+                continue;
+            }
+            while out.bytes + text.len() > RESULTS_CACHE_BYTES
+                || out.entries.len() >= RESULTS_MAX_ENTRIES
+            {
+                let Some((_, removed)) = out.entries.pop_front() else {
+                    break;
+                };
+                out.bytes -= removed.len();
+            }
+            out.bytes += text.len();
+            out.entries.push_back((id.clone(), text.clone()));
+        }
+        out
+    }
+
+    pub fn to_persisted(&self) -> Vec<(String, String)> {
+        let mut kept = Vec::new();
+        let mut total = 0usize;
+        for (id, text) in self.entries.iter().rev() {
+            if kept.len() >= PERSISTED_RESULTS_ENTRIES {
+                break;
+            }
+            if total + text.len() > PERSISTED_RESULTS_BYTES {
+                continue;
+            }
+            total += text.len();
+            kept.push((id.clone(), text.clone()));
+        }
+        kept.reverse();
+        kept
+    }
+
     pub fn inline(&mut self, mut text: String) -> String {
         if text.len() <= INLINE {
             return text;
@@ -290,11 +364,18 @@ impl Results {
             text.len(),
             if truncated { ", capped at 1 MiB" } else { "" },
         );
-        if !self.entries.iter().any(|(current, _)| current == &id) {
-            while self.bytes + text.len() > RESULT_BYTES {
-                if let Some((_, removed)) = self.entries.pop_front() {
-                    self.bytes -= removed.len();
-                }
+        if let Some(pos) = self.entries.iter().position(|(current, _)| current == &id) {
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+        } else {
+            while self.bytes + text.len() > RESULTS_CACHE_BYTES
+                || self.entries.len() >= RESULTS_MAX_ENTRIES
+            {
+                let Some((_, removed)) = self.entries.pop_front() else {
+                    break;
+                };
+                self.bytes -= removed.len();
             }
             self.bytes += text.len();
             self.entries.push_back((id, text));
@@ -302,11 +383,32 @@ impl Results {
         preview
     }
 
-    pub fn read(&self, arguments: &Value) -> Result<String> {
-        let id = field(arguments, "id");
-        let (_, text) = self.entries.iter().find(|(key, _)| key == id).context(
-            "Result expired or is unavailable in this chat. Rerun the source tool if appropriate.",
-        )?;
+    pub fn read(&mut self, arguments: &Value) -> Result<String> {
+        let raw_id = normalize_result_id(field(arguments, "id"));
+        let pos = self
+            .entries
+            .iter()
+            .position(|(key, _)| key == raw_id)
+            .or_else(|| {
+                if raw_id.len() < 8 {
+                    return None;
+                }
+                let mut matches = self
+                    .entries
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (key, _))| key.starts_with(raw_id));
+                let (idx, _) = matches.next()?;
+                matches.next().is_none().then_some(idx)
+            })
+            .context(
+                "Result expired or is unavailable in this chat. Rerun the source tool if appropriate.",
+            )?;
+        // Refresh LRU recency on every successful page read.
+        if let Some(entry) = self.entries.remove(pos) {
+            self.entries.push_back(entry);
+        }
+        let (id, text) = self.entries.back().expect("just reinserted");
         let offset = arguments["offset"]
             .as_u64()
             .unwrap_or(0)
@@ -331,6 +433,21 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn directory_reads_suggest_list_in_both_read_modes() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("folder"))?;
+        for args in [
+            json!({"path":"folder"}),
+            json!({"path":"folder", "offset":0}),
+        ] {
+            let error = read(root.path(), &args).unwrap_err().to_string();
+            assert!(error.contains("list"), "{error}");
+        }
+        assert!(read(root.path(), &json!({"path":"../folder"})).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn preserves_unicode_across_cached_result_pages() -> Result<()> {
         let data = "ёж".repeat(4_000);
         let id = model_config::hash(data.as_bytes());
@@ -338,6 +455,36 @@ mod tests {
         assert!(cache.inline(data.clone()).contains(&id[..16]));
         let tail = cache.read(&json!({"id": &id[..16], "offset":3_001, "limit":7}))?;
         assert!(tail.ends_with(&data[3_000..3_008]));
+        // Normalized "Result <prefix>" lookup works too.
+        let prefixed =
+            cache.read(&json!({"id": format!("Result {}", &id[..10]), "offset":0, "limit":4}))?;
+        assert!(prefixed.contains(&id[..16]));
+        // Multiple large entries (> 1 MiB combined) stay cached without evicting each other.
+        let big_a = "a".repeat(700 * 1024);
+        let id_a = model_config::hash(big_a.as_bytes())[..16].to_owned();
+        let big_b = "b".repeat(700 * 1024);
+        let id_b = model_config::hash(big_b.as_bytes())[..16].to_owned();
+        cache.inline(big_a);
+        cache.inline(big_b);
+        assert!(
+            cache
+                .read(&json!({"id": id_a, "offset": 0, "limit": 8}))
+                .is_ok()
+        );
+        assert!(
+            cache
+                .read(&json!({"id": id_b, "offset": 0, "limit": 8}))
+                .is_ok()
+        );
+        // Compact persistence restores recent moderate entries across restarts.
+        let persisted = cache.to_persisted();
+        assert!(persisted.iter().any(|(k, _)| k == &id[..16]));
+        let mut restored = Results::from_persisted(&persisted);
+        assert!(
+            restored
+                .read(&json!({"id": &id[..16], "offset": 0, "limit": 8}))
+                .is_ok()
+        );
         Ok(())
     }
 
@@ -390,8 +537,19 @@ mod tests {
         assert!(many.contains("2: world"));
         assert!(many.contains("Could not read"));
 
-        // 3. Direct read without offset/limit still rejects >64 KiB
-        assert!(read(root.path(), &json!({"path": "huge.log"})).is_err());
+        let page = read(root.path(), &json!({"path":"huge.log"}))?;
+        assert!(page.contains("Truncated") && page.len() <= RESULT_BYTES);
+        let text = format!("\u{feff}{}needle\n", "первая строка\n".repeat(9000));
+        fs::write(root.path().join("big.txt"), text)?;
+        let page = read(root.path(), &json!({"path":"big.txt"}))?;
+        assert!(page.starts_with("1: первая") && page.contains("next offset: 200"));
+        for query in [
+            json!({"query":"needle"}),
+            json!({"query":"nee.le","path":"big.txt","regex":true}),
+        ] {
+            assert!(files::search_project(root.path(), &query)?.contains("big.txt:9001 needle"));
+        }
+        assert!(files::read_file(root.path(), "big.txt").is_err());
         Ok(())
     }
 }

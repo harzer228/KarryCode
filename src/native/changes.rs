@@ -122,6 +122,32 @@ pub(super) fn unified_patch(root: &Path, path: &Path, text: &str) -> Result<Chan
     })
 }
 
+// Compose the preview in memory. Keep the first on-disk version for conflict
+// checks and undo, including when a later step consumes an intermediate copy.
+fn merge_step(files: &mut Vec<FileChange>, step: FileChange) -> Result<()> {
+    if let Some(content) = &step.after {
+        ensure!(
+            content.len() as u64 <= MAX_FILE && !content.contains('\0'),
+            "{}",
+            tr!(
+                "Нужен UTF-8 текст до 1 МиБ",
+                "Expected UTF-8 text up to 1 MiB"
+            )
+        );
+    }
+    if let Some(previous) = files.iter_mut().find(|f| f.path == step.path) {
+        ensure!(
+            previous.after == step.before,
+            "{}",
+            tr!("Конфликт операций в группе", "Conflicting changes in batch")
+        );
+        previous.after = step.after;
+    } else {
+        files.push(step);
+    }
+    Ok(())
+}
+
 impl Batch {
     pub fn prepare(root: &Path, changes: Vec<Change>) -> Result<Self> {
         ensure!(
@@ -129,12 +155,19 @@ impl Batch {
             "Expected between 1 and 24 changes"
         );
         let root = root.canonicalize()?;
-        let mut files = Vec::new();
+        let mut files: Vec<FileChange> = Vec::new();
         for change in changes {
+            let current = |path: &Path| -> Result<Option<String>> {
+                let target = checked(&root, path)?;
+                if let Some(previous) = files.iter().find(|f| f.path == path) {
+                    return Ok(previous.after.clone());
+                }
+                read(&target)
+            };
             let item = match change {
                 Change::Create { path, content } => {
                     ensure!(
-                        read(&checked(&root, &path)?)?.is_none(),
+                        current(&path)?.is_none(),
                         "File already exists: {}",
                         path.display()
                     );
@@ -149,7 +182,7 @@ impl Batch {
                     before,
                     after,
                 } => {
-                    let original = read(&checked(&root, &path)?)?
+                    let original = current(&path)?
                         .context(tr!("Файл не существует", "File does not exist"))?;
                     let (before, after) = if original.contains("\r\n") {
                         (
@@ -160,10 +193,36 @@ impl Batch {
                         (before, after)
                     };
                     ensure!(
-                        !before.is_empty()
-                            && before != after
-                            && original.match_indices(&before).count() == 1,
-                        "The original excerpt must be unique and different from the replacement"
+                        !before.is_empty(),
+                        "{}",
+                        tr!("Исходный фрагмент пуст", "Original excerpt is empty")
+                    );
+                    ensure!(
+                        before != after,
+                        "{}",
+                        tr!(
+                            "Замена совпадает с исходным текстом",
+                            "Replacement equals original text"
+                        )
+                    );
+                    let count = original.match_indices(&before).count();
+                    ensure!(
+                        count > 0,
+                        "{}",
+                        trf!(
+                            "Фрагмент не найден в {}. Перечитай файл или используй search.",
+                            "Fragment not found in {}. Read the file or use search.",
+                            path.display()
+                        )
+                    );
+                    ensure!(
+                        count == 1,
+                        "{}",
+                        trf!(
+                            "В {} найдено совпадений: {count}. Добавь соседние строки.",
+                            "Found {count} matches in {}. Include adjacent lines.",
+                            path.display()
+                        )
                     );
                     let updated = original.replacen(&before, &after, 1);
                     FileChange {
@@ -173,7 +232,7 @@ impl Batch {
                     }
                 }
                 Change::Delete { path } => {
-                    let original = read(&checked(&root, &path)?)?
+                    let original = current(&path)?
                         .context(tr!("Файл не существует", "File does not exist"))?;
                     FileChange {
                         path,
@@ -187,7 +246,7 @@ impl Batch {
                     after,
                 } => {
                     ensure!(
-                        read(&checked(&root, &path)?)? == before,
+                        current(&path)? == before,
                         "File changed while the command ran: {}",
                         path.display()
                     );
@@ -198,19 +257,27 @@ impl Batch {
                     }
                 }
                 Change::Copy { ref path, ref to } | Change::Move { ref path, ref to } => {
-                    let original = read(&checked(&root, path)?)?.context(tr!(
+                    let original = current(path)?.context(tr!(
                         "Исходный файл не существует",
                         "Source file does not exist"
                     ))?;
+                    ensure!(current(to)?.is_none(), "Destination already exists");
                     ensure!(
-                        read(&checked(&root, to)?)?.is_none(),
-                        "Destination already exists"
+                        path != to,
+                        "{}",
+                        tr!(
+                            "Укажи другой путь назначения",
+                            "Choose a different destination"
+                        )
                     );
-                    files.push(FileChange {
-                        path: to.clone(),
-                        before: None,
-                        after: Some(original.clone()),
-                    });
+                    merge_step(
+                        &mut files,
+                        FileChange {
+                            path: to.clone(),
+                            before: None,
+                            after: Some(original.clone()),
+                        },
+                    )?;
                     if matches!(change, Change::Copy { .. }) {
                         continue;
                     }
@@ -221,7 +288,7 @@ impl Batch {
                     }
                 }
             };
-            files.push(item);
+            merge_step(&mut files, item)?;
         }
         let mut used = HashSet::new();
         for file in &files {
@@ -231,13 +298,13 @@ impl Batch {
                 .to_lowercase()
                 .replace('\\', "/");
             ensure!(used.insert(name), "A file can only appear once in a group");
-            if let Some(content) = &file.after {
-                ensure!(
-                    content.len() as u64 <= MAX_FILE && !content.contains('\0'),
-                    "Expected UTF-8 text up to 1 MiB"
-                );
-            }
         }
+        files.retain(|file| file.before != file.after);
+        ensure!(
+            !files.is_empty(),
+            "{}",
+            tr!("Нет изменений для применения", "No changes to apply")
+        );
         Ok(Self { root, files })
     }
 
@@ -542,6 +609,38 @@ impl ChangeLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chained_copy_move_create_is_one_reversible_change() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let root = root.path();
+        fs::write(root.join("a"), "seed")?;
+        let batch = Batch::prepare(
+            root,
+            vec![
+                Change::Copy {
+                    path: "a".into(),
+                    to: "tmp".into(),
+                },
+                Change::Move {
+                    path: "tmp".into(),
+                    to: "b".into(),
+                },
+                Change::Create {
+                    path: "c".into(),
+                    content: "ok".into(),
+                },
+            ],
+        )?;
+        assert_eq!(batch.files().len(), 2);
+        let undo = batch.apply()?;
+        assert_eq!(fs::read_to_string(root.join("b"))?, "seed");
+        assert!(!root.join("tmp").exists());
+        undo.apply()?;
+        assert!(!root.join("b").exists() && !root.join("c").exists());
+        assert_eq!(fs::read_to_string(root.join("a"))?, "seed");
+        Ok(())
+    }
 
     #[test]
     fn partial_batch_failure_rolls_back_prior_creates() -> Result<()> {

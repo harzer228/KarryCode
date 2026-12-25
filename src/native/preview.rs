@@ -1,3 +1,4 @@
+use anyhow::Context;
 use anyhow::{Result, ensure};
 use std::{
     fs,
@@ -18,12 +19,45 @@ pub struct Preview {
     thread: Option<thread::JoinHandle<()>>,
 }
 impl Preview {
-    pub fn start(root: &Path) -> Result<Self> {
+    pub fn start(root: &Path, entry: &str) -> Result<Self> {
         let root = root.canonicalize()?;
+        let entry = if entry.is_empty() {
+            "index.html"
+        } else {
+            entry
+        };
+        let entry = entry.replace('\\', "/");
         ensure!(
-            super::files::safe_path(&root, "index.html").is_ok_and(|path| path.is_file()),
-            "No index.html in the selected folder"
+            !entry.split('/').any(|p| p.starts_with('.')
+                || p.is_empty()
+                || matches!(p, "profile" | "auth.json")),
+            "{}",
+            tr!("Недопустимый путь превью", "Invalid preview path")
         );
+        let path = super::files::safe_path(&root, &entry).with_context(|| {
+            tr!(
+                "Укажи существующий HTML или SVG в entry. По умолчанию открывается index.html.",
+                "Set entry to an existing HTML or SVG file. Default is index.html."
+            )
+        })?;
+        ensure!(
+            matches!(
+                path.extension().and_then(|v| v.to_str()),
+                Some("htm" | "html" | "svg")
+            ),
+            "{}",
+            tr!("Укажи HTML или SVG", "Choose an HTML or SVG file")
+        );
+        let root = path
+            .parent()
+            .context("Missing preview directory")?
+            .to_owned();
+        let entry = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("Invalid preview filename")?
+            .to_owned();
+        serve(&root, &entry)?;
         let listener = TcpListener::bind(("127.0.0.1", 0))?;
         listener.set_nonblocking(true)?;
         let url = format!("http://{}/", listener.local_addr()?);
@@ -47,8 +81,9 @@ impl Preview {
                 match listener.accept() {
                     Ok((stream, _)) => {
                         let root = root.clone();
+                        let entry = entry.clone();
                         workers.push(thread::spawn(move || {
-                            let _ = handle(stream, &root);
+                            let _ = handle(stream, &root, &entry);
                         }));
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -126,7 +161,7 @@ fn read_line_before(reader: &mut impl BufRead, line: &mut String, deadline: Inst
     line.push_str(&text);
     Ok(())
 }
-fn handle(mut stream: TcpStream, root: &Path) -> Result<()> {
+fn handle(mut stream: TcpStream, root: &Path, entry: &str) -> Result<()> {
     use std::io::Read as _;
     // On Windows an accepted socket inherits the listener's non-blocking mode, which
     // would make reads fail with WouldBlock instead of honoring the timeouts below.
@@ -158,8 +193,11 @@ fn handle(mut stream: TcpStream, root: &Path) -> Result<()> {
         return reply(stream, 403, "text/plain", b"Forbidden", true);
     }
     let part = target.split('?').next().unwrap_or("");
+    if part == "/favicon.ico" {
+        return reply(stream, 204, "image/x-icon", &[], false);
+    }
     let relative = if part == "/" {
-        "index.html"
+        entry
     } else {
         part.strip_prefix('/').unwrap_or("")
     };
@@ -181,7 +219,7 @@ fn serve(root: &Path, rel: &str) -> Result<(u16, &'static str, Vec<u8>)> {
     );
     let path: PathBuf = super::files::safe_path(root, rel)?;
     let kind = match path.extension().and_then(|s| s.to_str()).unwrap_or("") {
-        "html" => "text/html; charset=utf-8",
+        "html" | "htm" => "text/html; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "js" | "mjs" => "text/javascript; charset=utf-8",
         "png" => "image/png",
@@ -202,6 +240,7 @@ fn serve(root: &Path, rel: &str) -> Result<(u16, &'static str, Vec<u8>)> {
 fn reply(mut stream: TcpStream, status: u16, mime: &str, data: &[u8], body: bool) -> Result<()> {
     let label = match status {
         200 => "OK",
+        204 => "No Content",
         403 => "Forbidden",
         _ => "Not Found",
     };
@@ -278,4 +317,33 @@ mod tests {
         assert!(read_line_before(&mut reader, &mut line, deadline).is_err());
         assert!(started.elapsed() >= Duration::from_millis(150));
     }
+}
+
+#[test]
+fn preview_entry_serves_html_or_svg_inside_its_directory() -> Result<()> {
+    use std::io::Read;
+    let dir = tempfile::tempdir()?;
+    fs::create_dir(dir.path().join("site"))?;
+    fs::write(dir.path().join("site/demo.svg"), "<svg/>")?;
+    fs::write(dir.path().join("site/style.css"), "html{}")?;
+    assert!(Preview::start(dir.path(), "").is_err());
+    assert!(Preview::start(dir.path(), "../demo.svg").is_err());
+    assert!(Preview::start(dir.path(), "site/style.css").is_err());
+    let preview = Preview::start(dir.path(), "site/demo.svg")?;
+    let host = preview
+        .url()
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    for (resource, expected) in [
+        ("/", "<svg/>"),
+        ("/style.css", "html{}"),
+        ("/favicon.ico", "204 No Content"),
+    ] {
+        let mut client = TcpStream::connect(host)?;
+        write!(client, "GET {resource} HTTP/1.1\r\nHost: {host}\r\n\r\n")?;
+        let mut text = String::new();
+        client.read_to_string(&mut text)?;
+        assert!(text.contains(expected), "{text}");
+    }
+    Ok(())
 }

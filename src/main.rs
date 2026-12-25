@@ -73,6 +73,9 @@ fn run() -> Result<()> {
     {
         return native::extensions::worker();
     }
+    if env::args_os().nth(1).is_some_and(|s| s == "plugin") {
+        return native::plugin_cli(env::args().skip(2).collect());
+    }
     let (folder, print, mode) = match cli::parse(env::args_os().skip(1))? {
         cli::Command::Help => {
             println!(

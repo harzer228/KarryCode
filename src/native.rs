@@ -26,6 +26,8 @@ mod draft;
 mod effort;
 mod events;
 pub(crate) mod extensions;
+use extensions::plugins;
+pub(crate) use extensions::plugins::cli as plugin_cli;
 mod files;
 mod headless;
 mod mcp;
@@ -40,6 +42,7 @@ mod project;
 mod project_tools;
 mod prompts;
 mod provider;
+mod provider_catalog;
 mod questions;
 mod runtime;
 mod sandbox;
@@ -51,6 +54,7 @@ mod tasks;
 mod tools;
 mod turn;
 mod ui;
+mod update;
 mod web;
 mod work_plan;
 mod writes;
@@ -248,6 +252,8 @@ impl Provider {
 struct Session {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
     project: String,
     portable: bool,
     messages: Vec<Message>,
@@ -261,6 +267,134 @@ struct Session {
     efforts: effort::Efforts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     proposal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    archived_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    results: Vec<(String, String)>,
+}
+
+impl Session {
+    fn last_timestamp(&self) -> Option<u64> {
+        self.updated_at.or(self.created_at).filter(|&ts| ts > 0)
+    }
+
+    fn touch(&mut self, now: u64) {
+        if now == 0 {
+            return;
+        }
+        if self.created_at.is_none() {
+            self.created_at = Some(now);
+        }
+        self.updated_at = Some(now);
+    }
+}
+
+fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(any(windows, not(target_os = "linux"), test))]
+fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + i64::from(m <= 2)) as i32;
+    (year, m as u32, d as u32)
+}
+
+fn local_date_time(ts: u64) -> Option<(i32, u32, u32, u32, u32)> {
+    if ts == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime,
+        };
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        let ticks = ts.checked_add(EPOCH_DIFF_SECS)?.checked_mul(10_000_000)?;
+        let utc = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut local = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let local_secs = if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0 {
+            let local_ticks =
+                u64::from(local.dwLowDateTime) | (u64::from(local.dwHighDateTime) << 32);
+            (local_ticks / 10_000_000) as i64 - EPOCH_DIFF_SECS as i64
+        } else {
+            ts as i64
+        };
+        let days = local_secs.div_euclid(86_400);
+        let rem = local_secs.rem_euclid(86_400) as u32;
+        let (year, month, day) = civil_from_days(days);
+        Some((year, month, day, rem / 3600, (rem % 3600) / 60))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return None;
+        }
+        Some((
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1) as u32,
+            tm.tm_mday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let secs = ts as i64;
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400) as u32;
+        let (year, month, day) = civil_from_days(days);
+        Some((year, month, day, rem / 3600, (rem % 3600) / 60))
+    }
+}
+
+fn format_civil_time(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    current_year: Option<i32>,
+) -> String {
+    if Some(year) == current_year {
+        format!("{day:02}.{month:02} {hour:02}:{minute:02}")
+    } else {
+        format!("{day:02}.{month:02}.{year:04} {hour:02}:{minute:02}")
+    }
+}
+
+fn format_session_time(ts: u64) -> String {
+    let Some((year, month, day, hour, minute)) = local_date_time(ts) else {
+        return String::new();
+    };
+    let current_year = local_date_time(now_unix_secs()).map(|(y, ..)| y);
+    format_civil_time(year, month, day, hour, minute, current_year)
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Message {
@@ -284,6 +418,8 @@ struct Message {
     user_parts: Vec<draft::PreparedPart>,
     #[serde(skip)]
     op_key: Option<events::OpKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_failed: Option<bool>,
 }
 #[derive(Serialize, Deserialize)]
 struct State {
@@ -727,6 +863,7 @@ mod tests {
         let (path, content) = init_document(project.path())?.expect("document");
         assert_eq!(path, project.path().join("AGENTS.md"));
         assert!(content.contains("# AGENTS.md"));
+        assert!(content.contains("## Working guidelines"));
         assert!(content.contains("cargo test --locked --workspace"));
         assert!(content.contains("`src/`"));
         fs::write(&path, &content)?;
@@ -1148,6 +1285,7 @@ mod provider_tests {
                 id: format!("call_{index}"),
                 name: "project".into(),
                 arguments: (*arguments).into(),
+                malformed_error: None,
             })
             .collect();
         let mut history = vec![message("Fix it")];
@@ -1379,6 +1517,7 @@ mod provider_tests {
                     id: "call-1".into(),
                     name: "read".into(),
                     arguments: "{}".into(),
+                    malformed_error: None,
                 }],
                 wire_blocks: Vec::new(),
                 usage: Usage::default(),
@@ -1683,6 +1822,51 @@ mod vision_tests {
         );
         assert_eq!(plan.body["input"][1]["call_id"], "call_test");
         assert_eq!(plan.body["input"][1]["output"], "File contents");
+        Ok(())
+    }
+
+    #[test]
+    fn session_timestamps_and_archive_round_trip_with_legacy_compat() -> Result<()> {
+        let legacy = r#"{"project":"demo","portable":false,"messages":[]}"#;
+        let mut session: Session = serde_json::from_str(legacy)?;
+        assert!(!session.archived);
+        assert!(session.archived_at.is_none());
+        assert!(session.created_at.is_none());
+        assert!(session.updated_at.is_none());
+        assert_eq!(session.last_timestamp(), None);
+        assert!(format_session_time(0).is_empty());
+
+        let compact_json = serde_json::to_string(&session)?;
+        assert!(!compact_json.contains("archived"));
+        assert!(!compact_json.contains("created_at"));
+
+        session.touch(1_766_563_500);
+        assert_eq!(session.created_at, Some(1_766_563_500));
+        assert_eq!(session.updated_at, Some(1_766_563_500));
+        session.touch(1_766_567_100);
+        assert_eq!(session.created_at, Some(1_766_563_500));
+        assert_eq!(session.updated_at, Some(1_766_567_100));
+        assert_eq!(session.last_timestamp(), Some(1_766_567_100));
+
+        session.archived = true;
+        session.archived_at = Some(1_766_567_200);
+        let roundtrip: Session = serde_json::from_str(&serde_json::to_string(&session)?)?;
+        assert!(roundtrip.archived);
+        assert_eq!(roundtrip.archived_at, Some(1_766_567_200));
+        assert_eq!(roundtrip.created_at, Some(1_766_563_500));
+        assert_eq!(roundtrip.updated_at, Some(1_766_567_100));
+
+        // 2026-12-24 08:05 UTC -> civil_from_days check + year display rule
+        assert_eq!(civil_from_days(20_811), (2026, 12, 24));
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(
+            format_civil_time(2026, 12, 24, 8, 5, Some(2026)),
+            "24.12 08:05"
+        );
+        assert_eq!(
+            format_civil_time(2025, 12, 31, 23, 45, Some(2026)),
+            "31.12.2025 23:45"
+        );
         Ok(())
     }
 }

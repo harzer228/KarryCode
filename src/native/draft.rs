@@ -119,6 +119,7 @@ fn is_large_paste(text: &str) -> bool {
 pub(in crate::native) struct Draft {
     parts: Vec<Part>,
     caret: usize,
+    preferred_col: Option<usize>,
     pasted_command: bool,
     selected_all: bool,
 }
@@ -165,6 +166,7 @@ impl Draft {
         queued.parts.push(Part::Text("\n".into()));
         queued.parts.append(&mut self.parts);
         queued.caret = offset + self.caret;
+        queued.preferred_col = None;
         queued.pasted_command |= self.pasted_command;
         queued.selected_all = false;
         queued.normalize();
@@ -250,6 +252,7 @@ impl Draft {
         if !self.is_empty() {
             self.selected_all = true;
             self.caret = self.total_stops();
+            self.preferred_col = None;
         }
     }
 
@@ -272,6 +275,7 @@ impl Draft {
         let added = cleaned.graphemes(true).count();
         self.insert_text_raw(&cleaned);
         self.caret += added;
+        self.preferred_col = None;
         self.normalize();
     }
 
@@ -307,6 +311,7 @@ impl Draft {
             self.parts.insert(index, part);
         }
         self.caret += 1;
+        self.preferred_col = None;
         self.normalize();
     }
 
@@ -328,32 +333,64 @@ impl Draft {
         let added = normalized.graphemes(true).count();
         self.insert_text_raw(&normalized);
         self.caret += added;
+        self.preferred_col = None;
         self.normalize();
     }
 
     pub(in crate::native) fn left(&mut self) {
         self.selected_all = false;
+        self.preferred_col = None;
         self.caret = self.caret.saturating_sub(1);
     }
 
     pub(in crate::native) fn right(&mut self) {
         self.selected_all = false;
+        self.preferred_col = None;
         self.caret = (self.caret + 1).min(self.total_stops());
     }
 
     pub(in crate::native) fn home(&mut self) {
         self.selected_all = false;
+        self.preferred_col = None;
         self.caret = 0;
     }
 
     pub(in crate::native) fn end(&mut self) {
         self.selected_all = false;
+        self.preferred_col = None;
         self.caret = self.total_stops();
     }
 
     pub(in crate::native) fn set_caret(&mut self, stop: usize) {
         self.selected_all = false;
+        self.preferred_col = None;
         self.caret = stop.min(self.total_stops());
+    }
+
+    /// Moves the caret up by one visual line (handling both explicit `\n` and soft wrap).
+    /// Returns `false` when already on the first visual line so callers can cycle history.
+    pub(in crate::native) fn move_up(&mut self, width: usize) -> bool {
+        let (all_lines, caret_line, caret_col) = self.build_inline_lines(width);
+        if caret_line == 0 {
+            return false;
+        }
+        let target_col = *self.preferred_col.get_or_insert(caret_col);
+        self.selected_all = false;
+        self.caret = stop_on_line(&all_lines, caret_line - 1, target_col);
+        true
+    }
+
+    /// Moves the caret down by one visual line (handling both explicit `\n` and soft wrap).
+    /// Returns `false` when already on the last visual line so callers can cycle history.
+    pub(in crate::native) fn move_down(&mut self, width: usize) -> bool {
+        let (all_lines, caret_line, caret_col) = self.build_inline_lines(width);
+        if caret_line + 1 >= all_lines.len() {
+            return false;
+        }
+        let target_col = *self.preferred_col.get_or_insert(caret_col);
+        self.selected_all = false;
+        self.caret = stop_on_line(&all_lines, caret_line + 1, target_col);
+        true
     }
 
     pub(in crate::native) fn part(&self, index: usize) -> Option<&Part> {
@@ -373,18 +410,21 @@ impl Draft {
         if self.caret > stops_before {
             self.caret = self.caret.saturating_sub(removed_stops).max(stops_before);
         }
+        self.preferred_col = None;
         self.normalize();
         true
     }
 
     pub(in crate::native) fn remove_images(&mut self) {
         self.parts.retain(|part| !matches!(part, Part::Image(_)));
+        self.preferred_col = None;
         self.normalize();
     }
 
     pub(in crate::native) fn clear(&mut self) {
         self.parts.clear();
         self.caret = 0;
+        self.preferred_col = None;
         self.pasted_command = false;
         self.selected_all = false;
     }
@@ -423,6 +463,7 @@ impl Draft {
             return;
         }
         self.caret -= 1;
+        self.preferred_col = None;
         self.remove_stop(self.caret);
         self.normalize();
     }
@@ -435,6 +476,7 @@ impl Draft {
         if self.caret >= self.total_stops() {
             return;
         }
+        self.preferred_col = None;
         self.remove_stop(self.caret);
         self.normalize();
     }
@@ -582,10 +624,8 @@ impl Draft {
         self.insert_part(part);
     }
 
-    /// Computes wrapped inline lines, chip hit regions, and caret cell coordinates.
-    pub(in crate::native) fn layout_inline(&self, width: usize, max_rows: usize) -> InlineLayout {
+    fn build_inline_lines(&self, width: usize) -> (Vec<InlineLine>, usize, usize) {
         let width = width.max(4);
-        let max_rows = max_rows.max(1);
         let mut all_lines: Vec<InlineLine> = vec![InlineLine::default()];
         let mut col = 0usize;
         let mut stop = 0usize;
@@ -707,8 +747,16 @@ impl Draft {
         }
         if !caret_found {
             caret_line = all_lines.len() - 1;
-            caret_col = col.min(width.saturating_sub(1));
+            caret_col = col;
         }
+        (all_lines, caret_line, caret_col)
+    }
+
+    /// Computes wrapped inline lines, chip hit regions, and caret cell coordinates.
+    pub(in crate::native) fn layout_inline(&self, width: usize, max_rows: usize) -> InlineLayout {
+        let width = width.max(4);
+        let max_rows = max_rows.max(1);
+        let (all_lines, caret_line, caret_col) = self.build_inline_lines(width);
 
         let total_lines = all_lines.len();
         let scroll_top = caret_line
@@ -793,6 +841,22 @@ impl InlineLine {
             }
         }
         self.end_stop
+    }
+}
+
+fn stop_on_line(all_lines: &[InlineLine], line_idx: usize, target_col: usize) -> usize {
+    let line = &all_lines[line_idx];
+    let soft_wrapped = all_lines
+        .get(line_idx + 1)
+        .is_some_and(|next| line.end_stop == next.start_stop);
+    let stop = line.stop_at_col(target_col);
+    if soft_wrapped && stop >= line.end_stop {
+        line.stops
+            .last()
+            .map(|&(_, _, last_stop)| last_stop)
+            .unwrap_or(line.start_stop)
+    } else {
+        stop
     }
 }
 
@@ -1496,5 +1560,42 @@ mod tests {
             Some("Analyze [app.exe · 12 B] using [✦ demo-skill] and [⚙ shell]")
         );
         Ok(())
+    }
+
+    #[test]
+    fn move_up_and_down_navigate_multiline_and_soft_wrapped_drafts() {
+        // Explicit newlines + preferred column preserved across an empty middle line
+        let mut d = Draft::from_text("привет\n\nвторая");
+        assert!(d.move_up(40));
+        assert_eq!(d.caret, 7); // empty line between the two `\n`s
+        assert!(d.move_up(40));
+        assert_eq!(d.caret, 6); // end of "привет" (preferred_col = 6)
+        assert!(!d.move_up(40)); // top line returns false so history can step in
+        assert!(d.move_down(40));
+        assert_eq!(d.caret, 7);
+        assert!(d.move_down(40));
+        assert_eq!(d.caret, 14); // end of "вторая"
+        assert!(!d.move_down(40)); // bottom line returns false
+
+        // Inserting after moving up edits the target line accurately
+        assert!(d.move_up(40));
+        assert!(d.move_up(40));
+        d.insert("!");
+        assert_eq!(d.plain(), "привет!\n\nвторая");
+
+        // Soft-wrapped long line without '\n' moves cleanly without getting stuck on wrap edge
+        let mut wrapped = Draft::from_text("abcdefghij12345");
+        // width = 10 -> line 0: "abcdefghij" (0..10), line 1: "12345" (10..15)
+        wrapped.set_caret(12); // col 2 on line 1 ('3')
+        assert!(wrapped.move_up(10));
+        assert_eq!(wrapped.caret, 2); // col 2 on line 0 ('c')
+        assert!(!wrapped.move_up(10));
+        assert!(wrapped.move_down(10));
+        assert_eq!(wrapped.caret, 12);
+
+        // Single-line draft returns false for both directions
+        let mut single = Draft::from_text("одна строка");
+        assert!(!single.move_up(40));
+        assert!(!single.move_down(40));
     }
 }

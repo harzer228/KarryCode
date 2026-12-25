@@ -317,10 +317,13 @@ fn run_subagent(
     );
     let instruction = match role {
         "researcher" => {
-            "Investigate the assigned question and report relevant files and line numbers."
+            "Trace the relevant code and tests. Answer the assigned question with \
+             file and line references. Identify any missing evidence."
         }
         "reviewer" => {
-            "Independently review the assigned scope for likely defects and report evidence and file/line locations."
+            "Review the assigned scope for concrete defects and regressions. For each \
+             finding, give a trigger, impact and file and line reference. Rank by severity. \
+             If no defect is supported, say what you checked and what remains unverified."
         }
         _ => bail!(tr!("Неизвестная роль саб-агента", "Unknown subagent role")),
     };
@@ -393,7 +396,12 @@ fn run_subagent(
                 content: call.arguments.clone(),
                 ..Default::default()
             });
-            let result = if !tools::known(&call.name) {
+            let result = if let Some(reason) = &call.malformed_error {
+                Err(anyhow::anyhow!(
+                    "Invalid JSON arguments for tool '{}': {reason}. Re-emit with valid JSON.",
+                    call.name
+                ))
+            } else if !tools::known(&call.name) {
                 Err(anyhow::anyhow!(tr!(
                     "Неизвестный инструмент саб-агента",
                     "Unknown worker tool"

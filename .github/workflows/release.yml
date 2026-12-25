@@ -12,7 +12,34 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  metadata:
+    runs-on: ubuntu-24.04
+    outputs:
+      prefix: ${{ steps.package.outputs.prefix }}
+      manifest: ${{ steps.package.outputs.manifest }}
+      preview: ${{ steps.package.outputs.preview }}
+    steps:
+      - name: Validate tag and select asset names
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?-[a-zA-Z0-9-]+\.[0-9]{6}$ ]]; then
+            echo "prefix=karrycode-$version" >> "$GITHUB_OUTPUT"
+            echo "manifest=SHA256SUMS-$version" >> "$GITHUB_OUTPUT"
+            echo 'preview=true' >> "$GITHUB_OUTPUT"
+          elif [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo 'prefix=karrycode' >> "$GITHUB_OUTPUT"
+            echo 'manifest=SHA256SUMS' >> "$GITHUB_OUTPUT"
+            echo 'preview=false' >> "$GITHUB_OUTPUT"
+          else
+            echo 'Expected a stable version or a channel with a .DDMMNN suffix.' >&2
+            exit 1
+          fi
+
   build:
+    needs: metadata
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -21,16 +48,17 @@ jobs:
         include:
           - os: windows-2025
             target: x86_64-pc-windows-msvc
-            asset: karrycode-windows-x64.exe
+            asset: windows-x64.exe
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-            asset: karrycode-linux-gnu-x64.tar.gz
+            asset: linux-gnu-x64.tar.gz
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
-            asset: karrycode-linux-x64.tar.gz
+            asset: linux-x64.tar.gz
     env:
       TARGET: ${{ matrix.target }}
-      ASSET: ${{ matrix.asset }}
+      PREFIX: ${{ needs.metadata.outputs.prefix }}
+      ASSET: ${{ needs.metadata.outputs.prefix }}-${{ matrix.asset }}
     steps:
       - uses: actions/checkout@v6
       - name: Install the target
@@ -77,6 +105,73 @@ jobs:
         run: |
           ./tests/install.ps1 -Executable "./release-assets/$env:ASSET" `
             -Version ($env:GITHUB_REF_NAME.Substring(1))
+      - name: Build and verify Windows Setup installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          $setupBase = "$($env:PREFIX)-windows-x64-setup"
+          $setupAsset = "$setupBase.exe"
+          if ($version -match '^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?') {
+            $patch = if ($Matches[3]) { $Matches[3] } else { '0' }
+            $numVersion = "$($Matches[1]).$($Matches[2]).$patch.0"
+          } else {
+            $numVersion = '1.0.0.0'
+          }
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if (-not $iscc) {
+            foreach ($candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path -LiteralPath $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path -LiteralPath $iscc)) { throw 'ISCC.exe not found.' }
+          $binaryAbs = (Resolve-Path -LiteralPath "./release-assets/$env:ASSET").Path
+          $outAbs = (Resolve-Path -LiteralPath './release-assets').Path
+          & $iscc `
+            "/DAppVersion=$version" `
+            "/DAppNumericVersion=$numVersion" `
+            "/DBinaryPath=$binaryAbs" `
+            "/DOutputDir=$outAbs" `
+            "/DOutputBaseFilename=$setupBase" `
+            'installer\windows\karrycode.iss'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $setupPath = Join-Path $outAbs $setupAsset
+          if (-not (Test-Path -LiteralPath $setupPath)) { throw "Missing setup output: $setupPath" }
+          $hash = (Get-FileHash -LiteralPath $setupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          [IO.File]::WriteAllText("$setupPath.sha256", "$hash  $setupAsset`n", [Text.UTF8Encoding]::new($false))
+
+          $stage = Join-Path $env:RUNNER_TEMP ('karrycode-setup-smoke-' + [Guid]::NewGuid().ToString('N'))
+          try {
+            $install = Start-Process -Wait -PassThru -FilePath $setupPath -ArgumentList @(
+              '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+              "/DIR=$stage", '/TASKS='
+            )
+            if ($install.ExitCode -ne 0) { throw "Setup failed with exit code $($install.ExitCode)." }
+            $installedExe = Join-Path $stage 'bin\karrycode.exe'
+            if (-not (Test-Path -LiteralPath $installedExe)) { throw "Installed binary missing: $installedExe" }
+            $reported = (& $installedExe --version).Trim()
+            if ($reported -cne "KarryCode CLI $version") { throw "Unexpected installed version: $reported" }
+            $unins = Join-Path $stage 'unins000.exe'
+            if (-not (Test-Path -LiteralPath $unins)) { throw "Uninstaller missing: $unins" }
+            $remove = Start-Process -Wait -PassThru -FilePath $unins -ArgumentList @(
+              '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'
+            )
+            if ($remove.ExitCode -ne 0) { throw "Uninstaller failed with exit code $($remove.ExitCode)." }
+            Start-Sleep -Seconds 2
+            if (Test-Path -LiteralPath $installedExe) { throw 'Uninstaller did not remove karrycode.exe.' }
+            Write-Output "Windows Setup installer smoke test passed ($setupAsset)."
+          } finally {
+            Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+          }
       - uses: actions/upload-artifact@v6
         with:
           name: karrycode-${{ matrix.target }}
@@ -85,7 +180,9 @@ jobs:
 
   arch:
     name: Smoke test on Arch Linux
-    needs: build
+    needs: [metadata, build]
+    env:
+      PREFIX: ${{ needs.metadata.outputs.prefix }}
     runs-on: ubuntu-24.04
     container: archlinux:base
     steps:
@@ -98,18 +195,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for archive in karrycode-linux-x64.tar.gz karrycode-linux-gnu-x64.tar.gz; do
+          for archive in "$PREFIX-linux-x64.tar.gz" "$PREFIX-linux-gnu-x64.tar.gz"; do
             sha256sum --strict --check "$archive.sha256"
             tar -xzf "$archive" karrycode
             test "$(./karrycode --version)" = "KarryCode CLI ${GITHUB_REF_NAME#v}"
           done
 
   publish:
-    needs: [build, arch]
+    needs: [metadata, build, arch]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v7
         with:
           pattern: karrycode-*
@@ -120,13 +220,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          PREFIX: ${{ needs.metadata.outputs.prefix }}
+          MANIFEST: ${{ needs.metadata.outputs.manifest }}
+          PREVIEW: ${{ needs.metadata.outputs.preview }}
         shell: bash
         run: |
           set -euo pipefail
           files=(
-            karrycode-windows-x64.exe
-            karrycode-linux-gnu-x64.tar.gz
-            karrycode-linux-x64.tar.gz
+            "$PREFIX-windows-x64-setup.exe"
+            "$PREFIX-windows-x64.exe"
+            "$PREFIX-linux-gnu-x64.tar.gz"
+            "$PREFIX-linux-x64.tar.gz"
           )
           sums=()
           for file in "${files[@]}"; do
@@ -134,23 +238,84 @@ jobs:
             sha256sum --strict --check "$file.sha256"
             sums+=("$file.sha256")
           done
-          cat "${sums[@]}" > SHA256SUMS
+          cat "${sums[@]}" > "$MANIFEST"
 
           tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          title="KarryCode $version"
+          latest=true
+          if [[ "$PREVIEW" == true ]]; then
+            latest=false
+          fi
+          flags=(--title "$title" --prerelease="$PREVIEW" --latest="$latest")
+          notes="$RUNNER_TEMP/release-notes.md"
+          changelog="$RUNNER_TEMP/changelog-section.md"
+          awk -v header="## $version" '$0 == header {emit=1; next} /^## / {emit=0} emit' ../CHANGELOG.md > "$changelog"
+
+          setup_asset="$PREFIX-windows-x64-setup.exe"
+          setup_url="https://github.com/$GH_REPO/releases/download/$tag/$setup_asset"
+          if [[ "$PREVIEW" == true ]]; then
+            ps_cmd="& ([scriptblock]::Create((irm https://raw.githubusercontent.com/$GH_REPO/$tag/install.ps1))) -Version $tag"
+            sh_cmd="curl -fsSL https://raw.githubusercontent.com/$GH_REPO/$tag/install.sh | sh -s -- --version $tag"
+          else
+            ps_cmd="irm https://raw.githubusercontent.com/$GH_REPO/main/install.ps1 | iex"
+            sh_cmd="curl -fsSL https://raw.githubusercontent.com/$GH_REPO/main/install.sh | sh"
+          fi
+
+          {
+            cat <<EOF
+          ## Install · Установка
+
+          **Windows x64 — Installer · Установщик (рекомендуется)**
+
+          Download / Скачать: [\`$setup_asset\`]($setup_url)
+
+          Installs \`karrycode\` to \`%LOCALAPPDATA%\\Programs\\KarryCode\\bin\`, adds it to user \`PATH\`, and creates a Start Menu shortcut. Uninstalling keeps your encrypted profile.  
+          Устанавливает \`karrycode\` в \`%LOCALAPPDATA%\\Programs\\KarryCode\\bin\`, добавляет в \`PATH\` и создаёт ярлык в меню «Пуск». При удалении зашифрованный профиль сохраняется.
+
+          **Windows x64 — PowerShell**
+
+          \`\`\`powershell
+          $ps_cmd
+          karrycode
+          \`\`\`
+
+          **Linux x64** (Ubuntu / Arch)
+
+          \`\`\`sh
+          $sh_cmd
+          ~/.local/bin/karrycode
+          \`\`\`
+
+          **Cargo** (Rust 1.100.0)
+
+          \`\`\`sh
+          cargo install --git https://github.com/$GH_REPO --tag $tag --locked
+          \`\`\`
+
+          > Portable standalone binaries (\`$PREFIX-windows-x64.exe\`, Linux tarballs) and \`$MANIFEST\` are attached below for manual downloads, \`install.ps1\`/\`install.sh\`, and built-in \`/update\`.
+
+          EOF
+            if [[ -s "$changelog" ]]; then
+              printf "## What's new · Что нового\n"
+              cat "$changelog"
+              printf '\n'
+            fi
+            cat <<EOF
+          ---
+
+          [Telegram @KarryCode](https://t.me/KarryCode) · [Full Changelog · История изменений](https://github.com/$GH_REPO/blob/$tag/CHANGELOG.md)
+          EOF
+          } > "$notes"
+          flags+=(--notes-file "$notes")
           if draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
             if [[ "$draft" != true ]]; then
-              if [[ "$(gh release view "$tag" --json isPrerelease --jq .isPrerelease)" == true ]]; then
-                gh release upload "$tag" "${files[@]}" "${sums[@]}" SHA256SUMS --clobber
-                gh release edit "$tag" --target "$GITHUB_SHA"
-                echo 'Updated the existing pre-release.'
-                exit 0
-              fi
               echo 'This release is already public.'
               exit 0
             fi
-            gh release upload "$tag" "${files[@]}" "${sums[@]}" SHA256SUMS --clobber
+            gh release upload "$tag" "${files[@]}" "${sums[@]}" "$MANIFEST" --clobber
+            gh release edit "$tag" "${flags[@]}" --draft=false
           else
-            gh release create "$tag" --verify-tag --draft --generate-notes \
-              --title "KarryCode ${tag#v}" "${files[@]}" "${sums[@]}" SHA256SUMS
+            gh release create "$tag" --verify-tag "${flags[@]}" "${files[@]}" "${sums[@]}" "$MANIFEST"
           fi
-          gh release edit "$tag" --draft=false --prerelease=false --latest
+          test "$(gh release view "$tag" --json isPrerelease --jq .isPrerelease)" = "$PREVIEW"

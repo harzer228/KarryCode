@@ -43,7 +43,8 @@ impl Agent<'_> {
         let Some(reply) = bg.pending_reply.as_ref() else {
             return false;
         };
-        if bg.step + 1 >= turn::MAX_TOOL_ROUNDS
+        if tab.plugins.active
+            || bg.step + 1 >= turn::MAX_TOOL_ROUNDS
             || bg.canceled.load(Ordering::Relaxed)
             || bg.chat_only
             || bg.progress.is_some()
@@ -51,6 +52,14 @@ impl Agent<'_> {
             return false;
         }
         let native = !reply.calls.is_empty();
+        if native
+            && reply
+                .calls
+                .iter()
+                .any(|call| call.malformed_error.is_some())
+        {
+            return false;
+        }
         let calls = if native {
             reply
                 .calls
@@ -110,7 +119,8 @@ impl Agent<'_> {
                     ..Default::default()
                 });
             }
-            let Ok(text) = actions::project_read(&tab.directory, action, &mut baseline, &results)
+            let Ok(text) =
+                actions::project_read(&tab.directory, action, &mut baseline, &mut results)
             else {
                 return false;
             };

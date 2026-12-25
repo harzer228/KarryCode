@@ -262,6 +262,8 @@ class ScenarioServer(ThreadingHTTPServer):
         self.stream_delay = stream_delay
         self.requests: list[dict] = []
         self.scripted_replies: list[str] = []
+        self.scripted_reasoning: list[str] = []
+        self.scripted_title: str | None = None
         self.on_reply_sent = None
         self.scripted_usage: list[dict] = []
         self.status_in_request = False
@@ -296,7 +298,7 @@ class ScenarioHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length)) if length else {}
         path = urlsplit(self.path).path
         srv: ScenarioServer = self.server  # type: ignore[assignment]
-        srv.requests.append({"path": path, "model": body.get("model"), "stream": body.get("stream")})
+        srv.requests.append({"tools":bool(body.get("tools")), "path": path, "model": body.get("model"), "stream": body.get("stream")})
         if srv.scripted_usage:
             payload = json.dumps(body.get("messages", []), ensure_ascii=False)
             dialog = [m for m in body.get("messages", []) if m.get("role") != "system"]
@@ -315,6 +317,29 @@ class ScenarioHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": {"message": "Unsupported model requested"}})
             return
 
+        messages = body.get("messages", [])
+        sys_text = messages[0].get("content", "") if messages and messages[0].get("role") == "system" else ""
+        if not body.get("stream") and isinstance(sys_text, str) and "tab title" in sys_text.lower():
+            title_reply = srv.scripted_title or "Short AI Title"
+            model = body.get("model", MODEL)
+            self._json(
+                200,
+                {
+                    "id": "chatcmpl-title",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": model,
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": title_reply},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+            return
+
         if srv.scripted_replies:
             reply_text = srv.scripted_replies.pop(0)
             if srv.on_reply_sent:
@@ -322,7 +347,6 @@ class ScenarioHandler(BaseHTTPRequestHandler):
             chunks = [reply_text]
             delay = 0.0
         else:
-            messages = body.get("messages", [])
             last = json.dumps(messages[-1]["content"]) if messages else ""
             if PROMPT in last:
                 chunks = [*LINES, END]
@@ -362,6 +386,9 @@ class ScenarioHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         try:
             self._chunk(model, {"role": "assistant"})
+            if srv.scripted_reasoning:
+                reasoning_text = srv.scripted_reasoning.pop(0)
+                self._chunk(model, {"reasoning_content": reasoning_text})
             for piece in chunks:
                 if delay > 0:
                     time.sleep(delay)
@@ -390,6 +417,8 @@ class ScenarioHandler(BaseHTTPRequestHandler):
 def isolated_env(temp_dir: Path, endpoint: str | None = None) -> dict[str, str]:
     if windows_cli is not None:
         env = windows_cli.isolated_environment(temp_dir, endpoint or "http://127.0.0.1:1")
+        env["KARRYCODE_NO_UPDATE_CHECK"] = "1"
+        env["KARRYCODE_NO_AUTO_TITLE"] = "1"
         if endpoint is None:
             for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
                 env.pop(k, None)
@@ -403,7 +432,13 @@ def isolated_env(temp_dir: Path, endpoint: str | None = None) -> dict[str, str]:
         p = temp_dir / key.lower()
         p.mkdir(exist_ok=True)
         env[key] = str(p)
-    env.update(TERM="xterm-256color", COLORTERM="truecolor", NO_PROXY="localhost,127.0.0.1")
+    env.update(
+        TERM="xterm-256color",
+        COLORTERM="truecolor",
+        NO_PROXY="localhost,127.0.0.1",
+        KARRYCODE_NO_UPDATE_CHECK="1",
+        KARRYCODE_NO_AUTO_TITLE="1",
+    )
     return env
 
 
@@ -415,7 +450,7 @@ def seed_profile(exe: Path, temp_dir: Path, endpoint: str, size: tuple[int, int]
     term = ScenarioTerminal([str(exe)], workspace, env, size)
     try:
         term.wait(r"First launch|Первый запуск")
-        term.write("\x1b[B\x1b[B\r")
+        term.write("\r")
         term.wait("2/3")
         term.write(f"{endpoint}/v1\tfixture-key\r")
         term.wait("3/3")
@@ -524,9 +559,15 @@ def run_picker_case(exe: Path, size: tuple[int, int]) -> dict:
                 time.sleep(0.12)
                 term.write("я")
                 # Large ConPTY frames can arrive in several chunks under load.
-                term.wait("я(?:▏)?проверка", seconds=4)
-                after_lines = term.lines()
-                draft_after = extract_composer_draft(after_lines)
+                deadline = time.monotonic() + 4
+                while True:
+                    after_lines = term.lines()
+                    draft_after = extract_composer_draft(after_lines)
+                    if draft_after == "япроверка":
+                        break
+                    if time.monotonic() >= deadline:
+                        raise AssertionError(f"Draft after picker: {draft_after!r}\n" + "\n".join(after_lines))
+                    time.sleep(0.03)
                 history_after = [ln[:hist_cols] for ln in after_lines[1:4]]
                 history_shift = 0 if history_before == history_after else 1
 
@@ -986,13 +1027,16 @@ def run_context_case(exe: Path, size: tuple[int, int], case: str) -> dict:
         release.wait(25)
 
     def click_label(term: ScenarioTerminal, pattern: str) -> None:
-        for i, line in enumerate(term.lines()):
+        # ConPTY can deliver the composer and the Overview in separate reads.
+        # Click in the same frame that actually contains the complete label.
+        frame = term.wait(pattern, seconds=4)
+        for i, line in enumerate(frame.split("\n")):
             hit = re.search(pattern, line)
             if hit:
                 coords = f"0;{hit.start()+1};{i+1}"
                 term.write(f"\x1b[<{coords}M\x1b[<{coords}m")
                 return
-        raise AssertionError(f"Missing {pattern}\n{term.display()}")
+        raise AssertionError(f"Missing {pattern}\n{frame}")
 
     def scroll_to_last(term: ScenarioTerminal) -> None:
         if size[1] < 28:

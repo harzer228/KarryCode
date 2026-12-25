@@ -20,6 +20,19 @@ impl Agent<'_> {
         let preferences = self.preferences();
         let mut implementation = None;
         #[cfg(windows)]
+        if command == desktop::PAUSE_COMMAND {
+            self.desktop_access.pause();
+            self.desktop = None;
+            self.desktop_owner = None;
+            self.images.clear();
+            self.screen.desktop_active(false);
+            self.screen.notice(tr!(
+                "Пауза. Возобновить через /computer.",
+                "Paused. Resume via /computer."
+            ));
+            return Ok(Flow::Next);
+        }
+        #[cfg(windows)]
         if command == desktop::STOP_COMMAND {
             self.desktop = None;
             self.desktop_access.stop();
@@ -48,6 +61,24 @@ impl Agent<'_> {
             ("", "")
         };
         match (cmd_key, cmd_arg) {
+            ("/computer", _) => {
+                #[cfg(windows)]
+                if self
+                    .desktop_access
+                    .menu(&mut self.screen, self.state.settings.desktop)?
+                {
+                    self.desktop = None;
+                    self.desktop_owner = None;
+                    self.images.clear();
+                    self.screen.desktop_active(false);
+                }
+                #[cfg(not(windows))]
+                self.screen.notice(tr!(
+                    "Управление доступно в Windows.",
+                    "Computer Use requires Windows."
+                ));
+                return Ok(Flow::Next);
+            }
             ("/setting", _) => {
                 #[cfg(windows)]
                 let paused = self.desktop_access.paused();
@@ -113,15 +144,32 @@ impl Agent<'_> {
                 }
                 return Ok(Flow::Next);
             }
-            ("/extensions", _) => {
-                match extensions::menu(
-                    &mut self.screen,
-                    self.root,
-                    directory,
-                    &mut self.state.settings.extensions,
-                    &self.registry,
-                ) {
+            ("/plugins" | "/extensions", _) => {
+                let change = if cmd_key == "/plugins" {
+                    plugins::menu(
+                        &mut self.screen,
+                        self.root,
+                        directory,
+                        &mut self.state.settings,
+                        &mut self.hub,
+                    )
+                } else {
+                    extensions::menu(
+                        &mut self.screen,
+                        self.root,
+                        directory,
+                        &mut self.state.settings.extensions,
+                        &self.registry,
+                    )
+                };
+                match change {
                     Ok(true) => {
+                        self.plugins
+                            .retain_approved(&self.state.settings.plugins, directory);
+                        for tab in self.tab_states.values_mut() {
+                            tab.plugins
+                                .retain_approved(&self.state.settings.plugins, &tab.directory);
+                        }
                         save(self.profile.work.path(), &self.state)?;
                         self.profile.save_background()?;
                         self.registry = extensions::Registry::load(
@@ -391,7 +439,7 @@ impl Agent<'_> {
                     if cmd_key == "/model" && changed {
                         self.screen
                             .notice(tr!("Список моделей сохранён.", "Models saved."));
-                    } else {
+                    } else if !changed {
                         self.screen.notice("");
                     }
                 }
@@ -432,7 +480,7 @@ impl Agent<'_> {
                 loop {
                     let statuses = self.hub.statuses().to_vec();
                     let tools = self.hub.tools();
-                    let candidates = self.hub.candidates();
+                    let candidates = self.hub.candidates(directory);
                     match self.screen.mcp(&statuses, &tools, &candidates)? {
                         ui::McpAction::Close => break,
                         ui::McpAction::Restart => {
@@ -650,6 +698,7 @@ impl Agent<'_> {
             ("/new", _) => {
                 let (project, portable) = project_location(&self.bundle, directory);
                 let id = tabs::fresh_id()?;
+                let now = now_unix_secs();
                 self.stash_active_tab();
                 self.state.sessions.push(Session {
                     id: Some(tabs::format_id(id)),
@@ -657,6 +706,8 @@ impl Agent<'_> {
                     portable,
                     messages: vec![],
                     mode: DialogMode::Agent,
+                    created_at: (now > 0).then_some(now),
+                    updated_at: (now > 0).then_some(now),
                     ..Default::default()
                 });
                 self.tabs.open(id);
@@ -672,54 +723,15 @@ impl Agent<'_> {
                 return Ok(Flow::Next);
             }
             ("/sessions", _) => {
-                let (project, portable) = project_location(&self.bundle, directory);
-                let candidates: Vec<_> = self
-                    .state
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, session)| {
-                        session.project == project && session.portable == portable
-                    })
-                    .map(|(i, session)| {
-                        let name: String = session
-                            .messages
-                            .iter()
-                            .find(|msg| msg.role == "user" && !msg.summary)
-                            .and_then(|msg| msg.content.lines().next())
-                            .unwrap_or(tr!("Новый чат", "New chat"))
-                            .chars()
-                            .filter(|ch| !ch.is_control())
-                            .take(72)
-                            .collect();
-                        let sid = tabs::session_id(session);
-                        let mark = if sid == Some(self.session_id) && !self.temporary {
-                            "●"
-                        } else if sid.is_some_and(|id| self.tabs.order().contains(&id)) {
-                            "◌"
-                        } else {
-                            " "
-                        };
-                        let turns = session
-                            .messages
-                            .iter()
-                            .filter(|msg| msg.role == "user" && !msg.summary)
-                            .count();
-                        let count_tag = if turns > 0 {
-                            trf!("  ·  {turns} сообщ.", "  ·  {turns} msgs")
-                        } else {
-                            String::new()
-                        };
-                        (i, format!("{mark} {name}{count_tag}"))
-                    })
-                    .collect();
-                let names: Vec<_> = candidates.iter().map(|(_, name)| name.clone()).collect();
-                if let Some(selected) = self
-                    .screen
-                    .choose(tr!("Диалоги", "Conversations"), &names)?
-                {
-                    self.open_session_tab(candidates[selected].0)?;
-                }
+                self.sessions_menu(directory, label)?;
+                return Ok(Flow::Next);
+            }
+            ("/archive", _) => {
+                self.archive_menu(directory, label)?;
+                return Ok(Flow::Next);
+            }
+            ("/update", _) => {
+                self.update_menu()?;
                 return Ok(Flow::Next);
             }
             ("/temporary", _) => {
@@ -743,6 +755,8 @@ impl Agent<'_> {
                     return Ok(Flow::Next);
                 }
                 self.history.clear();
+                self.title = None;
+                self.pending_titles.remove(&self.session_id);
                 self.wire.clear();
                 self.images.clear();
                 self.proposed_plan = None;
@@ -761,9 +775,12 @@ impl Agent<'_> {
                 self.screen.set_dialog_mode(mode);
                 if !self.temporary {
                     let idx = self.sync_session_index();
+                    self.state.sessions[idx].title = None;
                     self.state.sessions[idx].messages.clear();
                     self.state.sessions[idx].plan = self.plan.clone();
                     self.state.sessions[idx].proposal = None;
+                    self.state.sessions[idx].results.clear();
+                    self.state.sessions[idx].touch(now_unix_secs());
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save_background()?;
                 }
@@ -797,6 +814,7 @@ impl Agent<'_> {
                     &mut self.history,
                     &mut self.wire,
                     compact::Trigger::Manual,
+                    &mut self.plugins,
                     |messages, wire| {
                         input_estimate(&prepare_work_request(
                             &provider, messages, mode, &extra, wire,
@@ -806,6 +824,7 @@ impl Agent<'_> {
                 if outcome == compact::Outcome::Compacted && !self.temporary {
                     let idx = self.sync_session_index();
                     self.state.sessions[idx].messages = self.history.clone();
+                    self.state.sessions[idx].touch(now_unix_secs());
                     save(self.profile.work.path(), &self.state)?;
                     self.profile.save_background()?;
                 }
@@ -862,6 +881,14 @@ impl Agent<'_> {
                         list.push(format!("• {} — {}", tool.name, tool.description));
                     }
                     sections.push(list.join("\n"));
+                }
+                if !self.planning && !self.diagnose && !self.recovery {
+                    let tools = plugins::tool_summaries(&self.state.settings.plugins, directory)
+                        .map(|(name, desc)| format!("• {name} — {desc}"))
+                        .collect::<Vec<_>>();
+                    if !tools.is_empty() {
+                        sections.push(format!("OpenCode\n{}", tools.join("\n")));
+                    }
                 }
                 for error in &self.registry.errors {
                     sections.push(format!("! {error}"));
@@ -1090,6 +1117,8 @@ impl Agent<'_> {
             self.state.sessions[self.index].proposal = None;
             self.state.sessions[self.index].model = self.choice.clone();
             self.state.sessions[self.index].efforts = self.efforts.clone();
+            self.state.sessions[self.index].results.clear();
+            self.state.sessions[self.index].touch(now_unix_secs());
             if let Err(error) =
                 save(self.profile.work.path(), &self.state).and_then(|()| self.profile.save())
             {
@@ -1103,6 +1132,14 @@ impl Agent<'_> {
             }
             *self.workspace = next.clone();
         }
+        #[cfg(windows)]
+        {
+            self.desktop_access.reset_chat();
+            self.desktop = None;
+            self.desktop_owner = None;
+            self.screen.desktop_active(false);
+        }
+        self.plugins = Default::default();
         self.directory = next;
         self.plan.recheck();
         self.results = project_tools::Results::default();
@@ -1142,6 +1179,418 @@ impl Agent<'_> {
         } else {
             self.screen
                 .notice(tr!("Папка проекта изменена.", "Project folder changed."));
+        }
+        Ok(())
+    }
+
+    fn session_display_title(session: &Session) -> String {
+        if let Some(title) = session.title.as_deref().and_then(tabs::sanitize_ai_title) {
+            return title;
+        }
+        session
+            .messages
+            .iter()
+            .find(|msg| msg.role == "user" && !msg.summary)
+            .and_then(|msg| msg.content.lines().next())
+            .unwrap_or(tr!("Новый чат", "New chat"))
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(56)
+            .collect()
+    }
+
+    fn session_list_row(
+        &self,
+        session: &Session,
+        include_mark: bool,
+        ts: Option<u64>,
+    ) -> (String, String) {
+        let name = Self::session_display_title(session);
+        let turns = session
+            .messages
+            .iter()
+            .filter(|msg| msg.role == "user" && !msg.summary)
+            .count();
+        let count_tag = if turns > 0 {
+            trf!("  ·  {turns} сообщ.", "  ·  {turns} msgs")
+        } else {
+            String::new()
+        };
+        let date_col = ts
+            .map(format_session_time)
+            .filter(|text| !text.is_empty())
+            .unwrap_or_else(|| tr!("без даты", "no date").to_owned());
+        let left = if include_mark {
+            let sid = tabs::session_id(session);
+            let mark = if sid == Some(self.session_id) && !self.temporary {
+                "●"
+            } else if sid.is_some_and(|id| self.tabs.order().contains(&id)) {
+                "◌"
+            } else {
+                " "
+            };
+            format!("{mark} {name}{count_tag}")
+        } else {
+            format!("  {name}{count_tag}")
+        };
+        (left, date_col)
+    }
+
+    fn sessions_menu(&mut self, directory: &Path, label: &str) -> Result<()> {
+        if !self.temporary {
+            let idx = self.sync_session_index();
+            if self.state.sessions[idx].messages.is_empty()
+                && self.state.sessions[idx].last_timestamp().is_none()
+            {
+                self.state.sessions[idx].touch(now_unix_secs());
+            }
+        }
+        let (project, portable) = project_location(&self.bundle, directory);
+        let mut candidates: Vec<(usize, u64, (String, String))> = self
+            .state
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| {
+                session.project == project && session.portable == portable && !session.archived
+            })
+            .map(|(i, session)| {
+                let ts = session.last_timestamp();
+                (i, ts.unwrap_or(0), self.session_list_row(session, true, ts))
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        let archived_count = self
+            .state
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.project == project && session.portable == portable && session.archived
+            })
+            .count();
+        let mut rows: Vec<(String, String)> =
+            candidates.iter().map(|(_, _, row)| row.clone()).collect();
+        if archived_count > 0 {
+            rows.push((
+                trf!("  Архив ({archived_count})", "  Archive ({archived_count})"),
+                "/archive".to_owned(),
+            ));
+        }
+        if rows.is_empty() {
+            self.screen.notice(tr!(
+                "В этом проекте пока нет сохранённых диалогов.",
+                "No saved conversations in this project yet."
+            ));
+            return Ok(());
+        }
+        if let Some(selected) = self
+            .screen
+            .choose_columns(tr!("Диалоги", "Conversations"), &rows)?
+        {
+            if selected < candidates.len() {
+                self.open_session_tab(candidates[selected].0)?;
+            } else {
+                self.archive_menu(directory, label)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn archive_menu(&mut self, directory: &Path, label: &str) -> Result<()> {
+        loop {
+            let (project, portable) = project_location(&self.bundle, directory);
+            let mut archived: Vec<(usize, u64, (String, String))> = self
+                .state
+                .sessions
+                .iter()
+                .enumerate()
+                .filter(|(_, session)| {
+                    session.project == project && session.portable == portable && session.archived
+                })
+                .map(|(i, session)| {
+                    let ts = session.last_timestamp().or(session.archived_at);
+                    let sort_key = session.archived_at.or(ts).unwrap_or(0);
+                    (i, sort_key, self.session_list_row(session, false, ts))
+                })
+                .collect();
+            archived.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+            let mut rows = vec![(
+                tr!("+ Архивировать текущий чат", "+ Archive current chat").to_owned(),
+                String::new(),
+            )];
+            rows.extend(archived.iter().map(|(_, _, row)| row.clone()));
+
+            let title = if archived.is_empty() {
+                tr!("Архив чатов", "Archived chats").to_owned()
+            } else {
+                trf!("Архив чатов ({})", "Archived chats ({})", archived.len())
+            };
+            let Some(choice) = self.screen.choose_columns(&title, &rows)? else {
+                return Ok(());
+            };
+            if choice == 0 {
+                if self.temporary || self.recovery {
+                    self.screen.notice(tr!(
+                        "Временный чат не сохраняется и не может быть архивирован.",
+                        "Temporary chat is not saved and cannot be archived."
+                    ));
+                    return Ok(());
+                }
+                if self.history.is_empty() {
+                    self.screen.notice(tr!(
+                        "Текущий чат пуст — архивировать нечего.",
+                        "Current chat is empty — nothing to archive."
+                    ));
+                    return Ok(());
+                }
+                let now = now_unix_secs();
+                let idx = self.sync_session_index();
+                self.state.sessions[idx].messages = self.history.clone();
+                self.state.sessions[idx].mode = self.screen.dialog_mode();
+                self.state.sessions[idx].plan = self.plan.clone();
+                self.state.sessions[idx].model = self.choice.clone();
+                self.state.sessions[idx].efforts = self.efforts.clone();
+                self.state.sessions[idx].proposal = self.proposed_plan.clone();
+                self.state.sessions[idx].results = self.results.to_persisted();
+                self.state.sessions[idx].archived = true;
+                self.state.sessions[idx].archived_at = (now > 0).then_some(now);
+                self.state.sessions[idx].touch(now);
+
+                let old_sid = self.session_id;
+                self.tabs.forget(old_sid);
+                self.tab_states.remove(&old_sid);
+                self.runtime.clear_session(old_sid);
+                #[cfg(windows)]
+                if self.desktop_owner == Some(old_sid) {
+                    self.desktop = None;
+                    self.desktop_owner = None;
+                    self.screen.desktop_active(false);
+                }
+
+                if let Some(next_id) = self.tabs.active() {
+                    self.activate_tab_state(next_id)?;
+                } else {
+                    let fresh_id = tabs::fresh_id()?;
+                    self.state.sessions.push(Session {
+                        id: Some(tabs::format_id(fresh_id)),
+                        project,
+                        portable,
+                        messages: vec![],
+                        mode: DialogMode::Agent,
+                        created_at: (now > 0).then_some(now),
+                        updated_at: (now > 0).then_some(now),
+                        ..Default::default()
+                    });
+                    self.tabs.open(fresh_id);
+                    let st = tabs::TabState::fresh(fresh_id, self.directory.clone(), false)
+                        .with_permission_mode(self.state.settings.default_permission_mode);
+                    self.tab_states.insert(fresh_id, st);
+                    self.activate_tab_state(fresh_id)?;
+                }
+                self.sync_tab_bar();
+                self.screen
+                    .tool_background(&self.history, label, directory)?;
+                save(self.profile.work.path(), &self.state)?;
+                self.profile.save_background()?;
+                self.screen.notice(tr!(
+                    "Чат перенесён в архив. Вернуть его можно в /archive.",
+                    "Chat archived. Restore it anytime in /archive."
+                ));
+                return Ok(());
+            }
+
+            let session_idx = archived[choice - 1].0;
+            let item_title = Self::session_display_title(&self.state.sessions[session_idx]);
+            let actions = [
+                tr!("Разархивировать и открыть", "Unarchive and open").to_owned(),
+                tr!("Только разархивировать", "Unarchive only").to_owned(),
+            ];
+            let Some(action) = self.screen.choose(&item_title, &actions)? else {
+                continue;
+            };
+            let now = now_unix_secs();
+            self.state.sessions[session_idx].archived = false;
+            self.state.sessions[session_idx].archived_at = None;
+            self.state.sessions[session_idx].touch(now);
+            save(self.profile.work.path(), &self.state)?;
+            self.profile.save_background()?;
+            if action == 0 {
+                self.open_session_tab(session_idx)?;
+                self.sync_tab_bar();
+                self.screen.notice(tr!(
+                    "Чат возвращён из архива.",
+                    "Chat restored from archive."
+                ));
+                return Ok(());
+            }
+            self.screen.notice(tr!(
+                "Чат возвращён из архива и доступен в /sessions.",
+                "Chat restored from archive and available in /sessions."
+            ));
+        }
+    }
+
+    fn update_menu(&mut self) -> Result<()> {
+        let Some(check_result) = self.screen.wait_for_web(
+            tr!(
+                "Проверяю обновления KarryCode…",
+                "Checking for KarryCode updates…"
+            ),
+            update::check_now,
+        )?
+        else {
+            self.screen.notice(tr!(
+                "Проверка обновлений отменена.",
+                "Update check canceled."
+            ));
+            return Ok(());
+        };
+        let plan = match check_result {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.screen.report(
+                    tr!("Обновление KarryCode", "KarryCode Update"),
+                    &format!("{error:#}"),
+                )?;
+                return Ok(());
+            }
+        };
+
+        let available_ver = plan.recommended.as_ref().map(|rel| rel.version.clone());
+        self.screen.set_available_update(available_ver.clone());
+        update::write_cache(self.profile.work.path(), available_ver);
+
+        let chosen = match (plan.recommended, plan.latest_prerelease) {
+            (None, None) => {
+                let channel = if update::ReleaseVersion::parse(crate::RELEASE_VERSION)
+                    .is_some_and(|v| v.is_prerelease())
+                {
+                    "pre-release"
+                } else {
+                    "stable"
+                };
+                let body = trf!(
+                    "Текущая версия: KarryCode CLI {} ({channel})\n\nУстановлена актуальная версия, обновлений нет.",
+                    "Current version: KarryCode CLI {} ({channel})\n\nYou are up to date; no newer releases found.",
+                    crate::RELEASE_VERSION
+                );
+                self.screen
+                    .report(tr!("Обновление KarryCode", "KarryCode Update"), &body)?;
+                return Ok(());
+            }
+            (Some(rec), None) => rec,
+            (None, Some(pre)) => pre,
+            (Some(rec), Some(pre)) => {
+                let options = [
+                    trf!(
+                        "{} · стабильный релиз (рекомендуется)",
+                        "{} · stable release (recommended)",
+                        rec.version
+                    ),
+                    trf!(
+                        "{} · предварительная сборка (pre-release)",
+                        "{} · pre-release build",
+                        pre.version
+                    ),
+                ];
+                match self.screen.choose(
+                    tr!("Выбери версию для обновления", "Choose update release"),
+                    &options,
+                )? {
+                    Some(0) => rec,
+                    Some(1) => pre,
+                    _ => return Ok(()),
+                }
+            }
+        };
+
+        let kind = if chosen.prerelease {
+            tr!("предварительная сборка (pre-release)", "pre-release build")
+        } else {
+            tr!("стабильный релиз", "stable release")
+        };
+        let notes = update::format_release_notes(&chosen.body);
+        let mut detail = trf!(
+            "Текущая версия: {}\nНовая версия: {} ({kind})\nРепозиторий: {}\nФайл: {}\n\nПеред заменой проверяется SHA-256 из {} и вывод --version.",
+            "Current version: {}\nNew version: {} ({kind})\nRepository: {}\nAsset: {}\n\nSHA-256 from {} and --version output are verified before replacing the binary.",
+            crate::RELEASE_VERSION,
+            chosen.version,
+            update::REPO,
+            chosen.asset_name,
+            chosen.sums_name
+        );
+        if !notes.is_empty() {
+            detail.push_str("\n\n");
+            detail.push_str(&notes);
+        }
+        let title = trf!(
+            "Установить KarryCode {}?",
+            "Install KarryCode {}?",
+            chosen.version
+        );
+        if !self.screen.review(&title, &detail)? {
+            return Ok(());
+        }
+
+        let confirm_title = trf!(
+            "Точно обновить KarryCode до {}?",
+            "Confirm updating KarryCode to {}?",
+            chosen.version
+        );
+        let confirm_options = [
+            tr!("Отмена", "Cancel").to_owned(),
+            trf!(
+                "Да, скачать и установить {}",
+                "Yes, download and install {}",
+                chosen.version
+            ),
+        ];
+        if self.screen.choose(&confirm_title, &confirm_options)? != Some(1) {
+            self.screen
+                .notice(tr!("Обновление отменено.", "Update canceled."));
+            return Ok(());
+        }
+
+        let target_version = chosen.version.clone();
+        let label = trf!(
+            "Скачиваю KarryCode {}…",
+            "Downloading KarryCode {}…",
+            target_version
+        );
+        let Some(install_result) = self.screen.wait_for_web_with_timeout(
+            &label,
+            update::DOWNLOAD_TIMEOUT,
+            move |cancel| update::install_release(&chosen, cancel),
+        )?
+        else {
+            self.screen.notice(tr!(
+                "Установка обновления отменена.",
+                "Update installation canceled."
+            ));
+            return Ok(());
+        };
+        match install_result {
+            Ok(installed) => {
+                self.screen.set_available_update(None);
+                update::write_cache(self.profile.work.path(), None);
+                let report = trf!(
+                    "Установлена версия KarryCode CLI {installed}.\n\nПерезапусти karrycode, чтобы перейти на новую версию.",
+                    "Installed KarryCode CLI {installed}.\n\nRestart karrycode to run the new version."
+                );
+                self.screen
+                    .report(tr!("Обновление установлено", "Update installed"), &report)?;
+                self.screen.notice(&trf!(
+                    "Обновление {installed} установлено — перезапусти karrycode.",
+                    "Update {installed} installed — restart karrycode."
+                ));
+            }
+            Err(error) => {
+                self.screen.report(
+                    tr!("Ошибка обновления", "Update failed"),
+                    &format!("{error:#}"),
+                )?;
+            }
         }
         Ok(())
     }
@@ -1314,16 +1763,13 @@ pub(super) fn init_document(directory: &Path) -> Result<Option<(PathBuf, String)
         }
     }
     let stack = if stacks.is_empty() {
-        tr!("не определён", "not detected").to_owned()
+        "not detected".to_owned()
     } else {
         stacks.join(", ")
     };
     let commands = if commands.is_empty() {
-        tr!(
-            "Проверки не обнаружены. Уточни команды у пользователя.",
-            "No checks detected. Ask the user for the commands."
-        )
-        .to_owned()
+        "No checks detected. Look for build and test commands in project documentation and CI."
+            .to_owned()
     } else {
         commands
             .iter()
@@ -1332,29 +1778,27 @@ pub(super) fn init_document(directory: &Path) -> Result<Option<(PathBuf, String)
             .join("\n")
     };
     let structure = if entries.is_empty() {
-        tr!("пусто", "empty").to_owned()
+        "empty".to_owned()
     } else {
         entries.join(" · ")
     };
     let content = format!(
         "# AGENTS.md\n\n\
-         Инструкции для ИИ-агентов, работающих в этом проекте. Файл создан командой `/init`\n\
-         в KarryCode. Его читает встроенный агент перед началом работы.\n\n\
-         ## Проект\n\n\
-         - Имя: `{name}`\n\
-         - Стек: {stack}\n\n\
-         ## Команды\n\n\
+         Project guidance for coding agents, generated by KarryCode `/init`.\n\n\
+         ## Project\n\n\
+         - Name: `{name}`\n\
+         - Stack: {stack}\n\n\
+         ## Suggested checks\n\n\
          {commands}\n\n\
-         ## Структура\n\n\
+         ## Project layout\n\n\
          {structure}\n\n\
-         ## Правила работы\n\n\
-         - Прочитай README.md и этот файл перед первой правкой.\n\
-         - Меняй только то, что нужно для задачи; не переформатируй чужие файлы.\n\
-         - Перед правкой прочитай файл; для замены используй точный фрагмент.\n\
-         - После изменений предложи проверку из списка выше; команды выполняются с\n\
-           подтверждением пользователя.\n\
-         - Не выводи содержимое `.env`, ключей, профиля и других файлов с секретами.\n\
-         - В ответе отделяй факты от гипотез; если данных не хватает, перечисли, каких.\n"
+         ## Working guidelines\n\n\
+         - Read the README, applicable project instructions and relevant tests before editing.\n\
+         - Check the current diff. Preserve unrelated work and match local conventions.\n\
+         - Read each target file before editing. If it changed, recheck the affected lines.\n\
+         - Verify the detected commands against the current project. Run relevant checks within the allowed permissions.\n\
+         - Keep credentials, private profile data and `.env` contents out of output and commits.\n\
+         - Report observed results, unresolved failures and any checks you could not run.\n"
     );
     Ok(Some((target, content)))
 }
@@ -1429,6 +1873,9 @@ pub(super) fn search_menu(
         .into(),
         tr!("Другой URL SearXNG", "Custom SearXNG URL").into(),
         "Brave Search".into(),
+        "Exa".into(),
+        "Tavily".into(),
+        "Keenable".into(),
         tr!("Выключить веб-поиск", "Disable web search").into(),
     ];
     match screen.choose(tr!("Веб-поиск", "Web search"), &options)? {
@@ -1486,14 +1933,47 @@ pub(super) fn search_menu(
                 }
             }
         }
-        Some(4) => {
-            let Some(key) = screen.ask_text("Brave API key", true)? else {
+        Some(index @ 4..=6) => {
+            let label = trf!("API-ключ {}", "{} API key", options[index]);
+            let Some(key) = screen.ask_text(&label, true)? else {
                 return Ok(false);
             };
-            *settings = web::Settings::brave(key.trim().to_owned());
+            let key = key.trim().to_owned();
+            *settings = match index {
+                4 => web::Settings::brave(key),
+                5 => web::Settings::exa(key),
+                _ => web::Settings::tavily(key),
+            };
             Ok(true)
         }
-        Some(5) => {
+        Some(7) => {
+            let Some(key) = screen.ask_text(
+                tr!(
+                    "API-ключ Keenable (Enter — без ключа)",
+                    "Keenable API key (Enter for keyless)"
+                ),
+                true,
+            )?
+            else {
+                return Ok(false);
+            };
+            let trimmed = key.trim();
+            let has_key = !trimmed.is_empty();
+            *settings = web::Settings::keenable(has_key.then(|| trimmed.to_owned()));
+            if has_key {
+                screen.notice(tr!(
+                    "Keenable выбран (с API-ключом). Поиск и чтение страниц идут через api.keenable.ai/mcp.",
+                    "Keenable selected (with API key). Search and page fetch use api.keenable.ai/mcp."
+                ));
+            } else {
+                screen.notice(tr!(
+                    "Keenable выбран (без ключа). Запросы идут через api.keenable.ai/mcp.",
+                    "Keenable selected (keyless). Requests use api.keenable.ai/mcp."
+                ));
+            }
+            Ok(true)
+        }
+        Some(8) => {
             *settings = web::Settings::default();
             Ok(true)
         }
