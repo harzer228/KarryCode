@@ -12,10 +12,15 @@
   <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-76a987"></a>
   <a href="#requirements"><img alt="Windows and Linux x64" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20x64-39443f"></a>
   <a href="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml"><img alt="CI status" src="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://t.me/KarryCode"><img alt="Telegram" src="https://img.shields.io/badge/Telegram-@KarryCode-26A5E4?logo=telegram&logoColor=white"></a>
+  <a href="https://t.me/KarryCode"><img alt="Telegram @KarryCode" src="https://img.shields.io/badge/Telegram-@KarryCode-26A5E4?logo=telegram&logoColor=white"></a>
 </p>
 
-<p align="center"><strong>English</strong> · <a href="docs/README.ru.md">Русский</a> · <a href="https://t.me/KarryCode">Telegram</a> · <a href="#windows-resource-use">Benchmark</a></p>
+<p align="center"><strong>English</strong> · <a href="docs/README.ru.md">Русский</a> · <a href="https://t.me/KarryCode">Telegram @KarryCode</a> · <a href="#windows-resource-use">Benchmark</a></p>
+
+> [!TIP]
+> **Official Telegram channel — [@KarryCode](https://t.me/KarryCode)**
+>
+> Release announcements, new feature previews, workflow tips, and direct feedback on KarryCode CLI.
 
 ## Quick demo
 
@@ -26,7 +31,11 @@ The demo shows a PowerShell install, `/cd`, model selection, and a local site pr
 
 ## Install the 1.0-pre.251201 preview
 
-**Windows x64** (Windows PowerShell 5.1 or PowerShell 7)
+**Windows x64 — Installer (recommended)**
+
+Download and run [`karrycode-1.0-pre.251201-windows-x64-setup.exe`](https://github.com/harzer228/KarryCode/releases/download/v1.0-pre.251201/karrycode-1.0-pre.251201-windows-x64-setup.exe). It installs `karrycode` into `%LOCALAPPDATA%\Programs\KarryCode\bin`, adds it to your user `PATH`, and creates a Start Menu shortcut (no administrator privileges required; compatible with built-in `/update`).
+
+**Windows x64 — PowerShell** (Windows PowerShell 5.1 or PowerShell 7)
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.ps1))) -Version v1.0-pre.251201
@@ -46,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201
 cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.251201 --locked
 ```
 
-The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [Binaries and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.251201)
+The scripts verify the downloaded file against the release's SHA-256 manifest. These commands pin this preview. Omit the version argument from the installer script to follow stable releases. Windows adds `karrycode` to your user PATH. On Linux, add `~/.local/bin` to your PATH if you want to use the shorter command. [All downloads and checksums](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.251201)
 
 ## Development build
 
@@ -236,13 +245,21 @@ Each value is the median of three runs on Windows 11 with an Intel Core i3-10105
 - **Desktop access.** Enable Windows control in `/setting`. Ask and Approve for me request ordinary application access once per chat. Full Access grants it automatically. Personal browsers and the desktop overview each require a separate reason and consent in every mode. Vision models receive a composite of permitted windows across monitors. Protected browser windows are masked. Stale input is canceled and returns an updated observation. Switching tabs suspends control. Manage grants with `/computer`.
 - **Computer Use indicator.** A panel at the top of the screen shows the emergency shortcut. It lets clicks through and leaves focus in your app. The pointer on the panel stays still when Windows animations are off. Stop with `F8` or `Ctrl+F8` while control is active.
 
+## Community & Updates
+
+| Channel | What you'll find |
+| --- | --- |
+| **[Telegram · @KarryCode](https://t.me/KarryCode)** | Release announcements, feature previews, tips, and direct feedback |
+| **[GitHub Releases](https://github.com/harzer228/KarryCode/releases)** | Windows Setup installer, portable binaries, and SHA-256 checksums |
+| **[GitHub Issues](https://github.com/harzer228/KarryCode/issues)** | Bug reports and feature requests |
+
 ## Contributors
 
 Special thanks to **[@Serj-Kir](https://github.com/Serj-Kir)** for his security, stability, and dialog paste contributions ([#7](https://github.com/harzer228/KarryCode/pull/7), [#9](https://github.com/harzer228/KarryCode/pull/9)) that helped shape KarryCode 1.0!
 
 ## Uninstall
 
-On Windows, run:
+On Windows, remove **KarryCode CLI** from **Settings → Apps → Installed apps** (if installed with the Windows Setup installer) or run:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/main/install.ps1))) -Uninstall

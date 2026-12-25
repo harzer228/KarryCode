@@ -51,6 +51,33 @@ jobs:
           $null = [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path install.ps1), [ref]$tokens, [ref]$errors)
           if ($errors) { throw ($errors | Out-String) }
           ./tests/install.ps1 -Executable ./dist/karrycode-windows-x64.exe -Version $version
+          if ($version -match '^([0-9]+)\.([0-9]+)(?:\.([0-9]+))?') {
+            $patch = if ($Matches[3]) { $Matches[3] } else { '0' }
+            $numVersion = "$($Matches[1]).$($Matches[2]).$patch.0"
+          } else {
+            $numVersion = '1.0.0.0'
+          }
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -First 1
+          if (-not $iscc) {
+            foreach ($candidate in @(
+              "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+              "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+            )) {
+              if (Test-Path -LiteralPath $candidate) { $iscc = $candidate; break }
+            }
+          }
+          if ($iscc) {
+            $binaryAbs = (Resolve-Path -LiteralPath './dist/karrycode-windows-x64.exe').Path
+            $outAbs = (Resolve-Path -LiteralPath './dist').Path
+            & $iscc `
+              "/DAppVersion=$version" `
+              "/DAppNumericVersion=$numVersion" `
+              "/DBinaryPath=$binaryAbs" `
+              "/DOutputDir=$outAbs" `
+              "/DOutputBaseFilename=karrycode-windows-x64-setup" `
+              'installer\windows\karrycode.iss'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           python -m py_compile benchmarks/tui_scenarios.py benchmarks/windows_cli.py
       - name: Check and package Linux executable
         if: runner.os == 'Linux'

@@ -12,10 +12,15 @@
   <a href="../LICENSE"><img alt="Лицензия MIT" src="https://img.shields.io/badge/license-MIT-76a987"></a>
   <a href="#требования"><img alt="Windows и Linux x64" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20x64-39443f"></a>
   <a href="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml"><img alt="Статус CI" src="https://github.com/harzer228/KarryCode/actions/workflows/ci.yml/badge.svg?branch=main"></a>
-  <a href="https://t.me/KarryCode"><img alt="Telegram" src="https://img.shields.io/badge/Telegram-@KarryCode-26A5E4?logo=telegram&logoColor=white"></a>
+  <a href="https://t.me/KarryCode"><img alt="Telegram @KarryCode" src="https://img.shields.io/badge/Telegram-@KarryCode-26A5E4?logo=telegram&logoColor=white"></a>
 </p>
 
-<p align="center"><a href="../README.md">English</a> · <strong>Русский</strong> · <a href="https://t.me/KarryCode">Telegram</a> · <a href="#расход-ресурсов-на-windows">Замеры</a></p>
+<p align="center"><a href="../README.md">English</a> · <strong>Русский</strong> · <a href="https://t.me/KarryCode">Telegram @KarryCode</a> · <a href="#расход-ресурсов-на-windows">Замеры</a></p>
+
+> [!TIP]
+> **Официальный Telegram-канал — [@KarryCode](https://t.me/KarryCode)**
+>
+> Анонсы релизов, обзоры новых функций, советы по работе с KarryCode CLI и прямая обратная связь.
 
 ## Короткое демо
 
@@ -26,7 +31,11 @@
 
 ## Установка предварительной версии 1.0-pre.251201
 
-**Windows x64** (Windows PowerShell 5.1 или PowerShell 7)
+**Windows x64 — Установщик (рекомендуется)**
+
+Скачай и запусти [`karrycode-1.0-pre.251201-windows-x64-setup.exe`](https://github.com/harzer228/KarryCode/releases/download/v1.0-pre.251201/karrycode-1.0-pre.251201-windows-x64-setup.exe). Установщик ставит `karrycode` в `%LOCALAPPDATA%\Programs\KarryCode\bin`, добавляет в пользовательский `PATH` и создаёт ярлык в меню «Пуск» (права администратора не требуются; полностью совместим со встроенным `/update`).
+
+**Windows x64 — PowerShell** (Windows PowerShell 5.1 или PowerShell 7)
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201/install.ps1))) -Version v1.0-pre.251201
@@ -46,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/harzer228/KarryCode/v1.0-pre.251201
 cargo install --git https://github.com/harzer228/KarryCode --tag v1.0-pre.251201 --locked
 ```
 
-Скрипты сверяют SHA-256 скачанных файлов с контрольными суммами релиза. Эти команды устанавливают конкретный пре-релиз. Для установки последней стабильной версии запусти скрипт без параметра версии. В Windows установщик добавляет `karrycode` в пользовательский PATH. В Linux можно добавить `~/.local/bin` в PATH для короткого вызова. [Релизы и контрольные суммы](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.251201)
+Скрипты сверяют SHA-256 скачанных файлов с контрольными суммами релиза. Эти команды устанавливают конкретный пре-релиз. Для установки последней стабильной версии запусти скрипт без параметра версии. В Windows установщик добавляет `karrycode` в пользовательский PATH. В Linux можно добавить `~/.local/bin` в PATH для короткого вызова. [Все файлы релиза и контрольные суммы](https://github.com/harzer228/KarryCode/releases/tag/v1.0-pre.251201)
 
 ## Сборка из main
 
@@ -224,11 +233,21 @@ Get-Content -Raw task.md | karrycode -p -
 - **Расширения.** Согласие привязано к версии файлов и области действия. Rhai работает в отдельном процессе с явно переданными данными. Внешним интерпретаторам нужна песочница AppContainer или Bubblewrap. Правки проходят через обычные разрешения и проверку конфликтов.
 - **Доступ к рабочему столу.** Включи управление окнами Windows в `/setting`. Проверь разрешения чата через `/computer`. Учитывай, что модель может получить названия разрешённых окон, элементы интерфейса и снимки выбранного окна. Для браузеров и обзора всех мониторов всегда требуется отдельное согласие.
 
+## Сообщество и новости
+
+| Канал | Что там публикуется |
+| --- | --- |
+| **[Telegram · @KarryCode](https://t.me/KarryCode)** | Анонсы релизов, превью новых функций, советы и прямая обратная связь |
+| **[Релизы на GitHub](https://github.com/harzer228/KarryCode/releases)** | Установщик для Windows, портативные бинарники и контрольные суммы SHA-256 |
+| **[GitHub Issues](https://github.com/harzer228/KarryCode/issues)** | Сообщения об ошибках и предложения по развитию |
+
 ## Участники
 
 Отдельное спасибо **[@Serj-Kir](https://github.com/Serj-Kir)** за большой вклад в безопасность, стабильность и удобство вставки в диалогах ([#7](https://github.com/harzer228/KarryCode/pull/7), [#9](https://github.com/harzer228/KarryCode/pull/9)), который помог довести KarryCode до релиза 1.0!
 
 ## Удаление
+
+На Windows можно удалить **KarryCode CLI** через **Параметры → Приложения → Установленные приложения** (если ставили через Setup-установщик) или выполнить:
 
 ```powershell
 & ([scriptblock]::Create((irm https://raw.githubusercontent.com/harzer228/KarryCode/main/install.ps1))) -Uninstall
