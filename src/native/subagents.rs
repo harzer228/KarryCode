@@ -334,7 +334,7 @@ fn run_subagent(
     }];
     let mut wire = WireCalls::new();
     let mut total_bytes = 0usize;
-    for step in 0..4 {
+    for step in 0..17 {
         ensure!(
             !canceled.load(Ordering::Relaxed),
             tr!("Саб-агент остановлен", "Subagent canceled")
@@ -352,7 +352,7 @@ fn run_subagent(
         let (sender, receiver) = mpsc::channel();
         let drain = std::thread::spawn(move || while receiver.recv().is_ok() {});
         let reply = batch.request(canceled, || {
-            request_with_timeout(&provider, &plan, canceled, sender, 30)
+            request_with_timeout(&provider, &plan, canceled, sender, 60)
         });
         let _ = drain.join();
         let reply = reply?;
@@ -367,16 +367,16 @@ fn run_subagent(
             );
             total_bytes = total_bytes.saturating_add(text.len());
             ensure!(
-                total_bytes <= 64 * 1024,
+                total_bytes <= 256 * 1024,
                 tr!(
-                    "Результат саб-агента превысил 64 КиБ",
-                    "Subagent result exceeded 64 KiB"
+                    "Результат саб-агента превысил 256 КиБ",
+                    "Subagent result exceeded 256 KiB"
                 )
             );
             return Ok(text.to_owned());
         }
         ensure!(
-            step < 3,
+            step < 16,
             tr!(
                 "Саб-агент исчерпал лимит шагов",
                 "Subagent reached its tool-step limit"
@@ -429,10 +429,10 @@ fn run_subagent(
             };
             total_bytes = total_bytes.saturating_add(content.len());
             ensure!(
-                total_bytes <= 64 * 1024,
+                total_bytes <= 256 * 1024,
                 tr!(
-                    "Контекст саб-агента превысил 64 КиБ",
-                    "Subagent context exceeded 64 KiB"
+                    "Контекст саб-агента превысил 256 КиБ",
+                    "Subagent context exceeded 256 KiB"
                 )
             );
             history.push(Message {

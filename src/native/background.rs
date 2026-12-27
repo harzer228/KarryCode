@@ -21,6 +21,7 @@ impl BackgroundTurn {
             bytes.div_ceil(4) as u32,
             self.reply_started.elapsed().as_secs_f32(),
         )
+        .with_replayed_reasoning(self.resolved.provider.uses_deepseek_reasoning())
     }
 }
 
@@ -44,7 +45,7 @@ impl Agent<'_> {
             return false;
         };
         if tab.plugins.active
-            || bg.step + 1 >= turn::MAX_TOOL_ROUNDS
+            || bg.bg_reads >= turn::MAX_BACKGROUND_READ_STEPS
             || bg.canceled.load(Ordering::Relaxed)
             || bg.chat_only
             || bg.progress.is_some()
@@ -154,7 +155,11 @@ impl Agent<'_> {
         );
         // Compaction can require user input. Roll back this tentative read-only
         // batch so the interactive loop can handle it exactly once.
-        let compact = compact::needed(provider, &prepared);
+        let compact = compact::needed_with_measured(
+            provider,
+            &prepared,
+            measured.is_usable_context().then_some(measured.context()),
+        );
         let Some(plan) = prepared
             .ok()
             .filter(|_| !compact && !bg.canceled.load(Ordering::Relaxed))
@@ -185,6 +190,7 @@ impl Agent<'_> {
         bg.pending_reply = None;
         bg.op_key = next;
         bg.step += 1;
+        bg.bg_reads += 1;
         bg.repeated_failure = None;
         bg.stream_retries = 0;
         bg.input_tokens = plan.input_tokens;

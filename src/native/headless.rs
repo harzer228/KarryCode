@@ -99,21 +99,23 @@ fn progress_line(message: &Message) -> Option<String> {
         "assistant" => {
             let action = parse_action(&message.content)?;
             let name = action["action"].as_str().unwrap_or("action");
-            let detail = ["path", "command", "query", "url", "task", "text", "name"]
-                .iter()
-                .find_map(|key| action[*key].as_str())
-                .or_else(|| action["edit"]["path"].as_str())
-                .or_else(|| {
-                    action["questions"]
-                        .as_array()
-                        .and_then(|arr| arr.first())
-                        .and_then(|q| q["title"].as_str().or_else(|| q["text"].as_str()))
-                })
-                .and_then(|detail| detail.lines().next())
-                .unwrap_or("")
-                .chars()
-                .take(120)
-                .collect::<String>();
+            let detail = [
+                "path", "command", "query", "url", "task", "text", "name", "reason",
+            ]
+            .iter()
+            .find_map(|key| action[*key].as_str())
+            .or_else(|| action["edit"]["path"].as_str())
+            .or_else(|| {
+                action["questions"]
+                    .as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|q| q["title"].as_str().or_else(|| q["text"].as_str()))
+            })
+            .and_then(|detail| detail.lines().next())
+            .unwrap_or("")
+            .chars()
+            .take(120)
+            .collect::<String>();
             Some(if detail.is_empty() {
                 format!("· {name}")
             } else {
@@ -132,8 +134,8 @@ fn outcome(history: &[Message], last_notice: &str) -> Result<String> {
         }
         Some(message) if message.role == "error" => Err(anyhow!(one_line(&message.content))),
         Some(_) => Err(anyhow!(tr!(
-            "Агент остановился без итогового ответа: достигнут лимит шагов с инструментами.",
-            "The agent stopped without a final reply: the tool-step limit was reached."
+            "Агент остановился без итогового ответа (прерывание или зацикливание на ошибке).",
+            "The agent stopped without a final reply (interrupted or repeated error loop)."
         ))),
         None if !last_notice.is_empty() => Err(anyhow!(last_notice.to_owned())),
         None => Err(anyhow!(tr!(

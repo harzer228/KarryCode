@@ -1,16 +1,18 @@
 use super::actions::ToolRound;
-use super::agent::{Agent, recovery_allows, turn_context};
+use super::agent::{Agent, recovery_allows};
 use super::commands::{
-    choose_reasoning, edit_agent_settings, edit_available_reasoning, live_reasoning, search_menu,
-    show_web_search,
+    LiveSessionOutcome, choose_reasoning, edit_agent_settings, edit_available_reasoning,
+    live_reasoning, search_menu, show_web_search,
 };
 use super::*;
 
-pub(super) const MAX_TOOL_ROUNDS: usize = 96;
-const MAX_STREAM_RETRIES: usize = 2;
+pub(super) const MAX_BACKGROUND_READ_STEPS: usize = 64;
+pub(super) const MAX_CONSECUTIVE_SAME_FAILURES: u8 = 6;
+const MAX_STREAM_RETRIES: usize = 3;
+const STREAM_RETRY_DELAYS_MS: [u64; MAX_STREAM_RETRIES] = [1000, 2500, 5000];
 
 fn can_retry_interrupted_stream(interrupted: bool, stream_retries: usize, output: &str) -> bool {
-    interrupted && stream_retries < MAX_STREAM_RETRIES && output.is_empty()
+    interrupted && stream_retries < MAX_STREAM_RETRIES && output.trim().is_empty()
 }
 
 pub(super) fn save_partial_reply(history: &mut Vec<Message>, output: String) {
@@ -39,8 +41,9 @@ pub(super) struct BackgroundTurn {
     pub settings_changed: bool,
     pub label: String,
     pub step: usize,
+    pub bg_reads: usize,
     pub stream_retries: usize,
-    pub repeated_failure: Option<(String, String)>,
+    pub repeated_failure: Option<(String, String, u8)>,
     pub pending_reply: Option<Reply>,
     pub progress: Option<actions::RoundProgress>,
     // Snapshot the owning project's prompt and tools when focus moves away.
@@ -55,6 +58,20 @@ pub(super) enum TurnOutcome {
         succeeded: bool,
     },
     Parked(tabs::TabCommand),
+    ParkedOpenSession(usize),
+    ParkedCommand(String),
+    ParkedFork {
+        index: usize,
+    },
+    DeleteActiveSession {
+        session_index: usize,
+        settings_changed: bool,
+    },
+    MessageAction {
+        index: usize,
+        action: ui::MessageAction,
+        settings_changed: bool,
+    },
 }
 
 impl Agent<'_> {
@@ -63,15 +80,17 @@ impl Agent<'_> {
         turn_resolved: &effort::Resolved,
         turn_mode: DialogMode,
         label: &str,
+        greeting: bool,
     ) -> Result<TurnOutcome> {
-        self.run_turn_inner(turn_resolved, turn_mode, label, None)
+        self.run_turn_inner(turn_resolved, turn_mode, label, greeting, None)
     }
 
     pub(super) fn resume_background_turn(&mut self, bg: BackgroundTurn) -> Result<TurnOutcome> {
         let resolved = bg.resolved.clone();
         let turn_mode = bg.turn_mode;
         let label = bg.label.clone();
-        self.run_turn_inner(&resolved, turn_mode, &label, Some(bg))
+        let greeting = bg.mode.greeting;
+        self.run_turn_inner(&resolved, turn_mode, &label, greeting, Some(bg))
     }
 
     fn record_pool_limit(&mut self, connection: u32, batch: &subagents::Batch) -> bool {
@@ -103,6 +122,7 @@ impl Agent<'_> {
         turn_resolved: &effort::Resolved,
         turn_mode: DialogMode,
         label: &str,
+        greeting: bool,
         mut resumed: Option<BackgroundTurn>,
     ) -> Result<TurnOutcome> {
         let turn_provider = &turn_resolved.provider;
@@ -113,11 +133,12 @@ impl Agent<'_> {
             .as_ref()
             .map_or_else(|| self.plan.clone(), |bg| bg.draft_plan.clone());
         let mut settings_changed = resumed.as_ref().is_some_and(|bg| bg.settings_changed);
-        let mut repeated_failure: Option<(String, String)> =
+        let mut repeated_failure: Option<(String, String, u8)> =
             resumed.as_mut().and_then(|bg| bg.repeated_failure.take());
         let mut mode = self
             .state
             .request_mode(turn_provider, self.diagnose, self.planning);
+        mode.greeting = greeting;
         mode.headless = self.screen.is_headless();
         mode.creator = self.authoring && !self.diagnose && !self.planning;
         mode.browser = self.browser_enabled;
@@ -127,6 +148,7 @@ impl Agent<'_> {
         let mut compacted_step = None;
         let mut succeeded = false;
         self.plugins.active = !turn_provider.chat_only
+            && !mode.greeting
             && !mode.headless
             && !mode.worker
             && !mode.diagnose
@@ -167,16 +189,14 @@ impl Agent<'_> {
         } else {
             Vec::new()
         };
-        while step < MAX_TOOL_ROUNDS {
+        loop {
             let provider = turn_provider.clone();
-            let mut installed_tools = if provider.chat_only
-                || self.state.settings.extensions.is_empty()
-            {
-                Vec::new()
-            } else {
-                extensions::Registry::load(self.root, directory, &self.state.settings.extensions)
-                    .tools(mode)
-            };
+            let mut installed_tools =
+                if provider.chat_only || self.state.settings.extensions.is_empty() {
+                    Vec::new()
+                } else {
+                    self.registry.tools(mode)
+                };
             if let Some(duplicate) = server_tools
                 .iter()
                 .find(|t| installed_tools.iter().any(|native| native.name == t.name))
@@ -190,15 +210,7 @@ impl Agent<'_> {
             }
             installed_tools.extend(server_tools.iter().cloned());
             let progress = resumed.as_mut().and_then(|bg| bg.progress.take());
-            let mut extra = turn_context(
-                &self.skills,
-                &self.hub,
-                directory,
-                self.screen.permission_mode(),
-                &draft,
-                mode,
-                &preferences,
-            );
+            let mut extra = self.build_turn_context(directory, &draft, mode, &preferences);
             if self.plugins.active {
                 match self.plugins.hook("context", json!({})) {
                     Ok(text) => extra.push_str(&text),
@@ -238,7 +250,13 @@ impl Agent<'_> {
                     &self.wire,
                     &installed_tools,
                 );
-                if compacted_step != Some(step) && compact::needed(&provider, &prepared) {
+                if compacted_step != Some(step)
+                    && compact::needed_with_measured(
+                        &provider,
+                        &prepared,
+                        self.screen.actual_context_tokens(),
+                    )
+                {
                     compacted_step = Some(step);
                     match compact::run(
                         &mut self.screen,
@@ -297,7 +315,7 @@ impl Agent<'_> {
                 let input_tokens = request_plan.input_tokens;
                 let op_key = self.keys.next_op();
                 self.screen.begin_request(op_key, !self.images.is_empty());
-                let chat_only = provider.chat_only;
+                let chat_only = provider.chat_only || mode.greeting;
                 let reply_started = std::time::Instant::now();
                 let limit = self
                     .state
@@ -332,6 +350,12 @@ impl Agent<'_> {
             let mut needs_draw = true;
             let mut turn_canceled = false;
             let mut switch_to = self.pending_tab_cmd.take();
+            let mut open_session_idx: Option<usize> = None;
+            let mut parked_command: Option<String> = None;
+            let mut delete_active_idx: Option<usize> = None;
+            let mut msg_action: Option<(usize, ui::MessageAction)> = None;
+            let mut fork_index: Option<usize> = None;
+            let mut env_rx = env_rx;
             if pre_finished_reply.is_none() && switch_to.is_none() {
                 loop {
                     if self.poll_background_turns()? {
@@ -388,11 +412,74 @@ impl Agent<'_> {
                             self.runtime.retire(op_key);
                             break;
                         }
+                        ui::StreamControl::OpenModal(req) => {
+                            needs_draw = true;
+                            let (snap_out, snap_reason, snap_tool) = self
+                                .runtime
+                                .state(self.session_id)
+                                .map(|st| {
+                                    (
+                                        st.output.clone(),
+                                        st.reasoning.clone(),
+                                        st.tool_label.clone(),
+                                    )
+                                })
+                                .unwrap_or_default();
+                            self.screen.attach_live_modal_stream(ui::LiveModalStream {
+                                op_key,
+                                rx: Some(env_rx),
+                                buffered: Vec::new(),
+                                history: self.history.clone(),
+                                output: snap_out,
+                                reasoning: snap_reason,
+                                tool_label: snap_tool,
+                                model: turn_provider.model.clone(),
+                                directory: directory.to_path_buf(),
+                                finished: false,
+                                final_drawn: false,
+                                last_draw: std::time::Instant::now(),
+                            });
+                            let modal_res =
+                                self.screen.run_live_modal(req, &self.history, directory);
+                            let tap = self
+                                .screen
+                                .detach_live_modal_stream()
+                                .expect("live modal stream attached");
+                            env_rx = tap.rx.expect("turn live stream rx");
+                            for buffered_env in tap.buffered {
+                                let _ = self.runtime.dispatch(buffered_env);
+                            }
+                            match modal_res? {
+                                ui::LiveModalOutcome::None => {}
+                                ui::LiveModalOutcome::MessageAction { index, action } => {
+                                    if matches!(action, ui::MessageAction::Fork) {
+                                        fork_index = Some(index);
+                                        break;
+                                    }
+                                    msg_action = Some((index, action));
+                                    canceled.store(true, Ordering::Relaxed);
+                                    self.runtime.retire(op_key);
+                                    break;
+                                }
+                                ui::LiveModalOutcome::CloseActiveTab => {
+                                    self.close_after_turn = true;
+                                    turn_canceled = true;
+                                    canceled.store(true, Ordering::Relaxed);
+                                    self.runtime.retire(op_key);
+                                    break;
+                                }
+                                ui::LiveModalOutcome::Command(cmd) => {
+                                    self.screen.defer_command(cmd);
+                                }
+                            }
+                        }
                         ui::StreamControl::Command(command)
                             if tabs::parse_control(&command)
                                 == Some(tabs::TabCommand::CloseActive) =>
                         {
                             self.close_after_turn = true;
+                            turn_canceled = true;
+                            canceled.store(true, Ordering::Relaxed);
                             self.runtime.retire(op_key);
                             break;
                         }
@@ -409,61 +496,162 @@ impl Agent<'_> {
                         }
                         ui::StreamControl::Command(command) => {
                             needs_draw = true;
-                            if self.handle_live_command(
-                                &command,
-                                label,
-                                turn_provider.connection.id,
-                                directory,
-                                &mut settings_changed,
-                            )? {
+                            let live_scope = catalog::Scope::for_screen(
+                                self.recovery,
+                                self.planning,
+                                catalog::Source::Streaming,
+                            );
+                            let parsed_live = catalog::route(&command, live_scope);
+                            // Park-on-switch commands execute cleanly after parking the active turn.
+                            if let Some((
+                                key @ ("/new" | "/temporary" | "/fork" | "/archive"),
+                                "",
+                            )) = parsed_live
+                            {
+                                parked_command = Some(key.to_owned());
+                                break;
+                            }
+                            let (snap_out, snap_reason, snap_tool) = self
+                                .runtime
+                                .state(self.session_id)
+                                .map(|st| {
+                                    (
+                                        st.output.clone(),
+                                        st.reasoning.clone(),
+                                        st.tool_label.clone(),
+                                    )
+                                })
+                                .unwrap_or_default();
+                            self.screen.attach_live_modal_stream(ui::LiveModalStream {
+                                op_key,
+                                rx: Some(env_rx),
+                                buffered: Vec::new(),
+                                history: self.history.clone(),
+                                output: snap_out,
+                                reasoning: snap_reason,
+                                tool_label: snap_tool,
+                                model: turn_provider.model.clone(),
+                                directory: directory.to_path_buf(),
+                                finished: false,
+                                final_drawn: false,
+                                last_draw: std::time::Instant::now(),
+                            });
+                            let handled_res: Result<(
+                                bool,
+                                Option<LiveSessionOutcome>,
+                                Option<tabs::TabCommand>,
+                                bool,
+                            )> = (|| {
+                                if matches!(parsed_live, Some(("/sessions", ""))) {
+                                    let out = self.sessions_menu_live(directory, label)?;
+                                    return Ok((true, Some(out), None, false));
+                                }
+                                if self.handle_live_command(
+                                    &command,
+                                    label,
+                                    turn_provider.connection.id,
+                                    directory,
+                                    &mut settings_changed,
+                                )? {
+                                    return Ok((true, None, None, false));
+                                }
+                                if catalog::parse(&command).is_some_and(|(k, _)| k == "/cd") {
+                                    let target_arg =
+                                        catalog::parse(&command).map_or("", |(_, arg)| arg);
+                                    let resolved_dir = if target_arg.is_empty() {
+                                        self.screen.pick_directory(
+                                            directory,
+                                            self.root,
+                                            &self.profile.recent,
+                                        )
+                                    } else {
+                                        crate::folders::resolve_directory(directory, target_arg)
+                                            .map(Some)
+                                    };
+                                    match resolved_dir {
+                                        Ok(Some(next)) if next.starts_with(&self.bundle) => {
+                                            self.screen.notice(tr!(
+                                                "Выбери папку вне профиля KarryCode.",
+                                                "Choose a folder outside the KarryCode profile."
+                                            ));
+                                        }
+                                        Ok(Some(next)) if next != self.directory => {
+                                            match self.screen.busy_cd_menu(&next)? {
+                                                ui::BusyCdAction::Stop => {
+                                                    self.pending_cd = Some(next);
+                                                    return Ok((true, None, None, true));
+                                                }
+                                                ui::BusyCdAction::Wait => {
+                                                    self.pending_cd = Some(next);
+                                                    self.screen.notice(tr!(
+                                                        "Папка сменится после завершения текущего хода.",
+                                                        "Folder will change after the current turn finishes."
+                                                    ));
+                                                }
+                                                ui::BusyCdAction::NewTab => {
+                                                    self.pending_new_tab_cd = Some(next);
+                                                    return Ok((
+                                                        true,
+                                                        None,
+                                                        Some(tabs::TabCommand::New),
+                                                        false,
+                                                    ));
+                                                }
+                                                ui::BusyCdAction::Cancel => {}
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(error) => self.screen.notice(&format!("{error:#}")),
+                                    }
+                                    return Ok((true, None, None, false));
+                                }
+                                Ok((false, None, None, false))
+                            })();
+                            let tap = self
+                                .screen
+                                .detach_live_modal_stream()
+                                .expect("live modal stream attached");
+                            env_rx = tap.rx.expect("turn live stream rx");
+                            for buffered_env in tap.buffered {
+                                let _ = self.runtime.dispatch(buffered_env);
+                            }
+                            self.flush_default_permission()?;
+                            let (handled, session_outcome, cd_tab, stop_for_cd) = handled_res?;
+                            if stop_for_cd {
+                                turn_canceled = true;
+                                canceled.store(true, Ordering::Relaxed);
+                                self.runtime.retire(op_key);
+                                break;
+                            }
+                            if let Some(tab_cmd) = cd_tab {
+                                switch_to = Some(tab_cmd);
+                                break;
+                            }
+                            if let Some(session_outcome) = session_outcome {
+                                match session_outcome {
+                                    LiveSessionOutcome::Stay => {}
+                                    LiveSessionOutcome::OpenSession(idx) => {
+                                        open_session_idx = Some(idx);
+                                        break;
+                                    }
+                                    LiveSessionOutcome::NewSession => {
+                                        parked_command = Some("/new".into());
+                                        break;
+                                    }
+                                    LiveSessionOutcome::OpenArchive => {
+                                        parked_command = Some("/archive".into());
+                                        break;
+                                    }
+                                    LiveSessionOutcome::DeleteActive(idx) => {
+                                        delete_active_idx = Some(idx);
+                                        canceled.store(true, Ordering::Relaxed);
+                                        self.runtime.retire(op_key);
+                                        break;
+                                    }
+                                }
                                 continue;
                             }
-                            if catalog::parse(&command).is_some_and(|(k, _)| k == "/cd") {
-                                let target_arg =
-                                    catalog::parse(&command).map_or("", |(_, arg)| arg);
-                                let resolved_dir = if target_arg.is_empty() {
-                                    self.screen.pick_directory(
-                                        directory,
-                                        self.root,
-                                        &self.profile.recent,
-                                    )
-                                } else {
-                                    crate::folders::resolve_directory(directory, target_arg)
-                                        .map(Some)
-                                };
-                                match resolved_dir {
-                                    Ok(Some(next)) if next.starts_with(&self.bundle) => {
-                                        self.screen.notice(tr!(
-                                            "Выбери папку вне профиля KarryCode.",
-                                            "Choose a folder outside the KarryCode profile."
-                                        ));
-                                    }
-                                    Ok(Some(next)) if next != self.directory => {
-                                        match self.screen.busy_cd_menu(&next)? {
-                                            ui::BusyCdAction::Stop => {
-                                                self.pending_cd = Some(next);
-                                                self.runtime.retire(op_key);
-                                                break;
-                                            }
-                                            ui::BusyCdAction::Wait => {
-                                                self.pending_cd = Some(next);
-                                                self.screen.notice(tr!(
-                                                    "Папка сменится после завершения текущего хода.",
-                                                    "Folder will change after the current turn finishes."
-                                                ));
-                                            }
-                                            ui::BusyCdAction::NewTab => {
-                                                self.pending_new_tab_cd = Some(next);
-                                                switch_to = Some(tabs::TabCommand::New);
-                                                break;
-                                            }
-                                            ui::BusyCdAction::Cancel => {}
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(error) => self.screen.notice(&format!("{error:#}")),
-                                }
-                            } else {
+                            if !handled {
                                 self.screen.defer_command(command);
                             }
                         }
@@ -471,15 +659,30 @@ impl Agent<'_> {
                 }
             }
             self.screen.set_stream_tool(None);
-            if let Some(tab_cmd) = switch_to {
+            if let Some(session_index) = delete_active_idx {
+                self.runtime.retire(op_key);
+                self.images.clear();
+                self.screen.reset_stream_escape();
+                return Ok(TurnOutcome::DeleteActiveSession {
+                    session_index,
+                    settings_changed,
+                });
+            }
+            if open_session_idx.is_some() || parked_command.is_some() {
                 self.plan = draft;
+                let mut parked_resolved = turn_resolved.clone();
+                if let Ok(Some(effective)) =
+                    self.resolve_effective(directory, self.screen.dialog_mode())
+                {
+                    parked_resolved.provider.reasoning = effective.provider.reasoning;
+                }
                 self.bg_turns.insert(
                     self.session_id,
                     BackgroundTurn {
                         op_key,
                         canceled,
                         rx: env_rx,
-                        resolved: turn_resolved.clone(),
+                        resolved: parked_resolved,
                         turn_mode,
                         input_tokens,
                         reply_started,
@@ -489,6 +692,94 @@ impl Agent<'_> {
                         settings_changed,
                         label: label.to_owned(),
                         step,
+                        bg_reads: 0,
+                        stream_retries,
+                        repeated_failure,
+                        mode,
+                        extra,
+                        installed_tools,
+                        pending_reply: None,
+                        progress: None,
+                    },
+                );
+                if let Some(idx) = open_session_idx {
+                    return Ok(TurnOutcome::ParkedOpenSession(idx));
+                }
+                return Ok(TurnOutcome::ParkedCommand(
+                    parked_command.expect("parked command set"),
+                ));
+            }
+            if let Some(index) = fork_index {
+                self.plan = draft;
+                let mut parked_resolved = turn_resolved.clone();
+                if let Ok(Some(effective)) =
+                    self.resolve_effective(directory, self.screen.dialog_mode())
+                {
+                    parked_resolved.provider.reasoning = effective.provider.reasoning;
+                }
+                self.bg_turns.insert(
+                    self.session_id,
+                    BackgroundTurn {
+                        op_key,
+                        canceled,
+                        rx: env_rx,
+                        resolved: parked_resolved,
+                        turn_mode,
+                        input_tokens,
+                        reply_started,
+                        pool_batch,
+                        chat_only,
+                        draft_plan: self.plan.clone(),
+                        settings_changed,
+                        label: label.to_owned(),
+                        step,
+                        bg_reads: 0,
+                        stream_retries,
+                        repeated_failure,
+                        mode,
+                        extra,
+                        installed_tools,
+                        pending_reply: None,
+                        progress: None,
+                    },
+                );
+                return Ok(TurnOutcome::ParkedFork { index });
+            }
+            if let Some((index, action)) = msg_action {
+                self.runtime.retire(op_key);
+                self.images.clear();
+                self.screen.reset_stream_escape();
+                return Ok(TurnOutcome::MessageAction {
+                    index,
+                    action,
+                    settings_changed,
+                });
+            }
+            if let Some(tab_cmd) = switch_to {
+                self.plan = draft;
+                let mut parked_resolved = turn_resolved.clone();
+                if let Ok(Some(effective)) =
+                    self.resolve_effective(directory, self.screen.dialog_mode())
+                {
+                    parked_resolved.provider.reasoning = effective.provider.reasoning;
+                }
+                self.bg_turns.insert(
+                    self.session_id,
+                    BackgroundTurn {
+                        op_key,
+                        canceled,
+                        rx: env_rx,
+                        resolved: parked_resolved,
+                        turn_mode,
+                        input_tokens,
+                        reply_started,
+                        pool_batch,
+                        chat_only,
+                        draft_plan: self.plan.clone(),
+                        settings_changed,
+                        label: label.to_owned(),
+                        step,
+                        bg_reads: 0,
                         stream_retries,
                         repeated_failure,
                         mode,
@@ -544,7 +835,8 @@ impl Agent<'_> {
                     );
                     if can_retry_interrupted_stream(interrupted, stream_retries, &output) {
                         stream_retries += 1;
-                        let delay_ms = if stream_retries == 1 { 400 } else { 1200 };
+                        let delay_ms = STREAM_RETRY_DELAYS_MS
+                            [(stream_retries - 1).min(STREAM_RETRY_DELAYS_MS.len() - 1)];
                         self.screen.notice(&trf!(
                             "Поток оборвался. Повторяю текущий запрос ({}/{})…",
                             "The stream disconnected. Retrying the current request ({}/{})…",
@@ -615,7 +907,8 @@ impl Agent<'_> {
                         input_tokens,
                         output_tokens,
                         reply_started.elapsed().as_secs_f32(),
-                    ),
+                    )
+                    .with_replayed_reasoning(turn_provider.uses_deepseek_reasoning()),
                     answer.usage.reasoning,
                 );
                 reasoning_payload = answer.reasoning.clone();
@@ -693,6 +986,7 @@ impl Agent<'_> {
                             settings_changed,
                             label: label.to_owned(),
                             step,
+                            bg_reads: 0,
                             stream_retries,
                             repeated_failure,
                             mode,
@@ -709,6 +1003,14 @@ impl Agent<'_> {
                     canceled
                 }
             };
+            if let Some((index, action)) = self.pending_message_action.take() {
+                self.images.clear();
+                return Ok(TurnOutcome::MessageAction {
+                    index,
+                    action,
+                    settings_changed,
+                });
+            }
             if canceled_tool {
                 self.resume_turn = true;
                 self.screen.notice(tr!(
@@ -729,12 +1031,16 @@ impl Agent<'_> {
                 break;
             }
             step += 1;
-            if step == MAX_TOOL_ROUNDS {
+            if repeated_failure
+                .as_ref()
+                .is_some_and(|(_, _, count)| *count >= MAX_CONSECUTIVE_SAME_FAILURES)
+            {
                 self.resume_turn = true;
                 self.screen.notice(tr!(
-                    "Достигнут лимит шагов с инструментами. /continue — продолжить.",
-                    "Tool-step limit reached. Use /continue to resume."
+                    "Агент зациклился на одной и той же ошибке. /continue — продолжить.",
+                    "Agent repeated the same failing call too many times. Use /continue to resume."
                 ));
+                break;
             }
         }
 
@@ -805,8 +1111,27 @@ impl Agent<'_> {
             command,
             catalog::Scope::for_screen(self.recovery, self.planning, catalog::Source::Streaming),
         ) {
-            Some(("/theme" | "/setting" | "/overview" | "/header" | "/tasks", "")) => {
+            Some((
+                "/theme" | "/setting" | "/overview" | "/header" | "/tasks" | "/tools" | "/agents"
+                | "/config" | "/update",
+                "",
+            )) => {
                 self.command(command, label, Some(connection))?;
+                Ok(true)
+            }
+            Some(("/skills", "")) => {
+                self.skills = skills::discover(directory, self.root);
+                self.registry.skills(&mut self.skills);
+                self.screen.skills(&self.skills)?;
+                Ok(true)
+            }
+            Some(("/model", arg)) if arg.eq_ignore_ascii_case("default") => {
+                self.choice = None;
+                *settings_changed = true;
+                self.screen.notice(tr!(
+                    "Модель вернётся к настройкам конфига со следующего сообщения.",
+                    "Model selection resets to configuration on the next message."
+                ));
                 Ok(true)
             }
             Some(("/status", "")) => {
@@ -823,20 +1148,25 @@ impl Agent<'_> {
             }
             Some((key @ ("/model" | "/provider"), "")) => {
                 let old_choice = self.choice.clone();
-                if edit_agent_settings(
+                let old_collapsed = self.state.settings.collapsed_model_providers.clone();
+                let edited = edit_agent_settings(
                     &mut self.screen,
                     &mut self.state,
                     &mut self.history,
                     key,
                     &mut self.model_files,
                     &mut self.choice,
-                )? || old_choice != self.choice
-                {
+                )?;
+                let collapsed_changed =
+                    self.state.settings.collapsed_model_providers != old_collapsed;
+                if edited || old_choice != self.choice || collapsed_changed {
                     *settings_changed = true;
-                    self.screen.notice(tr!(
-                        "Настройки подключения и модели применятся со следующего сообщения.",
-                        "Connection and model settings apply to the next message."
-                    ));
+                    if edited || old_choice != self.choice {
+                        self.screen.notice(tr!(
+                            "Настройки подключения и модели применятся со следующего сообщения.",
+                            "Connection and model settings apply to the next message."
+                        ));
+                    }
                 }
                 Ok(true)
             }
@@ -913,8 +1243,9 @@ mod retry_tests {
     #[test]
     fn interrupted_stream_retries_bounded_even_when_reasoning_was_streamed() {
         assert!(can_retry_interrupted_stream(true, 0, ""));
-        assert!(can_retry_interrupted_stream(true, 1, ""));
-        assert!(!can_retry_interrupted_stream(true, 2, ""));
+        assert!(can_retry_interrupted_stream(true, 1, "\n  \t"));
+        assert!(can_retry_interrupted_stream(true, 2, "   "));
+        assert!(!can_retry_interrupted_stream(true, 3, ""));
         assert!(!can_retry_interrupted_stream(false, 0, ""));
         assert!(!can_retry_interrupted_stream(
             true,

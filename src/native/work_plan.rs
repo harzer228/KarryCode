@@ -286,8 +286,23 @@ impl WorkPlan {
                 self.steps
                     .iter()
                     .position(|step| step.title.to_lowercase() == needle)
-            })
-            .context("Unknown plan step ID")?;
+            });
+        let Some(target_idx) = target_idx else {
+            let valid = self
+                .steps
+                .iter()
+                .map(|s| format!("{} ({})", s.id, s.title))
+                .collect::<Vec<_>>()
+                .join(", ");
+            anyhow::bail!(
+                "Unknown plan step ID '{id}'. Active steps: {}",
+                if valid.is_empty() {
+                    "(none — call plan with operation='define' first)".to_owned()
+                } else {
+                    valid
+                }
+            );
+        };
         let step = &mut self.steps[target_idx];
         step.status = status;
         if !evidence.is_empty() || !matches!(status, Status::Completed | Status::Blocked) {
@@ -534,6 +549,19 @@ mod tests {
             false,
         )?;
         assert_eq!(plan.steps[1].status, Status::Completed);
+
+        // Unknown step ID error lists valid active step IDs for fast recovery
+        let err = plan
+            .apply(
+                &json!({"operation": "update", "id": "wrong-id", "status": "completed"}),
+                false,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("Active steps:") && err.contains("step-3"),
+            "{err}"
+        );
         Ok(())
     }
 }

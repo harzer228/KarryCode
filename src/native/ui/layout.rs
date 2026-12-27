@@ -2,6 +2,36 @@ pub(in crate::native) const OVERVIEW_MIN_COLS: u16 = 100;
 pub(in crate::native) const OVERVIEW_WIDTH: u16 = 28;
 pub(in crate::native) const MAX_COMPOSER_LINES: usize = 4;
 
+pub(in crate::native) fn overview_width(cols: u16) -> u16 {
+    if cols >= 200 {
+        36
+    } else if cols >= 160 {
+        32
+    } else {
+        OVERVIEW_WIDTH
+    }
+}
+
+pub(in crate::native) fn overview_target_width(cols: u16, overview: bool) -> u16 {
+    if overview && cols >= OVERVIEW_MIN_COLS {
+        overview_width(cols)
+    } else {
+        0
+    }
+}
+
+pub(in crate::native) fn sessions_sidebar_width(cols: u16) -> u16 {
+    if cols >= 160 {
+        42
+    } else if cols >= 110 {
+        38
+    } else if cols >= 80 {
+        32
+    } else {
+        cols.saturating_sub(15).clamp(20, 30)
+    }
+}
+
 /// Half-open rectangle in terminal cells: `[x .. x + w)` × `[y .. y + h)`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::native) struct Rect {
@@ -52,6 +82,7 @@ pub(in crate::native) struct Layout {
     pub caret_row: u16,
     pub picker: Option<Rect>,
     pub hints: Rect,
+    pub left_rail: Option<Rect>,
     pub rail: Option<Rect>,
 }
 
@@ -64,26 +95,60 @@ pub(in crate::native) fn compute(
     lines: usize,
     choices: u16,
 ) -> Layout {
+    compute_with_rails(
+        cols,
+        rows,
+        0,
+        overview_target_width(cols, overview),
+        lines,
+        choices,
+    )
+}
+
+/// Computes layout with explicit left-sidebar (`left_w`) and right-Overview (`right_w`) widths
+/// so animated cross-slide transitions never overlap and always keep `cols - 1` free.
+pub(in crate::native) fn compute_with_rails(
+    cols: u16,
+    rows: u16,
+    left_w: u16,
+    right_w: u16,
+    lines: usize,
+    choices: u16,
+) -> Layout {
     let usable_w = cols.saturating_sub(1).max(1);
     let hints_h = u16::from(rows >= 6);
     let body_h = rows.saturating_sub(hints_h);
 
-    // Overview rail runs full height (rows) seamlessly under y=0 tab bar, matching overview.png.
-    let rail =
-        (overview && cols >= OVERVIEW_MIN_COLS && usable_w > OVERVIEW_WIDTH + 20).then(|| {
-            let rail_x = usable_w - OVERVIEW_WIDTH;
-            Rect::new(rail_x, 0, OVERVIEW_WIDTH, rows)
-        });
+    let min_center = if left_w > 0 && right_w == 0 && usable_w < 56 {
+        10u16.min(usable_w)
+    } else {
+        20u16.min(usable_w)
+    };
+    let lw = if left_w > 0 && usable_w > min_center {
+        left_w.min(usable_w.saturating_sub(min_center))
+    } else {
+        0
+    };
+    let rw = if right_w > 0 && usable_w > lw.saturating_add(min_center) {
+        right_w.min(usable_w.saturating_sub(lw).saturating_sub(min_center))
+    } else {
+        0
+    };
 
-    let left_w = rail.map_or(usable_w, |r| r.x);
+    let left_rail = (lw > 0).then(|| Rect::new(0, 0, lw, rows));
+    // Overview rail runs full height (rows) seamlessly under y=0 tab bar, matching overview.png.
+    let rail = (rw > 0).then(|| Rect::new(usable_w - rw, 0, rw, rows));
+
+    let center_x = lw;
+    let center_w = usable_w.saturating_sub(lw.saturating_add(rw)).max(1);
     let hints = if hints_h > 0 {
-        Rect::new(0, rows - 1, left_w, 1)
+        Rect::new(center_x, rows - 1, center_w, 1)
     } else {
         Rect::default()
     };
     let tabs_h = u16::from(body_h >= 6);
     let tabs = if tabs_h > 0 {
-        Rect::new(0, 0, left_w, 1)
+        Rect::new(center_x, 0, center_w, 1)
     } else {
         Rect::default()
     };
@@ -118,12 +183,13 @@ pub(in crate::native) fn compute(
     let editor_h = (text_rows + 4).min(space_without_picker.max(1));
     let editor_y = body_h.saturating_sub(picker_h.saturating_add(editor_h));
 
-    let editor_x: u16 = if left_w >= 44 {
+    let editor_margin: u16 = if center_w >= 44 {
         2
     } else {
-        u16::from(left_w >= 4)
+        u16::from(center_w >= 4)
     };
-    let editor_w = left_w.saturating_sub(editor_x + u16::from(left_w >= 44));
+    let editor_x = center_x.saturating_add(editor_margin);
+    let editor_w = center_w.saturating_sub(editor_margin + u16::from(center_w >= 44));
     let editor = Rect::new(editor_x, editor_y, editor_w, editor_h);
 
     let inner_x = editor.x.saturating_add(1);
@@ -141,8 +207,9 @@ pub(in crate::native) fn compute(
 
     let picker = (picker_h > 0).then(|| Rect::new(inner_x, editor.bottom(), inner_w, picker_h));
 
-    let hist_x: u16 = if left_w >= 6 { 2 } else { 0 };
-    let hist_w = left_w.saturating_sub(hist_x + u16::from(left_w >= 6));
+    let hist_margin: u16 = if center_w >= 6 { 2 } else { 0 };
+    let hist_x = center_x.saturating_add(hist_margin);
+    let hist_w = center_w.saturating_sub(hist_margin + u16::from(center_w >= 6));
     let hist_h = editor.y.saturating_sub(hist_top);
     let history = Rect::new(hist_x, hist_top, hist_w, hist_h);
 
@@ -158,19 +225,29 @@ pub(in crate::native) fn compute(
         caret_row,
         picker,
         hints,
+        left_rail,
         rail,
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::native) enum HeroSize {
+    Compact,
+    #[default]
+    Standard,
+    Large,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::native) struct StartLayout {
     pub frame: Layout,
     pub hero: Rect,
-    pub compact_hero: bool,
+    pub hero_size: HeroSize,
     pub chips_y: Option<u16>,
 }
 
 /// Computes the centered Focus Studio start-screen layout for an empty chat.
+/// Scales proportionally across compact, standard (`120×30`), and large/fullscreen windows.
 /// Returns `None` on very short/narrow terminals so the caller falls back to `compute`.
 pub(in crate::native) fn compute_start(
     cols: u16,
@@ -179,37 +256,80 @@ pub(in crate::native) fn compute_start(
     lines: usize,
     choices: u16,
 ) -> Option<StartLayout> {
+    compute_start_with_rails(
+        cols,
+        rows,
+        0,
+        overview_target_width(cols, overview),
+        lines,
+        choices,
+    )
+}
+
+pub(in crate::native) fn compute_start_with_rails(
+    cols: u16,
+    rows: u16,
+    left_w: u16,
+    right_w: u16,
+    lines: usize,
+    choices: u16,
+) -> Option<StartLayout> {
     if rows < 16 || cols < 40 {
         return None;
     }
-    let base = compute(cols, rows, overview, lines, choices);
-    let left_w = base.rail.map_or(cols.saturating_sub(1).max(1), |r| r.x);
+    let base = compute_with_rails(cols, rows, left_w, right_w, lines, choices);
+    let usable_w = cols.saturating_sub(1).max(1);
+    let center_x = base.left_rail.map_or(0, |r| r.right());
+    let center_w = base.rail.map_or(usable_w, |r| r.x).saturating_sub(center_x);
     let body_h = rows.saturating_sub(base.hints.h);
     let top_y = base.history.y;
     let avail_h = body_h.saturating_sub(top_y);
 
-    // Cap centered composer width on ultrawide terminals (88 cols matches 120x30 with rail).
-    let editor_w = base.editor.w.min(88).max(base.editor.w.min(20));
+    // Preserve exact 88-col width on standard 120×30 (with rail), and scale proportionally on
+    // wide/fullscreen windows so the Focus Studio fills large viewports comfortably.
+    let editor_w = if base.editor.w <= 88 {
+        base.editor.w.max(base.editor.w.min(20))
+    } else {
+        let scaled = ((u32::from(base.editor.w) * 80) / 100).clamp(88, 142) as u16;
+        let max_centered = if base.editor.w > 92 {
+            base.editor.w.saturating_sub(4)
+        } else {
+            base.editor.w
+        };
+        scaled.min(max_centered)
+    };
     let editor_x = if editor_w < base.editor.w {
-        left_w.saturating_sub(editor_w) / 2
+        center_x.saturating_add(center_w.saturating_sub(editor_w) / 2)
     } else {
         base.editor.x
     };
-    let editor_h = base.editor.h;
+
+    // Scale composer text area slightly taller on large/fullscreen windows while staying stable
+    // as lines grow from 1..=4.
+    let start_text_rows = if editor_w >= 96 && avail_h >= 44 {
+        base.text.h.max(5)
+    } else if editor_w >= 96 && avail_h >= 34 {
+        base.text.h.max(4)
+    } else {
+        base.text.h
+    };
+    let editor_h = (start_text_rows + 4).min(avail_h.max(1));
 
     // Reserve picker height below the composer so opening/closing `/` or Ctrl+P
     // keeps the hero logo and composer vertically stable.
     let picker_cap = super::picker::height(rows, 20);
     let bottom_reserve = picker_cap.max(choices).max(2);
 
-    let (hero_h, compact_hero) = if editor_w >= 52 && avail_h >= 8 + 1 + editor_h + bottom_reserve {
-        (8u16, false)
-    } else if avail_h >= 3 + 1 + editor_h + bottom_reserve {
-        (3u16, true)
-    } else {
-        return None;
-    };
-    let gap_above = 1u16;
+    let (hero_h, gap_above, hero_size) =
+        if editor_w >= 96 && avail_h >= 12 + 2 + editor_h + bottom_reserve {
+            (12u16, 2u16, HeroSize::Large)
+        } else if editor_w >= 52 && avail_h >= 8 + 1 + editor_h + bottom_reserve {
+            (8u16, 1u16, HeroSize::Standard)
+        } else if avail_h >= 3 + 1 + editor_h + bottom_reserve {
+            (3u16, 1u16, HeroSize::Compact)
+        } else {
+            return None;
+        };
     let block_h = hero_h + gap_above + editor_h + bottom_reserve;
     let top_pad = avail_h.saturating_sub(block_h) / 2;
     let hero_y = top_y + top_pad;
@@ -221,12 +341,12 @@ pub(in crate::native) fn compute_start(
     let editor = Rect::new(editor_x, editor_y, editor_w, editor_h);
     let inner_x = editor.x.saturating_add(1);
     let inner_w = editor.w.saturating_sub(2);
-    let text_rows = base.text.h;
+    let text_rows = start_text_rows;
     let text = Rect::new(inner_x, editor.y.saturating_add(1), inner_w, text_rows);
     let divider_row = text.bottom();
     let settings = Rect::new(inner_x, divider_row.saturating_add(1), inner_w, 1);
     let caret_row = if lines <= 1 && text_rows >= 3 {
-        text.y.saturating_add(1)
+        text.y.saturating_add((text_rows - 1) / 2)
     } else {
         text.y
     };
@@ -261,7 +381,7 @@ pub(in crate::native) fn compute_start(
             ..base
         },
         hero,
-        compact_hero,
+        hero_size,
         chips_y,
     })
 }
@@ -408,8 +528,61 @@ mod tests {
                     .contains(idle.frame.text.x, idle.frame.caret_row)
             );
         }
-        // Full 8-row half-block K- mark on 120x30 and 80x24
-        assert!(!compute_start(120, 30, true, 1, 0).unwrap().compact_hero);
-        assert!(!compute_start(80, 24, true, 1, 0).unwrap().compact_hero);
+        // Full 8-row half-block K- mark on 120x30 and 80x24; scaled Large tier on 180x48+
+        assert_eq!(
+            compute_start(120, 30, true, 1, 0).unwrap().hero_size,
+            HeroSize::Standard
+        );
+        assert_eq!(
+            compute_start(80, 24, true, 1, 0).unwrap().hero_size,
+            HeroSize::Standard
+        );
+        let wide = compute_start(195, 52, true, 1, 0).unwrap();
+        assert_eq!(wide.hero_size, HeroSize::Large);
+        assert!(wide.frame.editor.w > 110);
+        assert_eq!(wide.hero.h, 12);
+        assert!(wide.frame.text.h >= 4);
+        assert_eq!(wide.frame.rail.unwrap().w, 32);
+        let ultra = compute_start(220, 58, true, 1, 0).unwrap();
+        assert_eq!(ultra.hero_size, HeroSize::Large);
+        assert_eq!(ultra.frame.rail.unwrap().w, 36);
+        assert!(ultra.frame.editor.w <= 142);
+    }
+
+    #[test]
+    fn dual_rail_cross_slide_never_overlaps_and_keeps_last_col_free() {
+        for (cols, rows) in [(80u16, 24u16), (100, 24), (120, 30), (180, 48)] {
+            let max_l = sessions_sidebar_width(cols);
+            let max_r = overview_target_width(cols, true);
+            for pct in [0u32, 28, 58, 84, 100] {
+                let lw = ((u32::from(max_l) * pct + 50) / 100) as u16;
+                let rw = ((u32::from(max_r) * (100 - pct) + 50) / 100) as u16;
+                let l = compute_with_rails(cols, rows, lw, rw, 1, 0);
+                assert!(l.editor.right() < cols, "{cols}x{rows} pct={pct}");
+                assert!(l.history.right() < cols, "{cols}x{rows} pct={pct}");
+                if let Some(lr) = l.left_rail {
+                    assert_eq!(lr.x, 0);
+                    assert!(lr.right() <= l.tabs.x);
+                    assert!(lr.right() <= l.editor.x);
+                }
+                if let Some(rr) = l.rail {
+                    assert!(rr.right() < cols);
+                    assert!(l.editor.right() <= rr.x);
+                    if let Some(lr) = l.left_rail {
+                        assert!(lr.right() <= rr.x);
+                    }
+                }
+                if let Some(sl) = compute_start_with_rails(cols, rows, lw, rw, 1, 0) {
+                    assert!(sl.frame.editor.right() < cols);
+                    if let Some(lr) = sl.frame.left_rail {
+                        assert!(lr.right() <= sl.frame.editor.x);
+                        assert!(lr.right() <= sl.hero.x);
+                    }
+                    if let Some(rr) = sl.frame.rail {
+                        assert!(sl.frame.editor.right() <= rr.x);
+                    }
+                }
+            }
+        }
     }
 }

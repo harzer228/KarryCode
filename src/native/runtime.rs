@@ -20,6 +20,27 @@ use std::{
 /// Maximum number of runtime envelopes processed before yielding back to terminal input.
 pub(in crate::native) const EVENT_BATCH_LIMIT: usize = 64;
 
+pub(in crate::native) fn tool_stream_label(name: &str, bytes: usize) -> String {
+    let verb = match name {
+        "create_file" | "edit" | "apply_patch" | "apply_changes" => {
+            tr!("Пишу файл", "Writing file").to_owned()
+        }
+        "shell" | "run_task" | "run" => tr!("Готовлю команду", "Preparing command").to_owned(),
+        "wait" => tr!("Готовлю паузу", "Preparing wait").to_owned(),
+        "plan" => tr!("Обновляю план", "Updating plan").to_owned(),
+        "read" | "read_many" | "search" | "glob" | "list" => {
+            tr!("Готовлю чтение", "Preparing read").to_owned()
+        }
+        "" => tr!("Готовлю действие", "Preparing action").to_owned(),
+        other => trf!("Готовлю {other}", "Preparing {other}"),
+    };
+    if bytes >= 512 {
+        format!("{verb} · {}", super::draft::human_bytes(bytes as u64))
+    } else {
+        verb
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::native) enum Phase {
     #[default]
@@ -269,26 +290,7 @@ impl Runtime {
                 }
             }
             Payload::Delta(Delta::ToolStream { name, bytes }) => {
-                let verb = match name.as_str() {
-                    "create_file" | "edit" | "apply_patch" | "apply_changes" => {
-                        tr!("Пишу файл", "Writing file").to_owned()
-                    }
-                    "shell" | "run_task" | "run" => {
-                        tr!("Готовлю команду", "Preparing command").to_owned()
-                    }
-                    "plan" => tr!("Обновляю план", "Updating plan").to_owned(),
-                    "read" | "read_many" | "search" | "glob" | "list" => {
-                        tr!("Готовлю чтение", "Preparing read").to_owned()
-                    }
-                    "" => tr!("Готовлю действие", "Preparing action").to_owned(),
-                    other => trf!("Готовлю {other}", "Preparing {other}"),
-                };
-                let label = if bytes >= 512 {
-                    format!("{verb} · {}", super::draft::human_bytes(bytes as u64))
-                } else {
-                    verb
-                };
-                state.tool_label = Some(label);
+                state.tool_label = Some(tool_stream_label(&name, bytes));
                 state.dirty = true;
             }
             Payload::Command(cmd) => {

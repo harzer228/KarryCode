@@ -99,11 +99,54 @@ impl AnimationMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(in crate::native) enum DirectShellMode {
+    Off,
+    #[default]
+    Ask,
+    Allow,
+}
+
+impl DirectShellMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Ask, Self::Allow];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => tr!("Только песочница", "Sandbox only"),
+            Self::Ask => tr!("Спрашивать", "Ask"),
+            Self::Allow => tr!("Разрешён", "Allowed"),
+        }
+    }
+
+    pub fn menu_item(self) -> String {
+        match self {
+            Self::Off => tr!(
+                "Только песочница · запретить прямой запуск команд на компьютере",
+                "Sandbox only · disallow direct host shell execution"
+            )
+            .into(),
+            Self::Ask => tr!(
+                "Спрашивать · подтверждать каждый прямой запуск (npm, git, Playwright)",
+                "Ask · confirm each direct host command (npm, git, Playwright)"
+            )
+            .into(),
+            Self::Allow => tr!(
+                "Разрешён · прямой запуск в папке проекта без лишних запросов (в Approve for me / Full Access)",
+                "Allowed · run direct project commands without prompts (in Approve for me / Full Access)"
+            )
+            .into(),
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Settings {
     pub desktop: bool,
     pub trust_all_mcp: bool,
+    pub(super) sandbox_network: bool,
+    pub(super) direct_shell: DirectShellMode,
     subagents: u8,
     pub provider_limits: BTreeMap<u32, super::subagents::Limit>,
     connection_limits: BTreeMap<u32, u8>,
@@ -117,6 +160,10 @@ pub(super) struct Settings {
     pub(super) default_permission_mode: super::permissions::Mode,
     pub(super) reply_metrics: ReplyMetricsMode,
     pub(super) animations: AnimationMode,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) always_allow_commands: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub(super) collapsed_model_providers: BTreeSet<u32>,
 }
 
 impl Default for Settings {
@@ -124,6 +171,8 @@ impl Default for Settings {
         Self {
             desktop: true,
             trust_all_mcp: false,
+            sandbox_network: false,
+            direct_shell: DirectShellMode::default(),
             subagents: 2,
             provider_limits: BTreeMap::new(),
             connection_limits: BTreeMap::new(),
@@ -137,6 +186,8 @@ impl Default for Settings {
             default_permission_mode: super::permissions::Mode::default(),
             reply_metrics: ReplyMetricsMode::default(),
             animations: AnimationMode::default(),
+            always_allow_commands: BTreeSet::new(),
+            collapsed_model_providers: BTreeSet::new(),
         }
     }
 }
@@ -161,6 +212,7 @@ impl Settings {
         self.connection_limits.remove(&connection);
         self.provider_limits.remove(&connection);
         self.needs_model_key.remove(&connection);
+        self.collapsed_model_providers.remove(&connection);
         self.model_aliases.retain(|_, id| *id != connection);
     }
 
@@ -419,11 +471,41 @@ pub(super) fn menu(
             "Animations · {}",
             state.settings.animations.label()
         );
+        let sandbox_net_option = trf!(
+            "Интернет в песочнице · {}",
+            "Sandbox internet · {}",
+            if state.settings.sandbox_network {
+                tr!("вкл.", "on")
+            } else {
+                tr!("выкл.", "off")
+            }
+        );
+        let direct_shell_option = trf!(
+            "Прямой доступ команд · {}",
+            "Direct shell access · {}",
+            state.settings.direct_shell.label()
+        );
+        let always_allow_option = if state.settings.always_allow_commands.is_empty() {
+            tr!(
+                "Постоянные разрешения команд · нет",
+                "Always-allowed commands · none"
+            )
+            .into()
+        } else {
+            trf!(
+                "Постоянные разрешения команд · {}",
+                "Always-allowed commands · {}",
+                state.settings.always_allow_commands.len()
+            )
+        };
         let options = [
             trf!("Язык · {}", "Language · {}", tr!("Русский", "English")),
             theme_option,
             metrics_option,
             animations_option,
+            sandbox_net_option,
+            direct_shell_option,
+            always_allow_option,
             trf!("Рабочий стол · {desktop}", "Desktop control · {desktop}"),
             trf!(
                 "Саб-агенты · {} одновременно",
@@ -532,7 +614,124 @@ pub(super) fn menu(
                     }
                 }
             }
-            Some(4) if cfg!(windows) => {
+            Some(4) => {
+                let choices = [
+                    format!(
+                        "{}{}",
+                        if !state.settings.sandbox_network {
+                            "● "
+                        } else {
+                            "○ "
+                        },
+                        tr!(
+                            "Выкл · песочница без интернета (по умолчанию)",
+                            "Off · offline sandbox (default)"
+                        )
+                    ),
+                    format!(
+                        "{}{}",
+                        if state.settings.sandbox_network {
+                            "● "
+                        } else {
+                            "○ "
+                        },
+                        tr!(
+                            "Вкл · разрешить выход в интернет внутри песочницы (npm, pip, cargo)",
+                            "On · allow outbound internet inside the sandbox (npm, pip, cargo)"
+                        )
+                    ),
+                ];
+                if let Some(pick) = screen.choose(
+                    tr!("Интернет в песочнице", "Sandbox internet access"),
+                    &choices,
+                )? {
+                    let enable = pick == 1;
+                    if state.settings.sandbox_network != enable {
+                        state.settings.sandbox_network = enable;
+                        changed = true;
+                    }
+                }
+            }
+            Some(5) => {
+                let choices: Vec<String> = DirectShellMode::ALL
+                    .iter()
+                    .map(|&mode| {
+                        let mark = if mode == state.settings.direct_shell {
+                            "● "
+                        } else {
+                            "○ "
+                        };
+                        format!("{mark}{}", mode.menu_item())
+                    })
+                    .collect();
+                if let Some(idx) = screen.choose(
+                    tr!(
+                        "Прямой доступ команд (вне песочницы)",
+                        "Direct shell access (outside sandbox)"
+                    ),
+                    &choices,
+                )? {
+                    let chosen = DirectShellMode::ALL[idx];
+                    if chosen != state.settings.direct_shell
+                        && (chosen != DirectShellMode::Allow
+                            || screen.confirm(
+                                tr!(
+                                    "Разрешить прямой запуск команд вне песочницы?",
+                                    "Allow direct shell commands outside the sandbox?"
+                                ),
+                                tr!(
+                                    "В режимах Approve for me и Full Access команды с прямым доступом (npm install, vite, git, Playwright) смогут выполняться прямо в папке проекта с сетью и правами твоего пользователя.",
+                                    "In Approve for me and Full Access, commands requesting direct host execution (npm install, vite, git, Playwright) can run directly in your project folder with network and your user permissions."
+                                ),
+                            )?)
+                    {
+                        state.settings.direct_shell = chosen;
+                        changed = true;
+                    }
+                }
+            }
+            Some(6) => loop {
+                if state.settings.always_allow_commands.is_empty() {
+                    screen.report(
+                            tr!("Постоянные разрешения команд", "Always-allowed commands"),
+                            tr!(
+                                "Список пуст. Когда появится окно подтверждения потенциально опасной команды, выбери «Подтверждать всегда», чтобы запомнить конкретный паттерн.",
+                                "No saved patterns. Choose \"Always allow\" in a dangerous-command prompt to remember a specific command pattern."
+                            ),
+                        )?;
+                    break;
+                }
+                let patterns: Vec<String> = state
+                    .settings
+                    .always_allow_commands
+                    .iter()
+                    .cloned()
+                    .collect();
+                let mut choices: Vec<String> = patterns
+                    .iter()
+                    .map(|pat| trf!("Убрать · {pat}", "Remove · {pat}"))
+                    .collect();
+                choices.push(tr!("Очистить все", "Clear all").into());
+                match screen.choose(
+                    tr!(
+                        "Постоянные разрешения команд (Enter — удалить)",
+                        "Always-allowed commands (Enter to remove)"
+                    ),
+                    &choices,
+                )? {
+                    Some(idx) if idx < patterns.len() => {
+                        state.settings.always_allow_commands.remove(&patterns[idx]);
+                        changed = true;
+                    }
+                    Some(_) => {
+                        state.settings.always_allow_commands.clear();
+                        changed = true;
+                        break;
+                    }
+                    None => break,
+                }
+            },
+            Some(7) if cfg!(windows) => {
                 if state.settings.desktop && desktop_paused && !resume_desktop {
                     resume_desktop = true;
                 } else {
@@ -541,7 +740,7 @@ pub(super) fn menu(
                     changed = true;
                 }
             }
-            Some(5) => {
+            Some(8) => {
                 if let Some(value) = screen.ask_text(
                     tr!(
                         "Саб-агенты одновременно (0–30)",
@@ -564,7 +763,7 @@ pub(super) fn menu(
                     }
                 }
             }
-            Some(6) => {
+            Some(9) => {
                 let selected = match connection {
                     Some(id) => Some(id),
                     None if state.connections.is_empty() => {
@@ -583,7 +782,7 @@ pub(super) fn menu(
                     changed |= state.settings.edit_connection_limit(screen, id)?;
                 }
             }
-            Some(7) => {
+            Some(10) => {
                 let options = [
                     tr!("Запрашивать по режиму доступа", "Follow permission mode").to_owned(),
                     tr!("Доверять всем автоматически", "Trust all automatically").to_owned(),
@@ -705,6 +904,48 @@ mod tests {
             serde_json::from_str::<AnimationMode>(r#""off""#)?,
             AnimationMode::Off
         );
+
+        // Legacy profiles deserialize sandbox_network=false and direct_shell=Ask by default
+        assert!(!old_settings.sandbox_network);
+        assert_eq!(old_settings.direct_shell, DirectShellMode::Ask);
+        for mode in DirectShellMode::ALL {
+            let saved = Settings {
+                sandbox_network: true,
+                direct_shell: mode,
+                ..Settings::default()
+            };
+            let restored: Settings = serde_json::from_str(&serde_json::to_string(&saved)?)?;
+            assert!(restored.sandbox_network);
+            assert_eq!(restored.direct_shell, mode);
+            assert!(!mode.label().is_empty());
+            assert!(!mode.menu_item().is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn always_allow_commands_and_collapsed_providers_round_trip_and_cleanup() -> Result<()> {
+        let old: Settings = serde_json::from_str(r#"{"desktop":true}"#)?;
+        assert!(old.always_allow_commands.is_empty());
+        assert!(old.collapsed_model_providers.is_empty());
+
+        let mut settings = Settings::default();
+        settings.always_allow_commands.insert("rm".into());
+        settings
+            .always_allow_commands
+            .insert("git reset --hard".into());
+        settings.collapsed_model_providers.insert(7);
+        settings.collapsed_model_providers.insert(9);
+
+        let restored: Settings = serde_json::from_str(&serde_json::to_string(&settings)?)?;
+        assert!(restored.always_allow_commands.contains("rm"));
+        assert!(restored.always_allow_commands.contains("git reset --hard"));
+        assert!(restored.collapsed_model_providers.contains(&7));
+
+        let mut cleaned = restored;
+        cleaned.remove_connection(7);
+        assert!(!cleaned.collapsed_model_providers.contains(&7));
+        assert!(cleaned.collapsed_model_providers.contains(&9));
         Ok(())
     }
 }

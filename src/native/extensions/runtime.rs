@@ -17,7 +17,7 @@ use std::{
 const MAX_PAYLOAD: u64 = 2 * 1024 * 1024;
 pub(crate) const WORKER: &str = "--karrycode-extension-worker";
 
-#[derive(Clone, Copy, Debug, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(super) enum Engine {
     Rhai,
@@ -170,9 +170,34 @@ fn native_bash() -> Result<std::path::PathBuf> {
 }
 
 pub(super) fn availability(engine: Engine) -> Result<()> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<Engine, std::result::Result<(), String>>>> =
+        OnceLock::new();
+
     if matches!(engine, Engine::Rhai) {
         return Ok(());
     }
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&engine)
+    {
+        return match cached {
+            Ok(()) => Ok(()),
+            Err(msg) => anyhow::bail!("{msg}"),
+        };
+    }
+    let result = check_availability(engine);
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(
+            engine,
+            result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")),
+        );
+    }
+    result
+}
+
+fn check_availability(engine: Engine) -> Result<()> {
     #[cfg(unix)]
     ensure!(
         ["/usr/bin/bwrap", "/bin/bwrap"]

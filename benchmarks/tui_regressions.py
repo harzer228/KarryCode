@@ -18,6 +18,13 @@ from tui_scenarios import READY_RE, ScenarioHandler, ScenarioServer, ScenarioTer
 
 
 class DelayedHandler(ScenarioHandler):
+    def do_GET(self):
+        srv = self.server
+        if getattr(srv, "catalog_models", None) is not None and self.path.startswith("/v1/models"):
+            self._json(200, {"data": srv.catalog_models})
+            return
+        super().do_GET()
+
     def _chunk(self, model, delta, finish=None):
         if finish and self.server.mode == "length":
             finish = "length"
@@ -828,6 +835,351 @@ class Regressions(unittest.TestCase):
         self.assertEqual(len(self.srv.requests), before, f"Multiline paste auto-submitted!\n{frame}")
         self.assertIn("first pasted line", frame)
         self.assertIn("second pasted line", frame)
+
+    def test_multiselect_questions_wrapped_and_plan_search_status(self):
+        # 1. Multi-select ask_user with long question & option description wraps cleanly and supports Space toggle
+        self.srv.scripted_replies = [
+            json.dumps({
+                "action": "ask_user",
+                "questions": [{
+                    "title": "Project Modules",
+                    "text": "The workspace is currently empty and needs several sections configured before drafting the full specification TAIL_Q_MARKER.",
+                    "multi_select": True,
+                    "options": [
+                        {
+                            "label": "Hero Terminal",
+                            "description": "Animated terminal preview showing live two-column layout and status badges TAIL_DESC_MARKER."
+                        },
+                        {"label": "Pricing Matrix"},
+                        {"label": "FAQ Block"},
+                    ],
+                }],
+            }),
+            "MultiSelectDone",
+        ]
+        q_frame = self.send("RunMultiQ\r", "TAIL_Q_MARKER")
+        self.assertIn("TAIL_DESC_MARKER", q_frame)
+        self.assertIn("[ ]", q_frame)
+        # Toggle option 1 with Space, move down, toggle option 2 with Space, Enter to Summary, Enter to Confirm
+        self.send(" ", r"\[×\]")
+        self.send("\x1b[B")
+        self.send(" ", r"2\)")
+        self.send("\r", r"Review answers|Проверь ответы")
+        self.send("\r", "MultiSelectDone")
+        tool_reply = self.srv.observed_chats[-1][-1]["content"]
+        self.assertIn("Hero Terminal", tool_reply)
+        self.assertIn("Pricing Matrix", tool_reply)
+
+        # 2. In /plan mode, /search is available and shows active/disabled provider status
+        self.new()
+        self.send("/plan\r", "/plan cancel")
+        menu = self.send("/search\r", r"●.*Mwmbl")
+        self.assertRegex(menu, r"active|активен")
+        # Disable web search (digit 9 -> index 8), reopen /search and verify disabled status
+        self.send("9", "/plan cancel")
+        menu_off = self.send("/search\r", r"○.*(disabled|выключен)")
+        self.assertRegex(menu_off, r"off|выключен")
+        # Re-enable built-in Mwmbl (digit 2 -> index 1) and verify active status returns
+        self.send("2", r"Mwmbl")
+        menu_on = self.send("/search\r", r"●.*Mwmbl")
+        self.assertRegex(menu_on, r"active|активен")
+        self.send("\x1b", "/plan cancel")
+
+        # 3. Wide terminal Focus Studio scales composer width beyond 88 cols and shows /search chip
+        self.assertTrue(self.term.exit_cleanly(timeout=10))
+        self.term.close()
+        self.term = ScenarioTerminal([str(exe)], self.workspace, self.env, (180, 48))
+        self.wait(READY_RE)
+        self.new()
+        wide_frame = self.wait("/search")
+        top_border = next(ln for ln in wide_frame.splitlines() if "╭" in ln and "╮" in ln)
+        box_w = top_border.index("╮") - top_border.index("╭") + 1
+        self.assertGreater(box_w, 100, wide_frame)
+
+    def test_message_actions_fork_and_left_sessions_drawer(self):
+        # 1. Two turns in chat -> Up on empty composer opens Message menu for last prompt
+        self.srv.scripted_replies = ["FirstReply", "SecondReply", "EditedReply"]
+        self.send("FirstPrompt\r", "FirstReply")
+        self.send("SecondPrompt\r", "SecondReply")
+
+        menu = self.send("\x1b[A", r"Edit message|Изменить сообщение")
+        self.assertRegex(menu, r"Delete message|Удалить сообщение")
+        self.assertRegex(menu, r"Fork \(/fork\)|Ответвить \(/fork\)")
+        # Open Edit modal (row 0) then Esc -> chat remains completely untouched
+        self.send("\r", r"Edit message|Изменить сообщение")
+        self.send("\x1b", "SecondReply")
+        self.assertEqual(len(self.srv.requests), 2)
+
+        # Open Edit modal via Up -> Enter, modify text, Enter -> truncates & resends
+        self.send("\x1b[A", r"Edit message|Изменить сообщение")
+        self.send("\r", r"Edit message|Изменить сообщение")
+        self.send(" Updated\r", "EditedReply")
+        self.assertIn("SecondPrompt Updated", self.term.display())
+        self.assertNotIn("SecondReply", self.term.display())
+        self.assertEqual(len(self.srv.requests), 3)
+
+        # 2. Right-click on FirstPrompt message in chat -> Fork (/fork) creates new tab with FirstPrompt + FirstReply only
+        lines = self.term.display().splitlines()
+        rc_row = next(i for i, ln in enumerate(lines, 1) if "▎ FirstPrompt" in ln)
+        rc_col = lines[rc_row - 1].index("FirstPrompt") + 1
+        self.send(f"\x1b[<2;{rc_col};{rc_row}M\x1b[<2;{rc_col};{rc_row}m", r"Fork \(/fork\)|Ответвить \(/fork\)")
+        # Digit 3 selects Fork (/fork)
+        forked = self.send("3", r"Forked into a new tab|Создана ветка в новой вкладке")
+        self.assertIn("FirstPrompt", forked)
+        self.assertIn("FirstReply", forked)
+        self.assertNotIn("SecondPrompt Updated", forked)
+        self.assertGreaterEqual(forked.splitlines()[0].count("×"), 2, forked)
+
+        # 3. Delete mid-generation stops active turn and truncates prompt + AI reply
+        self.hold("CancelMePrompt", "ShouldNeverAppear")
+        self.send("\x1b[A", r"Delete message|Удалить сообщение")
+        # Digit 2 selects Delete message -> cancels stream and removes CancelMePrompt
+        after_del = self.send("2", r"deleted|удалены")
+        self.srv.release.set()
+        time.sleep(0.25)
+        self.assertNotIn("CancelMePrompt", self.term.display())
+        self.assertNotIn("ShouldNeverAppear", self.term.display())
+
+        # 4. Left arrow at start (and Ctrl+Left with text) opens left Sessions drawer,
+        #    closes right Overview rail, preserves draft, and deletes a session cleanly.
+        self.send("KeepMyDraft", "KeepMyDraft")
+        # Ctrl+Left (\x1b[1;5D) opens left Sessions drawer even with non-empty text
+        drawer = self.send("\x1b[1;5D", "Conversations")
+        self.assertNotIn("Workspace", drawer)
+        self.assertIn("KeepMyDraft", drawer)
+        # Close with Right arrow -> Overview rail returns & draft is preserved
+        closed = self.send("\x1b[C", "Workspace")
+        self.assertIn("KeepMyDraft", closed)
+
+        # Clear draft and open via plain Left arrow at empty composer, then delete a session
+        self.send("\x15")  # Ctrl+U clear draft
+        drawer2 = self.send("\x1b[D", "Conversations")
+        self.assertNotIn("Workspace", drawer2)
+        # Press 'd' to trigger inline delete confirmation, then Enter to confirm
+        self.send("d", r"Delete|Удалить")
+        self.send("\r", "Conversations")
+        # Close drawer with Esc -> Overview rail comes back
+        self.send("\x1b", "Workspace")
+
+    def test_live_sessions_reasoning_sent_paste_and_time_context(self):
+        # 1. AI receives local time & current session event context in system prompt
+        self.srv.scripted_replies = ["TimeAck", "PasteAck"]
+        self.send("CheckTimePrompt\r", "TimeAck")
+        sys_msg = self.srv.requests[-1]["system"]
+        self.assertIn("Current local time:", sys_msg)
+        self.assertIn("Current session event: mode=code, turn=1", sys_msg)
+
+        # 2. Sent large paste (`[Pasted ~12 lines]`) expands & collapses inline on click
+        big_paste = "\r".join([f"paste_line_{i}_body" for i in range(1, 13)])
+        self.term.write(big_paste)
+        self.wait(r"Pasted ~12|Вставка · ~12")
+        sent = self.send("\r", "PasteAck")
+        self.assertRegex(sent, r"Pasted ~12|Вставка · ~12")
+        self.assertNotIn("paste_line_6_body", sent)
+        self.click("Expand" if "Expand" in sent else "Раскрыть")
+        expanded = self.wait("paste_line_6_body")
+        self.assertIn("paste_line_1_body", expanded)
+        self.assertIn("paste_line_12_body", expanded)
+        self.click("Collapse paste" if "Collapse paste" in expanded else "Свернуть вставку")
+        collapsed = self.wait(r"Expand|Раскрыть")
+        self.assertNotIn("paste_line_6_body", collapsed)
+
+        # 3. Live /sessions drawer opens immediately during active AI generation (no defer)
+        self.hold("HoldSessionsPrompt", "HoldSessionsReply")
+        drawer = self.send("/sessions\r", "Conversations")
+        self.assertNotIn("will open after the reply", drawer)
+        self.assertNotIn("После ответа откроется", drawer)
+        # Drawer displays animated busy braille mark for the active streaming session
+        self.assertRegex(drawer, r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]")
+        # Close drawer with Esc -> active turn finishes cleanly
+        self.send("\x1b", "Workspace")
+        self.srv.release.set()
+        self.wait("HoldSessionsReply")
+
+        # 4. Opening /reasoning during active turn updates composer label & does not freeze reply
+        # Use a fresh tab so the live reply renders at the top of the viewport above the Reasoning modal.
+        self.new()
+        self.hold("HoldReasonPrompt", "HoldReasonReply")
+        rmenu = self.send("/reasoning\r", "Reasoning")
+        self.assertIn("high", rmenu)
+        # Release server WHILE Reasoning menu is open to confirm non-blocking LiveModalStream
+        self.srv.release.set()
+        live_behind = self.wait("HoldReasonReply")
+        self.assertIn("Reasoning", live_behind)
+        self.assertIn("high", live_behind)
+        # Click 'high' -> composer bar updates to 'high ▾' and persists across tab switches
+        self.click("high")
+        after_reason = self.wait("high ▾")
+        self.assertIn("HoldReasonReply", after_reason)
+        self.new()
+        back = self.send("\x1b2", "HoldReasonReply")
+        self.assertIn("high ▾", back)
+
+    def test_wait_tool_session_dirs_compact_context_and_ctrl_r_double_click(self):
+        # 1. Built-in `wait` tool with live countdown and early Esc interrupt -> AI continues immediately
+        self.srv.native_round = [("wait", {"seconds": 30, "reason": "server warmup"})]
+        self.srv.scripted_replies = ["native_round", "WaitContinuedDone"]
+        self.send("Run wait tool\r", "server warmup")
+        # Interrupt wait early with a single Esc (never kills the whole turn)
+        done = self.send("\x1b", "WaitContinuedDone")
+        self.assertIn("WaitContinuedDone", done)
+        tool_result_msg = self.srv.observed_chats[-1][-1]["content"]
+        self.assertIn("Wait interrupted by user", tool_result_msg)
+
+        # 2. Ctrl+R expands reasoning (Alt+R does not) and double-click on reasoning body collapses it
+        self.new()
+        self.srv.scripted_reasoning = ["DoubleClickReasonLine1\nDoubleClickReasonLine2"]
+        self.srv.scripted_replies = ["ReasonBlockReply"]
+        frame = self.send("Explain reasoning\r", "ReasonBlockReply")
+        self.assertNotIn("DoubleClickReasonLine1", frame)
+        # Alt+R is unbound (avoids NVIDIA overlay conflict)
+        self.send("\x1br")
+        time.sleep(0.2)
+        self.assertNotIn("DoubleClickReasonLine1", self.term.display())
+        # Ctrl+R (\x12) expands reasoning
+        expanded = self.send("\x12", "DoubleClickReasonLine1")
+        self.assertIn("DoubleClickReasonLine2", expanded)
+        # Double-click on reasoning body line collapses it
+        lines = expanded.splitlines()
+        r_row = next(i for i, ln in enumerate(lines, 1) if "DoubleClickReasonLine1" in ln)
+        r_col = lines[r_row - 1].index("DoubleClickReasonLine1") + 2
+        click_seq = f"\x1b[<0;{r_col};{r_row}M\x1b[<0;{r_col};{r_row}m"
+        self.term.write(click_seq)
+        time.sleep(0.06)
+        self.term.write(click_seq)
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if "DoubleClickReasonLine1" not in self.term.display():
+                break
+            time.sleep(0.08)
+        self.assertNotIn("DoubleClickReasonLine1", self.term.display())
+
+        # 3. Per-session project directory restoration & /sessions "All projects" toggle
+        proj_beta = self.workspace.parent / "ProjectBeta"
+        proj_beta.mkdir(exist_ok=True)
+        orig_name = self.workspace.name
+        self.new()
+        self.srv.scripted_replies = ["AlphaDone", "BetaDone"]
+        self.send("AlphaFolderPrompt\r", "AlphaDone")
+        self.assertIn(orig_name, self.term.display())
+
+        self.click("+", top=True)
+        self.wait(r"New session|Новая сессия")
+        self.send(f"/cd {proj_beta}\r", "ProjectBeta")
+        self.send("BetaFolderPrompt\r", "BetaDone")
+        self.assertIn("ProjectBeta", self.term.display())
+        # Switching back to the Alpha tab restores orig_name in Overview
+        alpha_tab = self.send("\x1b[1;3D", "AlphaDone")
+        self.assertIn(orig_name, alpha_tab)
+        # Switching forward to Beta tab restores ProjectBeta
+        beta_tab = self.send("\x1b[1;3C", "BetaDone")
+        self.assertIn("ProjectBeta", beta_tab)
+
+        # Open /sessions while in ProjectBeta -> toggle All projects via Tab -> see Alpha session with folder badge
+        drawer = self.send("/sessions\r", r"All projects|Все проекты")
+        all_drawer = self.send("\t", "AlphaFolde")
+        self.assertIn("AlphaFolde", all_drawer)
+        self.assertIn("[", all_drawer)
+        self.send("\x1b", "ProjectBeta")
+
+        # 4. Context meter drops after /compact and never bounces back to pre-compact measurement
+        self.click("+", top=True)
+        self.wait(r"New session|Новая сессия")
+        self.srv.scripted_usage = [
+            {"prompt_tokens": 20_000, "completion_tokens": 400},
+            {"prompt_tokens": 22_000, "completion_tokens": 400},
+            {"prompt_tokens": 24_000, "completion_tokens": 500},
+            {"prompt_tokens": 6_000, "completion_tokens": 200},
+        ]
+        self.srv.scripted_replies = ["TurnOneOk " + ("a" * 300), "TurnTwoOk " + ("b" * 300), "TurnThreeOk"]
+        self.send("BigPromptOne " + ("x" * 200) + "\r", "TurnOneOk")
+        self.send("BigPromptTwo " + ("y" * 200) + "\r", "TurnTwoOk")
+        before_compact = self.send("BigPromptThree\r", "TurnThreeOk")
+        self.assertRegex(before_compact, r"24\.5k|24k|7[0-9]%|8[0-9]%")
+        # Compact and verify the Context meter line drops and stays low (no bounce back to 24.5k!)
+        self.send("/compact\r", r"Compacted|Context compacted|сжат")
+        time.sleep(0.5)
+        after_compact = self.term.display()
+        ctx_line = next(
+            ln
+            for ln in reversed(after_compact.splitlines())
+            if re.search(r"(?:Context|Контекст)\s+\S+\s*·\s*\d+%", ln)
+        )
+        self.assertNotIn("24.5k", ctx_line, after_compact)
+        self.assertRegex(ctx_line, r"4\.[0-9]k|5\.[0-9]k|1[0-9]%", after_compact)
+
+    def test_identity_live_menus_always_allow_auto_import_and_collapsible_models(self):
+        # 1. Identity & plain greeting prompt: own model ID, no "You are KarryCode",
+        #    no "You have no tools or live project access", and tools omitted on greeting.
+        self.srv.scripted_replies = ["Привет!"]
+        self.send("Привет\r", "Привет!")
+        greet_req = self.srv.requests[-1]
+        self.assertFalse(greet_req["tools"])
+        self.assertIn("model: fixture", greet_req["system"])
+        self.assertNotIn("You are KarryCode", greet_req["system"])
+        self.assertNotIn("You have no tools or live project access", greet_req["system"])
+
+        # 2. Opening MessageMenu mid-generation keeps live reply streaming behind the modal.
+        self.new()
+        self.hold("HoldMsgMenuPrompt", "HoldMsgMenuReply")
+        menu = self.send("\x1b[A", "Edit message")
+        self.assertIn("Delete message", menu)
+        self.srv.release.set()
+        live_behind = self.wait("HoldMsgMenuReply")
+        self.assertIn("Edit message", live_behind)
+        self.send("\x1b", "HoldMsgMenuReply")
+
+        # 3. Auto-importing all provider models + collapsible provider groups + live RU/EN search.
+        self.srv.catalog_models = [
+            {"id": "deepseek/deepseek-v4.1-flash-fast", "context_length": 1_000_000},
+            {"id": "custom/auto-max-output", "context_length": 128_000},
+        ]
+        self.send("/provider\r", "Add provider")
+        self.send("n", "New provider")
+        self.send(
+            f"http://127.0.0.1:{self.srv.server_port}/v1\tdemo-key\t\t\x15DemoTwo\r",
+            "Load all models from catalog",
+        )
+        self.send("\r", "imported 2 models")
+
+        models_screen = self.send("/model\r", r"DemoTwo \(2\)")
+        self.assertIn("deepseek/deepseek-v4.1-flash-fast", models_screen)
+        self.assertIn("custom/auto-max-output", models_screen)
+        # Click DemoTwo header -> collapses its models cleanly
+        self.click("DemoTwo")
+        collapsed = self.wait(r"› DemoTwo \(2\)")
+        self.assertNotIn("custom/auto-max-output", collapsed)
+        # Live search with flipped Russian layout (`вуузыуул` -> `deepseek`) temporarily expands it
+        self.send("/")
+        filtered = self.send("вуузыуул", "deepseek-v4.1-flash-fast")
+        self.assertNotIn("custom/auto-max-output", filtered)
+        # Esc clears search and restores collapsed state; second Esc closes /model
+        restored = self.send("\x1b", r"› DemoTwo \(2\)")
+        self.assertNotIn("custom/auto-max-output", restored)
+        self.send("\x1b", READY_RE)
+        # Collapsed state persists across restart
+        self.restart()
+        persisted = self.send("/model\r", r"› DemoTwo \(2\)")
+        self.assertNotIn("custom/auto-max-output", persisted)
+        self.send("\x1b", READY_RE)
+
+        # 4. Persistent "Always allow (rm)" for dangerous commands survives restart & shows in /setting.
+        self.srv.native_round = [("shell", {"command": "rm -rf tmp_always_demo_1"})]
+        self.srv.scripted_replies = ["native_round", "AlwaysFirstDone"]
+        prompt_card = self.send("Clean tmp_always_demo_1\r", r"Always allow \(rm\)")
+        self.assertIn("Potentially dangerous command", prompt_card)
+        first_done = self.send("2", "AlwaysFirstDone")
+        self.assertIn("AlwaysFirstDone", first_done)
+
+        self.restart()
+        self.srv.native_round = [("shell", {"command": "rm -rf tmp_always_demo_2"})]
+        self.srv.scripted_replies = ["native_round", "AlwaysSecondDone"]
+        second_done = self.send("Clean tmp_always_demo_2\r", "AlwaysSecondDone")
+        self.assertNotIn("Potentially dangerous command", second_done)
+
+        settings_view = self.send("/setting\r", "Always-allowed commands · 1")
+        self.assertIn("Always-allowed commands · 1", settings_view)
+        self.send("\x1b", READY_RE)
 
 
 if __name__ == "__main__":

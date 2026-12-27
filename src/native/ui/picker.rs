@@ -27,6 +27,7 @@ pub(in crate::native) struct Picker {
     pub selected: usize,
     pub first: usize,
     pub from_slash: bool,
+    pub inline_draft: bool,
     total: usize,
     visible: usize,
 }
@@ -38,6 +39,7 @@ impl Picker {
         self.selected = 0;
         self.first = 0;
         self.from_slash = false;
+        self.inline_draft = false;
     }
 
     pub(in crate::native) fn open_from_slash(&mut self) {
@@ -46,6 +48,24 @@ impl Picker {
         self.selected = 0;
         self.first = 0;
         self.from_slash = true;
+        self.inline_draft = false;
+    }
+
+    pub(in crate::native) fn open_inline_slash(&mut self, query: &str) {
+        self.open = true;
+        self.query = query.to_owned();
+        self.selected = 0;
+        self.first = 0;
+        self.from_slash = true;
+        self.inline_draft = true;
+    }
+
+    pub(in crate::native) fn sync_inline_query(&mut self, query: &str) {
+        if self.query != query {
+            self.query = query.to_owned();
+            self.selected = 0;
+            self.first = 0;
+        }
     }
 
     pub(in crate::native) fn close(&mut self) {
@@ -54,6 +74,7 @@ impl Picker {
         self.selected = 0;
         self.first = 0;
         self.from_slash = false;
+        self.inline_draft = false;
         self.total = 0;
         self.visible = 0;
     }

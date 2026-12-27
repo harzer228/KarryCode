@@ -166,14 +166,12 @@ impl Model {
             reasoning_levels: self.reasoning_levels,
             enabled_reasoning: self.enabled_reasoning,
         };
-        if settings.missing_limits() {
+        if settings.needs_autofill() {
             settings.fill_from_preset();
         }
         ensure!(
-            (1..=MAX_MODEL_TOKENS).contains(&settings.context)
-                && settings.input > 0
-                && settings.output > 0,
-            "Context, input and output must be positive token limits"
+            (1..=MAX_MODEL_TOKENS).contains(&settings.context) && settings.input > 0,
+            "Context and input must be positive token limits"
         );
         settings.validate_limits()?;
         Ok(settings)
@@ -217,7 +215,7 @@ impl ProfileFile {
                         name: settings.name.clone(),
                         context: Some(settings.context),
                         input: Some(settings.input),
-                        output: Some(settings.output),
+                        output: (settings.output > 0).then_some(settings.output),
                         vision: settings.vision,
                         reasoning: settings.reasoning,
                         reasoning_api: settings.reasoning_api,
@@ -374,6 +372,7 @@ impl Snapshot {
 pub(super) struct ModelFiles {
     path: PathBuf,
     applied: Option<String>,
+    last_stat: Option<(std::time::SystemTime, u64)>,
 }
 
 impl ModelFiles {
@@ -381,24 +380,46 @@ impl ModelFiles {
         Self {
             path: root.join("models.toml"),
             applied: None,
+            last_stat: None,
         }
     }
 
     pub fn refresh(&mut self, state: &mut State) -> Result<bool> {
+        // Fast metadata check: skip reading & SHA-256 hashing when `(mtime, len)` matches
+        // and the file has been unmodified for >= 2s (avoiding same-tick test/edit races).
+        if self.applied.is_some()
+            && let Some(prev_stat) = self.last_stat
+            && let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.is_file()
+            && !crate::safe_files::is_link(&meta)
+            && let Ok(modified) = meta.modified()
+            && (modified, meta.len()) == prev_stat
+            && modified
+                .elapsed()
+                .is_ok_and(|age| age >= std::time::Duration::from_secs(2))
+        {
+            return Ok(false);
+        }
         let Some((data, hash)) = bytes(&self.path)? else {
             self.applied = None;
+            self.last_stat = None;
             if !state.connections.is_empty() {
                 self.write(state)?;
             }
             return Ok(false);
         };
+        let stat = fs::symlink_metadata(&self.path)
+            .ok()
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
         if self.applied.as_deref() == Some(&hash) {
+            self.last_stat = stat;
             return Ok(false);
         }
         let changed = parse::<ProfileFile>(&self.path, &data)?
             .apply(state)
             .with_context(|| self.path.display().to_string())?;
         self.applied = Some(hash);
+        self.last_stat = stat;
         Ok(changed)
     }
 
@@ -427,6 +448,9 @@ impl ModelFiles {
             draft.persist(&self.path)?;
         }
         self.applied = Some(hash(data.as_bytes()));
+        self.last_stat = fs::symlink_metadata(&self.path)
+            .ok()
+            .and_then(|meta| Some((meta.modified().ok()?, meta.len())));
         Ok(())
     }
 
@@ -440,6 +464,12 @@ pub(super) fn project_path(directory: &Path) -> PathBuf {
 }
 
 fn project(directory: &Path) -> Result<Option<(ProjectFile, String)>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+    type ProjectCache = HashMap<PathBuf, (SystemTime, u64, ProjectFile, String)>;
+    static CACHE: OnceLock<Mutex<ProjectCache>> = OnceLock::new();
+
     let path = project_path(directory);
     if let Some(parent) = path.parent()
         && let Ok(metadata) = fs::symlink_metadata(parent)
@@ -449,11 +479,37 @@ fn project(directory: &Path) -> Result<Option<(ProjectFile, String)>> {
             "Linked project configuration directory"
         );
     }
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.is_file()
+        && !crate::safe_files::is_link(&meta)
+        && let Ok(modified) = meta.modified()
+        && modified
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_secs(2))
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some((m, len, file, hash)) = guard.get(&path)
+        && *m == modified
+        && *len == meta.len()
+    {
+        return Ok(Some((file.clone(), hash.clone())));
+    }
     let Some((data, hash)) = bytes(&path)? else {
+        if let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock() {
+            guard.remove(&path);
+        }
         return Ok(None);
     };
     let file = parse::<ProjectFile>(&path, &data)?;
     ensure!(file.version == 1, "{}: unsupported version", path.display());
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && let Ok(modified) = meta.modified()
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(path, (modified, meta.len(), file.clone(), hash.clone()));
+    }
     Ok(Some((file, hash)))
 }
 

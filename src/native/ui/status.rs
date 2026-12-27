@@ -66,16 +66,18 @@ impl Stats {
         &mut self,
         turn: &mut Option<Turn>,
         key: OpKey,
-        m: Measurement,
+        mut m: Measurement,
         reasoning: Option<u32>,
-    ) -> bool {
+    ) -> Option<Measurement> {
+        m.has_ephemeral_images = self.request_extra_images;
         if !self.last.complete(key, m, self.breakdown.map(|b| b.scope)) {
-            return false;
+            return None;
         }
+        self.request_extra_images = false;
         if let Some(turn) = turn {
             turn.record(m, reasoning);
         }
-        true
+        Some(m)
     }
 }
 
@@ -92,6 +94,7 @@ impl TabUiState {
         self.stats.complete(&mut self.turn, key, m, reasoning);
         self.stats.breakdown = Some(breakdown);
         self.stats.last = LastRequest::Pending(next);
+        self.stats.request_extra_images = false;
         self.input_estimate = Some(estimate);
         self.actual_context_tokens = None;
     }
@@ -102,10 +105,8 @@ impl TabUiState {
         m: Measurement,
         reasoning: Option<u32>,
     ) -> Option<Receipt> {
-        if !self.stats.complete(&mut self.turn, key, m, reasoning) {
-            return None;
-        }
-        self.actual_context_tokens = Some(m.context());
+        let m = self.stats.complete(&mut self.turn, key, m, reasoning)?;
+        self.actual_context_tokens = m.is_usable_context().then_some(m.context());
         Some(self.turn.take()?.receipt(self.stats.last.measured()))
     }
 
@@ -113,6 +114,7 @@ impl TabUiState {
         if matches!(self.stats.last, LastRequest::Pending(k) if k == key) {
             self.turn = None;
             self.stats.last = LastRequest::Unavailable;
+            self.stats.request_extra_images = false;
             self.actual_context_tokens = None;
         }
     }
@@ -139,18 +141,23 @@ impl Screen {
                     .map_or(LastRequest::Unavailable, LastRequest::Finished);
             } else if history.is_empty() {
                 self.stats.last = LastRequest::Empty;
-            } else if matches!(self.stats.last, LastRequest::Empty) {
+            } else {
                 self.stats.last = LastRequest::Unavailable;
             }
         }
         self.actual_context_tokens = tail
             .and_then(|r| r.last_request)
-            .filter(|m| m.scope.is_some() && m.scope == self.stats.breakdown.map(|b| b.scope))
+            .filter(|m| {
+                m.is_usable_context()
+                    && m.scope.is_some()
+                    && m.scope == self.stats.breakdown.map(|b| b.scope)
+            })
             .map(Measurement::context);
     }
 
     pub(in crate::native) fn begin_request(&mut self, key: OpKey, extra_images: bool) {
         self.stats.last = LastRequest::Pending(key);
+        self.stats.request_extra_images = extra_images;
         if let Some(b) = &mut self.stats.breakdown {
             b.partial |= extra_images;
         }
@@ -162,8 +169,8 @@ impl Screen {
         m: Measurement,
         reasoning: Option<u32>,
     ) {
-        if self.stats.complete(&mut self.turn, key, m, reasoning) {
-            self.actual_context_tokens = Some(m.context());
+        if let Some(m) = self.stats.complete(&mut self.turn, key, m, reasoning) {
+            self.actual_context_tokens = m.is_usable_context().then_some(m.context());
         }
     }
 
@@ -376,15 +383,18 @@ impl Screen {
         ] {
             lines.push(row(label, estimate(value)));
         }
-        let adjustment = self
-            .actual_context_tokens
-            .unwrap_or_default()
-            .saturating_sub(self.input_estimate.unwrap_or_default());
-        if adjustment > 0 {
-            lines.push(row(
-                tr!("Поправка по ответу", "Response adjustment"),
-                format!("+{}", number(adjustment)),
-            ));
+        if let (Some(actual), Some(est)) = (self.actual_context_tokens, self.input_estimate) {
+            if actual > est {
+                lines.push(row(
+                    tr!("Поправка по ответу", "Response adjustment"),
+                    format!("+{}", number(actual - est)),
+                ));
+            } else if est > actual {
+                lines.push(row(
+                    tr!("Поправка по ответу", "Response adjustment"),
+                    format!("−{}", number(est - actual)),
+                ));
+            }
         }
         if b.is_none() || b.is_some_and(|b| b.partial) {
             lines.push(Line::of(
@@ -406,7 +416,11 @@ impl Screen {
         }
         lines.push(row(
             tr!("Лимит выхода", "Output limit"),
-            limit(self.output_limit),
+            if self.output_limit == 0 {
+                tr!("авто", "auto").into()
+            } else {
+                number(self.output_limit)
+            },
         ));
         if let Some(used) = total
             && self.context_limit != 0

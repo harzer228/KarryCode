@@ -298,7 +298,9 @@ class ScenarioHandler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length)) if length else {}
         path = urlsplit(self.path).path
         srv: ScenarioServer = self.server  # type: ignore[assignment]
-        srv.requests.append({"tools":bool(body.get("tools")), "path": path, "model": body.get("model"), "stream": body.get("stream")})
+        messages = body.get("messages", [])
+        sys_prompt = messages[0].get("content", "") if messages and messages[0].get("role") == "system" else ""
+        srv.requests.append({"tools":bool(body.get("tools")), "path": path, "model": body.get("model"), "stream": body.get("stream"), "system": sys_prompt})
         if srv.scripted_usage:
             payload = json.dumps(body.get("messages", []), ensure_ascii=False)
             dialog = [m for m in body.get("messages", []) if m.get("role") != "system"]

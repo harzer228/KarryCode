@@ -206,15 +206,18 @@ impl Batch {
                         )
                     );
                     let count = original.match_indices(&before).count();
-                    ensure!(
-                        count > 0,
-                        "{}",
-                        trf!(
-                            "Фрагмент не найден в {}. Перечитай файл или используй search.",
-                            "Fragment not found in {}. Read the file or use search.",
-                            path.display()
-                        )
-                    );
+                    if count == 0 {
+                        let hint = nearest_line_hint(&original, &before);
+                        anyhow::bail!(
+                            "{}",
+                            trf!(
+                                "Фрагмент не найден в {}. Перечитай файл или используй search.{}",
+                                "Fragment not found in {}. Read the file or use search.{}",
+                                path.display(),
+                                hint
+                            )
+                        );
+                    }
                     ensure!(
                         count == 1,
                         "{}",
@@ -325,9 +328,10 @@ impl Batch {
             use std::fmt::Write as _;
             let before = file.before.as_deref().unwrap_or("");
             let after = file.after.as_deref().unwrap_or("");
+            let (plus, minus) = diff_line_counts(file.before.as_deref(), file.after.as_deref());
             let _ = writeln!(
                 result,
-                "\n{} {}",
+                "\n{} {}  (+{plus} -{minus})",
                 match (&file.before, &file.after) {
                     (None, _) => "+",
                     (_, None) => "-",
@@ -335,22 +339,42 @@ impl Batch {
                 },
                 file.path.display()
             );
-            let old: Vec<_> = before.lines().collect();
-            let new: Vec<_> = after.lines().collect();
-            let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
-            let suffix = old[prefix..]
-                .iter()
-                .rev()
-                .zip(new[prefix..].iter().rev())
-                .take_while(|(a, b)| a == b)
-                .count();
-            for line in &old[prefix..old.len() - suffix] {
-                let _ = writeln!(result, "- {line}");
+            let patch = diffy::create_patch(before, after);
+            let mut emitted = false;
+            for hunk in patch.hunks() {
+                emitted = true;
+                let _ = writeln!(
+                    result,
+                    "@@ -{},{} +{},{} @@",
+                    hunk.old_range().start(),
+                    hunk.old_range().len(),
+                    hunk.new_range().start(),
+                    hunk.new_range().len()
+                );
+                for line in hunk.lines() {
+                    match line {
+                        diffy::Line::Context(text) => {
+                            let _ = write!(result, "  {text}");
+                            if !text.ends_with('\n') {
+                                result.push('\n');
+                            }
+                        }
+                        diffy::Line::Delete(text) => {
+                            let _ = write!(result, "- {text}");
+                            if !text.ends_with('\n') {
+                                result.push('\n');
+                            }
+                        }
+                        diffy::Line::Insert(text) => {
+                            let _ = write!(result, "+ {text}");
+                            if !text.ends_with('\n') {
+                                result.push('\n');
+                            }
+                        }
+                    }
+                }
             }
-            for line in &new[prefix..new.len() - suffix] {
-                let _ = writeln!(result, "+ {line}");
-            }
-            if before != after && old == new {
+            if !emitted && before != after {
                 result.push_str(tr!(
                     "Изменены окончания строк.\n",
                     "Line endings changed.\n"
@@ -506,6 +530,201 @@ fn diff_line_counts(before: Option<&str>, after: Option<&str>) -> (usize, usize)
     (added, removed)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::native) enum FileChangeKind {
+    Created,
+    Modified,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::native) enum DiffRow {
+    HunkHeader(String),
+    Context {
+        old: usize,
+        new: usize,
+        text: String,
+    },
+    Added {
+        new: usize,
+        text: String,
+    },
+    Removed {
+        old: usize,
+        text: String,
+    },
+    Note(String),
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::native) struct FileDiffView {
+    pub path: PathBuf,
+    pub kind: FileChangeKind,
+    pub added: usize,
+    pub removed: usize,
+    pub rows: Vec<DiffRow>,
+}
+
+fn strip_line_ending(s: &str) -> String {
+    s.trim_end_matches(['\r', '\n']).replace('\t', "    ")
+}
+
+/// Finds the closest matching line in `original` to the first non-empty line of `needle`
+/// so a failed `edit` immediately shows the actual file text/indentation near the mismatch.
+fn nearest_line_hint(original: &str, needle: &str) -> String {
+    let target = needle
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    if target.len() < 3 {
+        return String::new();
+    }
+    let target_lower = target.to_lowercase();
+    let target_tokens: Vec<&str> = target_lower
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|tok| tok.len() >= 2)
+        .collect();
+    let mut best: Option<(usize, usize, &str)> = None;
+    for (idx, raw) in original.lines().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_lowercase();
+        let score = if lower == target_lower {
+            1_000
+        } else if lower.contains(&target_lower) || target_lower.contains(&lower) {
+            500 + trimmed.len().min(target.len())
+        } else if !target_tokens.is_empty() {
+            let hits = target_tokens
+                .iter()
+                .filter(|&&tok| lower.contains(tok))
+                .count();
+            if hits == 0 {
+                0
+            } else {
+                hits * 100 / target_tokens.len()
+            }
+        } else {
+            0
+        };
+        if score >= 50 && best.is_none_or(|(b_score, _, _)| score > b_score) {
+            best = Some((score, idx + 1, trimmed));
+        }
+    }
+    let Some((_, line_no, snippet)) = best else {
+        return String::new();
+    };
+    let clipped: String = snippet.chars().take(100).collect();
+    trf!(
+        " Ближайшая строка L{line_no}: `{clipped}`.",
+        " Nearest line L{line_no}: `{clipped}`."
+    )
+}
+
+fn build_file_diff(path: PathBuf, before: Option<&str>, after: Option<&str>) -> FileDiffView {
+    let kind = match (before, after) {
+        (None, Some(_)) => FileChangeKind::Created,
+        (Some(_), None) => FileChangeKind::Deleted,
+        _ => FileChangeKind::Modified,
+    };
+    let (added, removed) = diff_line_counts(before, after);
+    let mut rows = Vec::new();
+    match (before, after) {
+        (None, Some(new_text)) => {
+            for (idx, line) in new_text.lines().enumerate() {
+                rows.push(DiffRow::Added {
+                    new: idx + 1,
+                    text: strip_line_ending(line),
+                });
+            }
+            if rows.is_empty() {
+                rows.push(DiffRow::Note(
+                    tr!("Создан пустой файл.", "Created an empty file.").to_owned(),
+                ));
+            }
+        }
+        (Some(old_text), None) => {
+            for (idx, line) in old_text.lines().enumerate() {
+                rows.push(DiffRow::Removed {
+                    old: idx + 1,
+                    text: strip_line_ending(line),
+                });
+            }
+            if rows.is_empty() {
+                rows.push(DiffRow::Note(
+                    tr!("Удалён пустой файл.", "Deleted an empty file.").to_owned(),
+                ));
+            }
+        }
+        (Some(old_text), Some(new_text)) => {
+            let patch = diffy::create_patch(old_text, new_text);
+            for hunk in patch.hunks() {
+                let mut old_ln = hunk.old_range().start();
+                let mut new_ln = hunk.new_range().start();
+                rows.push(DiffRow::HunkHeader(format!(
+                    "@@ -{},{} +{},{} @@",
+                    hunk.old_range().start(),
+                    hunk.old_range().len(),
+                    hunk.new_range().start(),
+                    hunk.new_range().len()
+                )));
+                for line in hunk.lines() {
+                    match line {
+                        diffy::Line::Context(text) => {
+                            rows.push(DiffRow::Context {
+                                old: old_ln,
+                                new: new_ln,
+                                text: strip_line_ending(text),
+                            });
+                            old_ln += 1;
+                            new_ln += 1;
+                        }
+                        diffy::Line::Delete(text) => {
+                            rows.push(DiffRow::Removed {
+                                old: old_ln,
+                                text: strip_line_ending(text),
+                            });
+                            old_ln += 1;
+                        }
+                        diffy::Line::Insert(text) => {
+                            rows.push(DiffRow::Added {
+                                new: new_ln,
+                                text: strip_line_ending(text),
+                            });
+                            new_ln += 1;
+                        }
+                    }
+                }
+            }
+            if rows.is_empty() {
+                if old_text != new_text {
+                    rows.push(DiffRow::Note(
+                        tr!("Изменены окончания строк.", "Line endings changed.").to_owned(),
+                    ));
+                } else {
+                    rows.push(DiffRow::Note(
+                        tr!("Нет текстовых отличий.", "No textual differences.").to_owned(),
+                    ));
+                }
+            }
+        }
+        (None, None) => {
+            rows.push(DiffRow::Note(
+                tr!("Нет данных для сравнения.", "No diff data available.").to_owned(),
+            ));
+        }
+    }
+    FileDiffView {
+        path,
+        kind,
+        added,
+        removed,
+        rows,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TrackedFile {
     /// First applied baseline (`None` if base is unknown, `Some(None)` if file didn't exist).
@@ -544,6 +763,30 @@ impl ChangeLog {
         self.files.clear();
     }
 
+    pub(in crate::native) fn file_diff(&self, index: usize) -> Option<FileDiffView> {
+        let (path, tracked) = self.files.iter().nth(index)?;
+        let Some(base) = &tracked.first_base else {
+            return Some(FileDiffView {
+                path: path.clone(),
+                kind: FileChangeKind::Modified,
+                added: 0,
+                removed: 0,
+                rows: vec![DiffRow::Note(
+                    tr!(
+                        "Исходная версия файла не сохранена.",
+                        "Original baseline for this file is unavailable."
+                    )
+                    .to_owned(),
+                )],
+            });
+        };
+        Some(build_file_diff(
+            path.clone(),
+            base.as_deref(),
+            tracked.latest.as_deref(),
+        ))
+    }
+
     pub(in crate::native) fn entries(&self) -> Vec<(PathBuf, Option<(usize, usize)>)> {
         self.files
             .iter()
@@ -555,54 +798,6 @@ impl ChangeLog {
                 (path.clone(), counts)
             })
             .collect()
-    }
-
-    pub(in crate::native) fn preview(&self) -> String {
-        if self.files.is_empty() {
-            return tr!("Изменений пока нет.", "No changes yet.").to_owned();
-        }
-        let mut out = String::new();
-        for (path, tracked) in &self.files {
-            use std::fmt::Write as _;
-            let Some(base) = &tracked.first_base else {
-                let _ = writeln!(out, "~ {}", path.display());
-                continue;
-            };
-            let (plus, minus) = diff_line_counts(base.as_deref(), tracked.latest.as_deref());
-            let _ = writeln!(out, "{}  +{plus}  -{minus}", path.display());
-            let patch = diffy::create_patch(
-                base.as_deref().unwrap_or(""),
-                tracked.latest.as_deref().unwrap_or(""),
-            );
-            let mut shown = 0usize;
-            for hunk in patch.hunks() {
-                for line in hunk.lines() {
-                    if shown >= 40 {
-                        let _ = writeln!(out, "…");
-                        break;
-                    }
-                    match line {
-                        diffy::Line::Insert(text) => {
-                            let _ = write!(out, "+ {text}");
-                            if !text.ends_with('\n') {
-                                out.push('\n');
-                            }
-                            shown += 1;
-                        }
-                        diffy::Line::Delete(text) => {
-                            let _ = write!(out, "- {text}");
-                            if !text.ends_with('\n') {
-                                out.push('\n');
-                            }
-                            shown += 1;
-                        }
-                        diffy::Line::Context(_) => {}
-                    }
-                }
-            }
-            out.push('\n');
-        }
-        out
     }
 }
 
@@ -718,10 +913,38 @@ mod tests {
         log.record_applied(&undo);
         assert_eq!(log.entries(), vec![(PathBuf::from("app.rs"), Some((2, 1)))]);
 
+        let view = log.file_diff(0).expect("file diff view");
+        assert_eq!(view.kind, FileChangeKind::Modified);
+        assert_eq!((view.added, view.removed), (2, 1));
+        assert!(
+            view.rows
+                .iter()
+                .any(|r| matches!(r, DiffRow::HunkHeader(_)))
+        );
+        assert!(view.rows.iter().any(|r| matches!(r, DiffRow::Added { .. })));
+        assert!(
+            view.rows
+                .iter()
+                .any(|r| matches!(r, DiffRow::Removed { .. }))
+        );
+
         // Undoing reverts net diff back to original baseline -> entry disappears!
         let redo = undo.apply()?;
         log.record_applied(&redo);
         assert!(log.entries().is_empty());
+
+        // Mismatched edit includes nearest-line diagnostic hint
+        let err = Batch::prepare(
+            root.path(),
+            vec![Change::Edit {
+                path: PathBuf::from("app.rs"),
+                before: "line2_missing".into(),
+                after: "line2_new".into(),
+            }],
+        )
+        .err()
+        .expect("mismatch error");
+        assert!(err.to_string().contains("L2"), "{err}");
         Ok(())
     }
 }

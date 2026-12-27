@@ -554,7 +554,8 @@ impl Session {
                 ),
                 &format!("{name}\n{input}"),
             )? {
-                super::super::ui::ReviewOutcome::Confirm => {}
+                super::super::ui::ReviewOutcome::Confirm
+                | super::super::ui::ReviewOutcome::ConfirmAlways => {}
                 super::super::ui::ReviewOutcome::DeclineStep => {
                     bail!("{}", tr!("Вызов отклонён.", "Call declined."));
                 }

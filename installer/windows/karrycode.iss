@@ -3,7 +3,7 @@
 ; 100% compatible with install.ps1 and the built-in /update command.
 
 #ifndef AppVersion
-  #define AppVersion "1.0-pre.251201"
+  #define AppVersion "1.0-pre.271201"
 #endif
 #ifndef AppNumericVersion
   #define AppNumericVersion "1.0.0.0"

@@ -444,6 +444,29 @@ fn read_image_path(path_str: &str) -> Result<ClipboardImage> {
 }
 
 #[cfg(windows)]
+pub(super) fn clipboard_has_image() -> bool {
+    use windows_sys::Win32::System::{
+        DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW},
+        Ole::{CF_DIB, CF_DIBV5, CF_HDROP},
+    };
+    unsafe {
+        let png = RegisterClipboardFormatW(windows_sys::w!("PNG"));
+        let mime_png = RegisterClipboardFormatW(windows_sys::w!("image/png"));
+        let jfif = RegisterClipboardFormatW(windows_sys::w!("JFIF"));
+        [
+            png,
+            mime_png,
+            jfif,
+            CF_DIBV5.into(),
+            CF_DIB.into(),
+            CF_HDROP.into(),
+        ]
+        .into_iter()
+        .any(|fmt| fmt != 0 && IsClipboardFormatAvailable(fmt) != 0)
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn paste_image() -> Result<Option<(String, super::super::media::DecodedImage)>> {
     use windows_sys::Win32::System::{
         DataExchange::{CloseClipboard, GetClipboardData, RegisterClipboardFormatW},
@@ -458,7 +481,16 @@ pub(super) fn paste_image() -> Result<Option<(String, super::super::media::Decod
     // Copy handles while the clipboard is locked, then release it before disk I/O or decoding.
     let formats = unsafe {
         let png = RegisterClipboardFormatW(windows_sys::w!("PNG"));
-        let formats = [png, CF_DIBV5.into(), CF_DIB.into(), CF_HDROP.into()];
+        let mime_png = RegisterClipboardFormatW(windows_sys::w!("image/png"));
+        let jfif = RegisterClipboardFormatW(windows_sys::w!("JFIF"));
+        let formats = [
+            png,
+            mime_png,
+            jfif,
+            CF_DIBV5.into(),
+            CF_DIB.into(),
+            CF_HDROP.into(),
+        ];
         let data = formats
             .into_iter()
             .enumerate()
@@ -472,8 +504,8 @@ pub(super) fn paste_image() -> Result<Option<(String, super::super::media::Decod
                 }
                 let size = GlobalSize(memory);
                 let limit = match index {
-                    0 => super::super::media::MAX_INPUT_BYTES,
-                    3 => 64 * 1024,
+                    0..=2 => super::super::media::MAX_INPUT_BYTES,
+                    5 => 64 * 1024,
                     _ => super::super::media::MAX_INPUT_BYTES * 4,
                 };
                 ensure!(
@@ -506,8 +538,8 @@ pub(super) fn paste_image() -> Result<Option<(String, super::super::media::Decod
             return Ok(None);
         };
         let decoded = match index {
-            0 => super::super::media::decode_detailed(&bytes)?,
-            3 => return read_hdrop_first_image(&bytes),
+            0..=2 => super::super::media::decode_detailed(&bytes)?,
+            5 => return read_hdrop_first_image(&bytes),
             _ => super::super::media::decode_dib(&bytes).context(tr!(
                 "Повреждённое изображение DIB или превышен лимит размера. Попробуй PNG до 8 МиБ.",
                 "Invalid or oversized DIB image. Try a PNG up to 8 MiB."

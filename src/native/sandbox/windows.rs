@@ -18,13 +18,33 @@ use std::{
 use windows_sys::Win32::{
     Foundation::{HANDLE, HANDLE_FLAG_INHERIT, LocalFree, SetHandleInformation},
     Security::{
-        Authorization::ConvertSidToStringSidW,
+        Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW},
         FreeSid,
         Isolation::{CreateAppContainerProfile, DeleteAppContainerProfile},
-        PSID, SECURITY_CAPABILITIES,
+        PSID, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
     },
-    System::{JobObjects::*, Threading::*},
+    System::{JobObjects::*, SystemServices::SE_GROUP_ENABLED, Threading::*},
 };
+
+struct OwnedLocalSid(PSID);
+
+impl OwnedLocalSid {
+    fn from_str(sddl: &str) -> Result<Self> {
+        let wide_sid = wide(OsStr::new(sddl));
+        let mut sid = null_mut();
+        win(unsafe { ConvertStringSidToSidW(wide_sid.as_ptr(), &mut sid) })?;
+        ensure!(!sid.is_null(), "Failed to parse Windows capability SID");
+        Ok(Self(sid))
+    }
+}
+
+impl Drop for OwnedLocalSid {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { LocalFree(self.0.cast()) };
+        }
+    }
+}
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
@@ -296,8 +316,15 @@ fn env_block(
     isolated_extension: bool,
     drive: Option<&OsStr>,
     runtime_dirs: &[PathBuf],
+    exe_dir: Option<&Path>,
 ) -> Vec<u16> {
+    let appdata = scratch.join("appdata");
+    let npm_cache = scratch.join("npm-cache");
+    let _ = std::fs::create_dir_all(&appdata);
+    let _ = std::fs::create_dir_all(&npm_cache);
     let mut vars = vec![
+        ("APPDATA", appdata.into_os_string()),
+        ("NPM_CONFIG_CACHE", npm_cache.into_os_string()),
         ("POWERSHELL_TELEMETRY_OPTOUT", OsString::from("1")),
         ("PYTHONIOENCODING", OsString::from("utf-8")),
         ("SystemRoot", system_root().into_os_string()),
@@ -308,7 +335,21 @@ fn env_block(
     ];
     if isolated_extension {
         vars.push(("LOCALAPPDATA", work.as_os_str().to_owned()));
-        vars.push(("PATH", system_root().join("System32").into_os_string()));
+        let mut ext_paths = vec![
+            system_root().join("System32"),
+            system_root().join("System32/WindowsPowerShell/v1.0"),
+        ];
+        if let Some(dir) = exe_dir
+            && dir.is_dir()
+            && !ext_paths.iter().any(|p| p == dir)
+        {
+            ext_paths.push(dir.to_path_buf());
+        }
+        vars.push((
+            "PATH",
+            std::env::join_paths(ext_paths)
+                .unwrap_or_else(|_| system_root().join("System32").into_os_string()),
+        ));
     } else {
         vars.push((
             "LOCALAPPDATA",
@@ -586,6 +627,7 @@ fn probe_executable(
         None,
         None,
         extension,
+        false,
         shared_profile,
     )?;
     ensure!(
@@ -613,6 +655,7 @@ pub(super) fn execute(
         None,
         None,
         false,
+        false,
         shared_profile,
     )
 }
@@ -635,10 +678,12 @@ pub(super) fn execute_input(
         payload,
         None,
         payload.is_some(),
+        false,
         shared_profile,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_streamed(
     temp: &Path,
     relative: &Path,
@@ -646,6 +691,7 @@ pub(super) fn execute_streamed(
     timeout: u64,
     cancel: &AtomicBool,
     sink: tasks::StreamSink,
+    allow_network: bool,
     shared_profile: Option<&Profile>,
 ) -> Result<tasks::Output> {
     execute_inner(
@@ -657,6 +703,7 @@ pub(super) fn execute_streamed(
         None,
         Some(sink),
         false,
+        allow_network,
         shared_profile,
     )
 }
@@ -671,6 +718,7 @@ fn execute_inner(
     payload: Option<&[u8]>,
     sink: Option<tasks::StreamSink>,
     isolated_extension: bool,
+    allow_network: bool,
     shared_profile: Option<&Profile>,
 ) -> Result<tasks::Output> {
     tasks::suppress_loader_dialogs();
@@ -722,7 +770,14 @@ fn execute_inner(
             Instant::now() + Duration::from_secs(60),
         )?;
     }
-    let mut env = env_block(&work, &scratch, isolated_extension, drive, &runtime_dirs);
+    let mut env = env_block(
+        &work,
+        &scratch,
+        isolated_extension,
+        drive,
+        &runtime_dirs,
+        exe.parent(),
+    );
     let (mut live, out, err) = match sink {
         Some(sink) => {
             let (mut streams, out_write, err_write) = tasks::LiveStreams::create(sink)?;
@@ -746,9 +801,27 @@ fn execute_inner(
     for handle in handles {
         win(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
     }
+    // Well-known capability SID S-1-15-3-1 (`internetClient`) enables outbound network access
+    // inside AppContainer when the user explicitly opts in via `/setting -> Sandbox internet`,
+    // while keeping filesystem & integrity isolation fully intact.
+    let _internet_sid = if allow_network && !isolated_extension {
+        Some(OwnedLocalSid::from_str("S-1-15-3-1")?)
+    } else {
+        None
+    };
+    let mut capabilities = _internet_sid.as_ref().map(|sid| {
+        [SID_AND_ATTRIBUTES {
+            Sid: sid.0,
+            Attributes: SE_GROUP_ENABLED as u32,
+        }]
+    });
     let security = SECURITY_CAPABILITIES {
         AppContainerSid: profile.sid,
-        ..Default::default()
+        Capabilities: capabilities
+            .as_mut()
+            .map_or(null_mut(), |caps| caps.as_mut_ptr()),
+        CapabilityCount: u32::from(capabilities.is_some()),
+        Reserved: 0,
     };
     // Keep ALL_APPLICATION_PACKAGES enabled for shell/task runs so Windows PowerShell 5.1
     // can read HKLM\SOFTWARE\Microsoft\PowerShell while staying confined by the 0-capability

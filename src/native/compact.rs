@@ -31,7 +31,7 @@ pub(super) const HISTORY_BYTES: usize = 512 * 1024;
 const SUMMARY_HEADER: &str = "Summary of the earlier part of this conversation. KarryCode replaced the older messages with this summary to free context. Continue the work from here.";
 
 #[derive(Debug)]
-pub(super) struct HistoryTooLarge;
+pub(super) struct HistoryTooLarge(pub(super) u32);
 
 impl std::fmt::Display for HistoryTooLarge {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -78,6 +78,23 @@ pub(super) fn needed(provider: &Provider, request: &Result<RequestPlan>) -> bool
                 || error.is::<HistoryTooLarge>()
         }
     }
+}
+
+/// Same as `needed`, also taking the last provider-measured context size into account
+/// (important for non-ASCII languages like Cyrillic where `bytes / 4` underestimates tokens).
+pub(super) fn needed_with_measured(
+    provider: &Provider,
+    request: &Result<RequestPlan>,
+    measured_tokens: Option<u32>,
+) -> bool {
+    if needed(provider, request) {
+        return true;
+    }
+    if let (Ok(plan), Some(measured)) = (request, measured_tokens) {
+        let effective = plan.input_tokens.max(measured);
+        return over_threshold(effective, provider.input_limit());
+    }
+    false
 }
 
 fn tool_result(message: &Message) -> bool {
@@ -414,7 +431,14 @@ pub(super) fn apply(
     cut: usize,
     summary: Message,
 ) {
-    let tail = history.split_off(cut);
+    let mut tail = history.split_off(cut);
+    // Clear pre-compaction `last_request` measurements on kept tail messages so
+    // `sync_request` never resurrects pre-compaction context size on the next loop.
+    for msg in &mut tail {
+        if let Some(receipt) = &mut msg.receipt {
+            receipt.last_request = None;
+        }
+    }
     *history = vec![summary];
     history.extend(tail);
     *wire = std::mem::take(wire)
@@ -531,9 +555,10 @@ pub(super) fn run(
         plan.cut,
         summary_message(&summary, plan.latest_request.as_deref()),
     );
+    screen.prune_user_pastes(0);
     let after = estimate(history, wire);
     screen.set_input_estimate(after);
-    screen.set_actual_context_tokens(None);
+    screen.reset_last_request();
     let after_tokens = after.unwrap_or_else(|| {
         history
             .iter()
@@ -942,7 +967,7 @@ mod tests {
         assert!(!needed(&provider, &small));
         let near = prepare_request(
             &provider,
-            &[message("user", &"x".repeat(64_000))],
+            &[message("user", &"x".repeat(60_000))],
             false,
             "",
             &WireCalls::new(),
@@ -953,7 +978,7 @@ mod tests {
         provider.input = Some(10_000);
         let over = prepare_request(
             &provider,
-            &[message("user", &"x".repeat(64_000))],
+            &[message("user", &"x".repeat(60_000))],
             false,
             "",
             &WireCalls::new(),
@@ -1188,5 +1213,62 @@ mod tests {
         );
         assert_eq!(events.last(), Some(&CompactEvent::Applying));
         Ok(())
+    }
+
+    #[test]
+    fn apply_clears_tail_last_request_and_history_too_large_keeps_estimate() {
+        let mut history = vec![
+            Message {
+                role: "user".into(),
+                content: "old question".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: "kept reply".into(),
+                receipt: Some(ui::Receipt {
+                    input: 80_000,
+                    output: 500,
+                    rounds: 1,
+                    last_request: Some(crate::native::context::Measurement {
+                        input: 80_000,
+                        output: 500,
+                        scope: Some(777),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ];
+        let mut wire = WireCalls::new();
+        apply(
+            &mut history,
+            &mut wire,
+            1,
+            summary_message("compact summary", None),
+        );
+        assert_eq!(history.len(), 2);
+        let receipt = history[1].receipt.as_ref().expect("receipt preserved");
+        assert_eq!(receipt.input, 80_000);
+        assert!(
+            receipt.last_request.is_none(),
+            "stale pre-compaction last_request must be cleared"
+        );
+
+        let err: Result<RequestPlan> = Err(HistoryTooLarge(135_000).into());
+        assert_eq!(crate::native::input_estimate(&err), Some(135_000));
+
+        // Real measured input triggers auto-compact even when naive bytes/4 estimate is low (e.g. Cyrillic).
+        let p = provider("cyr", "k", 10_000);
+        let small_plan: Result<RequestPlan> = Ok(RequestPlan {
+            session_id: None,
+            suffix: "chat/completions",
+            body: json!({}),
+            input_tokens: 4_500,
+        });
+        assert!(!needed(&p, &small_plan));
+        assert!(needed_with_measured(&p, &small_plan, Some(8_600)));
+        assert!(!needed_with_measured(&p, &small_plan, Some(5_000)));
     }
 }

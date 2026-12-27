@@ -122,7 +122,7 @@ impl Workspace {
         });
         #[cfg(unix)]
         {
-            let mut shell = linux_command(self.temp.path(), relative)?;
+            let mut shell = linux_command(self.temp.path(), relative, false)?;
             shell.arg(command.get_program()).args(command.get_args());
             tasks::execute_cancellable(shell, self.temp.path(), timeout, cancel)
         }
@@ -135,6 +135,7 @@ impl Workspace {
         timeout: u64,
         cancel: &AtomicBool,
         sink: tasks::StreamSink,
+        allow_network: bool,
     ) -> Result<tasks::Output> {
         #[cfg(windows)]
         return self.with_profile(cancel, |profile| {
@@ -145,12 +146,13 @@ impl Workspace {
                 timeout,
                 cancel,
                 sink,
+                allow_network,
                 Some(profile),
             )
         });
         #[cfg(unix)]
         {
-            let mut shell = linux_command(self.temp.path(), relative)?;
+            let mut shell = linux_command(self.temp.path(), relative, allow_network)?;
             shell.arg(command.get_program()).args(command.get_args());
             tasks::execute_streamed(shell, self.temp.path(), timeout, cancel, sink)
         }
@@ -232,7 +234,7 @@ impl Workspace {
         }
         #[cfg(unix)]
         {
-            let mut shell = linux_command(self.temp.path(), Path::new(""))?;
+            let mut shell = linux_command(self.temp.path(), Path::new(""), false)?;
             shell.arg(command.get_program()).args(command.get_args());
             tasks::execute_payload(shell, self.temp.path(), timeout, cancel, payload)
         }
@@ -474,7 +476,7 @@ fn snapshot(
 }
 
 #[cfg(unix)]
-fn linux_command(temp: &Path, relative: &Path) -> Result<Command> {
+fn linux_command(temp: &Path, relative: &Path, allow_network: bool) -> Result<Command> {
     let executable = ["/usr/bin/bwrap", "/bin/bwrap"]
         .into_iter()
         .find(|path| Path::new(path).is_file())
@@ -491,6 +493,19 @@ fn linux_command(temp: &Path, relative: &Path) -> Result<Command> {
         "--die-with-parent",
         "--clearenv",
     ]);
+    if allow_network {
+        command.arg("--share-net");
+        for path in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/ssl",
+            "/etc/ca-certificates",
+        ] {
+            if Path::new(path).exists() {
+                command.args(["--ro-bind", path, path]);
+            }
+        }
+    }
     for path in ["/usr", "/bin", "/lib", "/lib64", "/sbin"] {
         if Path::new(path).exists() {
             command.args(["--ro-bind", path, path]);

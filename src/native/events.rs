@@ -103,6 +103,14 @@ impl KeyGen {
         self.turn
     }
 
+    pub(in crate::native) fn op(&self) -> OpKey {
+        OpKey {
+            session: self.session,
+            turn: self.turn,
+            op: self.op,
+        }
+    }
+
     pub(in crate::native) fn next_turn(&mut self) -> u64 {
         self.turn = self.turn.saturating_add(1);
         self.op = 0;

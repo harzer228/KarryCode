@@ -30,7 +30,7 @@ pub(in crate::native) fn provider_byte_limit(protocol: Protocol) -> usize {
     }
 }
 
-/// Validates and decodes user-supplied PNG or JPEG bytes before any allocation over pixel limits.
+/// Validates and decodes user-supplied PNG, JPEG, or uncompressed BMP bytes before any allocation over pixel limits.
 pub(in crate::native) fn decode_detailed(bytes: &[u8]) -> Result<DecodedImage> {
     ensure!(
         !bytes.is_empty(),
@@ -43,16 +43,25 @@ pub(in crate::native) fn decode_detailed(bytes: &[u8]) -> Result<DecodedImage> {
             "Image exceeds the 8 MiB limit."
         )
     );
+    // Support standard uncompressed BMP files (`BM` 14-byte BITMAPFILEHEADER + DIB) without extra crates.
+    if bytes.len() >= 54 && &bytes[0..2] == b"BM" {
+        let bf_off_bits = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
+        let explicit_offset = bf_off_bits.checked_sub(14);
+        return decode_dib_inner(&bytes[14..], explicit_offset).context(tr!(
+            "Не удалось декодировать BMP. Попробуй сохранить как PNG или JPEG.",
+            "Could not decode BMP image. Try PNG or JPEG."
+        ));
+    }
     let format = image::guess_format(bytes).context(tr!(
-        "Поддерживаются только изображения PNG и JPEG.",
-        "Only PNG and JPEG images are supported."
+        "Поддерживаются изображения PNG, JPEG и BMP.",
+        "PNG, JPEG, and BMP images are supported."
     ))?;
     let mime = match format {
         ImageFormat::Png => "image/png",
         ImageFormat::Jpeg => "image/jpeg",
         _ => bail!(tr!(
-            "Поддерживаются только изображения PNG и JPEG.",
-            "Only PNG and JPEG images are supported."
+            "Поддерживаются изображения PNG, JPEG и BMP (WebP/GIF пока не декодируются).",
+            "PNG, JPEG, and BMP images are supported (WebP/GIF are not decoded yet)."
         )),
     };
 
@@ -104,10 +113,14 @@ pub(in crate::native) fn decode(bytes: &[u8]) -> Result<Visual> {
     Ok(decode_detailed(bytes)?.visual)
 }
 
-/// Decodes a Windows clipboard `CF_DIB` payload into a validated PNG `DecodedImage`,
+/// Decodes a Windows clipboard `CF_DIB` / `CF_DIBV5` payload into a validated PNG `DecodedImage`,
 /// checking pixel count and buffer bounds prior to allocation.
-#[cfg(windows)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(in crate::native) fn decode_dib(bytes: &[u8]) -> Result<DecodedImage> {
+    decode_dib_inner(bytes, None)
+}
+
+fn decode_dib_inner(bytes: &[u8], explicit_offset: Option<usize>) -> Result<DecodedImage> {
     ensure!(
         bytes.len() >= 40 && bytes.len() <= MAX_INPUT_BYTES * 4,
         tr!(
@@ -142,11 +155,13 @@ pub(in crate::native) fn decode_dib(bytes: &[u8]) -> Result<DecodedImage> {
     );
     let clr_used = u32::from_le_bytes(bytes[32..36].try_into().unwrap()) as usize;
     ensure!(
-        matches!(bit_count, 24 | 32) && matches!(compression, 0 | 3),
+        matches!(bit_count, 24 | 32) && matches!(compression, 0 | 3 | 6),
         "Unsupported DIB pixel format"
     );
     let extra_masks = if header_size == 40 && compression == 3 {
         12
+    } else if header_size == 40 && compression == 6 {
+        16
     } else {
         0
     };
@@ -155,7 +170,10 @@ pub(in crate::native) fn decode_dib(bytes: &[u8]) -> Result<DecodedImage> {
     } else {
         0
     };
-    let pixel_offset = header_size + extra_masks + palette_bytes;
+    let computed_offset = header_size + extra_masks + palette_bytes;
+    let pixel_offset = explicit_offset
+        .filter(|&off| off >= computed_offset && off <= bytes.len())
+        .unwrap_or(computed_offset);
     let bpp = usize::from(bit_count / 8);
     let row_stride = (usize::try_from(width)? * bpp).div_ceil(4) * 4;
     let needed = row_stride
@@ -164,12 +182,12 @@ pub(in crate::native) fn decode_dib(bytes: &[u8]) -> Result<DecodedImage> {
         .context("DIB size overflow")?;
     ensure!(needed <= bytes.len(), "Truncated DIB pixel data");
 
-    // Parse optional BI_BITFIELDS RGBA masks (present in BITMAPINFOHEADER+12 or BITMAPV4/V5 headers).
-    let masks = if bpp == 4 && compression == 3 && bytes.len() >= 52 {
+    // Parse optional BI_BITFIELDS / BI_ALPHABITFIELDS RGBA masks (present in BITMAPINFOHEADER+12/16 or BITMAPV4/V5 headers).
+    let masks = if bpp == 4 && matches!(compression, 3 | 6) && bytes.len() >= 52 {
         let r_mask = u32::from_le_bytes(bytes[40..44].try_into().unwrap());
         let g_mask = u32::from_le_bytes(bytes[44..48].try_into().unwrap());
         let b_mask = u32::from_le_bytes(bytes[48..52].try_into().unwrap());
-        let a_mask = if header_size >= 56 && bytes.len() >= 56 {
+        let a_mask = if (header_size >= 56 || compression == 6) && bytes.len() >= 56 {
             u32::from_le_bytes(bytes[52..56].try_into().unwrap())
         } else {
             0
@@ -311,6 +329,29 @@ mod tests {
         let mut corrupt = png.clone();
         corrupt.truncate(12);
         assert!(decode(&corrupt).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn decode_detailed_accepts_uncompressed_bmp_file() -> Result<()> {
+        let mut bmp = Vec::new();
+        // 14-byte BITMAPFILEHEADER ("BM", file size = 58, reserved = 0, bfOffBits = 54)
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&58u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        // 40-byte BITMAPINFOHEADER (1x1, 1 plane, 24 bpp, BI_RGB)
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0u8; 24]);
+        // 1x1 BGR pixel + 1 byte padding (4-byte row stride)
+        bmp.extend_from_slice(&[0x10, 0x20, 0x30, 0x00]);
+        let decoded = decode_detailed(&bmp)?;
+        assert_eq!(decoded.visual.mime, "image/png");
+        assert_eq!((decoded.width, decoded.height), (1, 1));
         Ok(())
     }
 }

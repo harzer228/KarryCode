@@ -551,12 +551,17 @@ pub(in crate::native) fn draw_rail(
     }
 
     if !data.changes.is_empty() && cursor_y + 1 < footer_top {
-        let changes_hov = hovered_id.is_some_and(|id| (4050..=4069).contains(&id));
+        let header_hov = hovered_id == Some(4050);
         let mut head = Line::of(
             tr!("Изменения", "Changes"),
-            if changes_hov { hover_brand } else { fg.bold() },
+            if header_hov { hover_brand } else { fg.bold() },
         );
-        if changes_hov {
+        let count_s = format!("{}", data.changes.len());
+        let head_bg = if header_hov { hover_bg } else { surf };
+        if inner_w > head.width() + count_s.width() + 1 {
+            head.pad_to(inner_w.saturating_sub(count_s.width()), head_bg);
+            head.push(count_s, if header_hov { hover_brand } else { dim });
+        } else if header_hov {
             head.pad_to(inner_w, hover_bg);
         }
         put_line(
@@ -576,6 +581,20 @@ pub(in crate::native) fn draw_rail(
             if cursor_y >= footer_top {
                 break;
             }
+            let row_id = 4060 + idx as u64;
+            let row_hov = hovered_id == Some(row_id);
+            let row_bg = if row_hov { hover_bg } else { surf };
+            let name_style = if row_hov { hover_brand } else { dim };
+            let add_style = if row_hov {
+                Style::fg(render::ADD).with_bg(render::CHIP_BG).bold()
+            } else {
+                add
+            };
+            let del_style = if row_hov {
+                Style::fg(render::DEL).with_bg(render::CHIP_BG).bold()
+            } else {
+                del
+            };
             let name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -586,13 +605,14 @@ pub(in crate::native) fn draw_rail(
                 let minus_s = format!("−{minus}");
                 let stats_w = plus_s.width() + 2 + minus_s.width() + 1;
                 let name_w = inner_w.saturating_sub(stats_w).max(6);
-                row.push(clip(&name, name_w), dim);
-                row.pad_to(inner_w.saturating_sub(stats_w - 1), surf);
-                row.push(plus_s, add);
-                row.push("  ", surf);
-                row.push(minus_s, del);
+                row.push(clip(&name, name_w), name_style);
+                row.pad_to(inner_w.saturating_sub(stats_w - 1), row_bg);
+                row.push(plus_s, add_style);
+                row.push("  ", row_bg);
+                row.push(minus_s, del_style);
             } else {
-                row.push(clip(&name, inner_w), dim);
+                row.push(clip(&name, inner_w), name_style);
+                row.pad_to(inner_w, row_bg);
             }
             put_line(
                 out,
@@ -603,8 +623,8 @@ pub(in crate::native) fn draw_rail(
             )?;
             hits.push(
                 Rect::new(rail.x, cursor_y, rail.w, 1),
-                4060 + idx as u64,
-                HitTarget::OverviewChanges,
+                row_id,
+                HitTarget::OverviewChangeFile(idx),
             );
             cursor_y += 1;
         }

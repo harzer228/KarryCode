@@ -248,6 +248,21 @@ const DEFS: &[Def] = &[
         hidden_in_picker: false,
     },
     Def {
+        key: "/fork",
+        aliases: &["/branch"],
+        category_ru: "Сессия",
+        category_en: "Session",
+        label_ru: "Ответвить диалог",
+        label_en: "Fork conversation",
+        hint_ru: "Скопировать диалог в новую вкладку",
+        hint_en: "Clone conversation into a new tab",
+        shortcut: None,
+        arg_rule: ArgRule::None,
+        plan_allowed: true,
+        recovery_allowed: false,
+        hidden_in_picker: false,
+    },
+    Def {
         key: "/compact",
         aliases: &[],
         category_ru: "Сессия",
@@ -408,7 +423,7 @@ const DEFS: &[Def] = &[
         hint_en: "Search the web",
         shortcut: None,
         arg_rule: ArgRule::Free,
-        plan_allowed: false,
+        plan_allowed: true,
         recovery_allowed: false,
         hidden_in_picker: false,
     },
@@ -753,6 +768,77 @@ fn lookup(head: &str) -> Option<&'static Def> {
         .find(|def| def.key == normalized || def.aliases.iter().any(|&alias| alias == normalized))
 }
 
+/// Returns `true` if `token` is a recognized public slash command or alias (e.g. `/plan`, `/model`).
+pub(in crate::native) fn is_recognized_command(token: &str) -> bool {
+    lookup(token).is_some()
+}
+
+/// Returns `(byte_start, byte_end)` ranges of every whitespace-delimited recognized `/command`
+/// inside `text` (used for highlighting commands in the composer and sent messages).
+pub(in crate::native) fn recognized_command_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(ch) = text[i..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            let Some(c) = text[i..].chars().next() else {
+                break;
+            };
+            if c.is_whitespace() {
+                break;
+            }
+            i += c.len_utf8();
+        }
+        let token = &text[start..i];
+        if is_recognized_command(token) {
+            ranges.push((start, i));
+        }
+    }
+    ranges
+}
+
+/// Detects an inline mode directive (`/plan` or `/code`) combined with task text
+/// at either the start (`"/plan build site"`) or the end (`"build site /plan"`) of a prompt.
+/// Standalone `/plan`, `/plan cancel`, and `/code` return `None` so standard routing handles them.
+pub(in crate::native) fn extract_inline_mode_command(text: &str) -> Option<(&'static str, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Check leading token: "/plan <task>" or "/code <task>"
+    if let Some(ws_idx) = trimmed.find(char::is_whitespace) {
+        let head = &trimmed[..ws_idx];
+        let rest = trimmed[ws_idx..].trim();
+        if let Some(def) = lookup(head)
+            && matches!(def.key, "/plan" | "/code")
+            && !rest.is_empty()
+            && !(def.key == "/plan" && rest.eq_ignore_ascii_case("cancel"))
+        {
+            return Some((def.key, rest.to_owned()));
+        }
+    }
+    // Check trailing token: "<task> /plan" or "<task> /code"
+    if let Some(ws_idx) = trimmed.rfind(char::is_whitespace) {
+        let tail = trimmed[ws_idx..].trim();
+        let before = trimmed[..ws_idx].trim_end();
+        if let Some(def) = lookup(tail)
+            && matches!(def.key, "/plan" | "/code")
+            && !before.is_empty()
+        {
+            return Some((def.key, before.to_owned()));
+        }
+    }
+    None
+}
+
 pub(in crate::native) fn parse(line: &str) -> Option<(&'static str, &str)> {
     if line.contains('\n') {
         return None;
@@ -890,9 +976,46 @@ mod tests {
             route_for_test("/reasoning high", Scope::plan()),
             Some("/reasoning")
         );
+        assert_eq!(route_for_test("/search", Scope::plan()), Some("/search"));
+        assert_eq!(
+            route_for_test("/search KarryCode", Scope::plan()),
+            Some("/search")
+        );
+        assert!(
+            find("/search", Scope::plan())
+                .iter()
+                .any(|e| e.key == "/search")
+        );
+        assert_eq!(parse("/branch"), Some(("/fork", "")));
+        assert_eq!(route_for_test("/fork", Scope::normal()), Some("/fork"));
+        assert_eq!(route_for_test("/fork", Scope::plan()), Some("/fork"));
+        assert_eq!(route_for_test("/fork", Scope::recovery()), None);
         assert_eq!(route_for_test("/mcp", Scope::plan()), None);
         assert_eq!(route_for_test("/permissions", Scope::plan()), None);
         assert_eq!(route_for_test("/help extra", Scope::normal()), None);
         assert_eq!(route_for_test("/__desktop_stop", Scope::normal()), None);
+
+        // Recognized command tokens & inline mode extraction
+        assert!(is_recognized_command("/plan"));
+        assert!(is_recognized_command("/PLAN"));
+        assert!(is_recognized_command("/session"));
+        assert!(!is_recognized_command("/unknown"));
+        assert!(!is_recognized_command("/__desktop_stop"));
+
+        assert_eq!(
+            extract_inline_mode_command("Сделай сайт /plan"),
+            Some(("/plan", "Сделай сайт".into()))
+        );
+        assert_eq!(
+            extract_inline_mode_command("/plan Сделай сайт"),
+            Some(("/plan", "Сделай сайт".into()))
+        );
+        assert_eq!(
+            extract_inline_mode_command("Реализуй /code"),
+            Some(("/code", "Реализуй".into()))
+        );
+        assert_eq!(extract_inline_mode_command("/plan"), None);
+        assert_eq!(extract_inline_mode_command("/plan cancel"), None);
+        assert_eq!(extract_inline_mode_command("/code"), None);
     }
 }

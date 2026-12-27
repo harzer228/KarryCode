@@ -34,6 +34,7 @@ const ALL_ACTIONS: &[&str] = &[
     "run",
     "run_task",
     "shell",
+    "wait",
     "mcp",
     "delegate",
 ];
@@ -83,6 +84,9 @@ pub(super) fn actions(mode: RequestMode) -> Vec<&'static str> {
         browser,
         search,
         mcp,
+        sandbox_network: _,
+        direct_shell: _,
+        greeting: _,
     } = mode;
     if worker {
         return permissions::WORKER_ACTIONS.to_vec();
@@ -91,6 +95,9 @@ pub(super) fn actions(mode: RequestMode) -> Vec<&'static str> {
         let mut actions = permissions::PLAN_ACTIONS.to_vec();
         if headless {
             actions.retain(|name| *name != "ask_user");
+        }
+        if !search {
+            actions.retain(|name| *name != "web_search");
         }
         return actions;
     }
@@ -129,6 +136,7 @@ pub(super) fn actions(mode: RequestMode) -> Vec<&'static str> {
             "run",
             "run_task",
             "shell",
+            "wait",
             "mcp",
         ]);
         if delegate_limit > 0 {
@@ -241,7 +249,7 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"path":text}), &["path"]),
         ),
         "preview" => (
-            "Start or stop local web preview for project HTML/SVG files (defaults to index.html). Pair with browser to inspect rendered pages.",
+            "Start/stop local preview serving the project root (entry defaults to index.html; supports subdirs, web MIME types, no-store cache). Pair with browser.",
             object(
                 json!({"operation":{"type":"string","enum":["start","stop"]},"entry":text}),
                 &[],
@@ -303,11 +311,12 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"name":text,"path":text}), &["name"]),
         ),
         "ask_user" => (
-            "Ask the user either one question (text + optional string options) OR a grouped questionnaire (questions array). Do not mix both formats.",
+            "Ask the user either one question (text + optional string options) OR a grouped questionnaire (questions array; set multi_select=true for checkboxes). Do not mix formats.",
             object(
                 json!({
                     "text": text,
                     "options": {"type": "array", "items": text, "maxItems": 5},
+                    "multi_select": {"type": "boolean"},
                     "questions": {
                         "type": "array",
                         "minItems": 1,
@@ -316,6 +325,7 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
                             json!({
                                 "title": text,
                                 "text": text,
+                                "multi_select": {"type": "boolean"},
                                 "options": {
                                     "type": "array",
                                     "maxItems": 8,
@@ -345,11 +355,12 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             object(json!({"url":text}), &["url"]),
         ),
         "browser" => (
-            "Control the built-in headless browser (auto-launches host Chrome/Edge; never search OS folders via shell or use computer_list for web pages). Prefer snapshot node IDs for actions, else CSS selectors. Use screenshot with snapshot to verify layout.",
+            "Headless host Chrome/Edge (never use shell or computer_list for web pages). Supports resize, eval (JS DOM/overflow check), snapshot, console, screenshot.",
             object(
                 json!({
-                    "operation":{"type":"string","enum":["navigate","snapshot","console","tabs","new_tab","select_tab","close_tab","click","type","fill","scroll","screenshot"]},
-                    "url":text,"node":integer,"selector":text,"text":text,"tab":text,"delta":integer
+                    "operation":{"type":"string","enum":["navigate","snapshot","console","tabs","new_tab","select_tab","close_tab","click","type","fill","scroll","resize","eval","screenshot"]},
+                    "url":text,"node":integer,"selector":text,"text":text,"tab":text,"delta":integer,
+                    "width":integer,"height":integer,"mobile":{"type":"boolean"},"expression":text
                 }),
                 &["operation"],
             ),
@@ -412,21 +423,33 @@ fn definition(name: &str, mode: RequestMode) -> (String, Value) {
             ),
         ),
         "run_task" => (
-            "Run a standard project task; omit task to list them.",
+            "Run a standard project task; omit task to list them. Set direct=true with reason when host network or real node_modules/dist are required.",
             object(
-                json!({"task":{"type":"string","enum":TASKS},"path":text}),
+                json!({"task":{"type":"string","enum":TASKS},"path":text,"direct":{"type":"boolean"},"reason":text}),
                 &[],
             ),
         ),
         "shell" => (
-            "Run a command in a fresh shell. path is relative to project root. cwd and environment reset on each call. By default isolated: use relative paths for native programs. Only successful staged edits can transfer.",
+            "Run a command in a fresh shell (path relative to project root). Isolated by default; set direct=true with reason for host network, npm/git, or Playwright.",
             object(
                 json!({
                     "command":text,
                     "path":string("Working folder"),
-                    "timeout":{"type":"integer","description":"Seconds, max 300"}
+                    "timeout":{"type":"integer","description":"Seconds, max 300"},
+                    "direct":{"type":"boolean"},
+                    "reason":text
                 }),
                 &["command"],
+            ),
+        ),
+        "wait" => (
+            "Pause for 1..=300 seconds to wait for a build, server startup, or external process. The user can interrupt early.",
+            object(
+                json!({
+                    "seconds":{"type":"integer","minimum":1,"maximum":300,"description":"Seconds to wait (1..=300)"},
+                    "reason":string("Short reason shown in the live countdown")
+                }),
+                &["seconds"],
             ),
         ),
         "mcp" => (
@@ -1113,10 +1136,28 @@ mod tests {
         assert!(opt_props.get("label").is_some());
         assert!(opt_props.get("description").is_some());
         assert!(opt_props.get("recommended").is_some());
+        assert!(q_props.get("multi_select").is_some());
 
         // Legacy fields preserved
         assert!(schema["properties"].get("text").is_some());
         assert!(schema["properties"].get("options").is_some());
+        assert!(schema["properties"].get("multi_select").is_some());
+
+        // Plan mode allows read-only web_fetch always, and web_search when search is enabled
+        let plan_with_search = names(RequestMode {
+            planning: true,
+            search: true,
+            ..Default::default()
+        });
+        assert!(plan_with_search.contains(&"web_search"));
+        assert!(plan_with_search.contains(&"web_fetch"));
+        let plan_without_search = names(RequestMode {
+            planning: true,
+            search: false,
+            ..Default::default()
+        });
+        assert!(!plan_without_search.contains(&"web_search"));
+        assert!(plan_without_search.contains(&"web_fetch"));
 
         // Never offered in -p headless mode (normal or planning)
         assert!(
@@ -1208,5 +1249,41 @@ mod tests {
             decode_checked("read", r#"{"path":"a"}{"path":"b"}"#),
             Err(DecodeError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn wait_tool_is_offered_in_code_and_headless_only_with_bounded_schema() {
+        let code = actions(RequestMode::default());
+        assert!(code.contains(&"wait"));
+        let headless = actions(RequestMode {
+            headless: true,
+            ..Default::default()
+        });
+        assert!(headless.contains(&"wait"));
+        for restricted in [
+            RequestMode {
+                planning: true,
+                ..Default::default()
+            },
+            RequestMode {
+                diagnose: true,
+                ..Default::default()
+            },
+            RequestMode {
+                worker: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(!actions(restricted).contains(&"wait"));
+        }
+        let (desc, schema) = definition("wait", RequestMode::default());
+        assert!(desc.len() <= 260, "{desc}");
+        assert_eq!(schema["required"], json!(["seconds"]));
+        assert_eq!(schema["properties"]["seconds"]["minimum"], 1);
+        assert_eq!(schema["properties"]["seconds"]["maximum"], 300);
+        let decoded = decode("wait", r#"{"seconds":15,"reason":"build finish"}"#).unwrap();
+        assert_eq!(decoded["action"], "wait");
+        assert_eq!(decoded["seconds"], 15);
+        assert_eq!(decoded["reason"], "build finish");
     }
 }

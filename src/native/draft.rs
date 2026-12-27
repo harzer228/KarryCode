@@ -140,6 +140,10 @@ impl Draft {
         self.parts.is_empty()
     }
 
+    pub(in crate::native) fn at_start(&self) -> bool {
+        self.caret == 0
+    }
+
     pub(in crate::native) fn chips(&self) -> usize {
         self.parts.iter().filter(|part| part.is_chip()).count()
     }
@@ -315,6 +319,67 @@ impl Draft {
         self.normalize();
     }
 
+    pub(in crate::native) fn caret_stop(&self) -> usize {
+        self.caret
+    }
+
+    /// Merges a follow-up paste chunk arriving right after an earlier paste at `start_stop`
+    /// into a single `Part::Paste` chip (or combined text) so multi-chunk terminal pastes
+    /// never fragment into multiple chips with leaked text in between.
+    pub(in crate::native) fn merge_recent_paste(&mut self, start_stop: usize, text: &str) -> bool {
+        let normalized = normalize_paste(text);
+        if normalized.is_empty() {
+            return true;
+        }
+        if self.selected_all || self.caret <= start_stop {
+            return false;
+        }
+        let (end_idx, end_byte) = self.locate(self.caret);
+        if end_byte == 0
+            && end_idx > 0
+            && let Some(Part::Paste(existing)) = self.parts.get_mut(end_idx - 1)
+        {
+            existing.push_str(&normalized);
+            self.preferred_col = None;
+            self.normalize();
+            return true;
+        }
+        let (start_idx, start_byte) = self.locate(start_stop);
+        if start_idx == end_idx
+            && let Some(Part::Text(existing)) = self.parts.get(start_idx)
+            && start_byte <= end_byte
+            && end_byte <= existing.len()
+        {
+            let mut combined = String::with_capacity((end_byte - start_byte) + normalized.len());
+            combined.push_str(&existing[start_byte..end_byte]);
+            combined.push_str(&normalized);
+            if is_large_paste(&combined) {
+                let head = existing[..start_byte].to_owned();
+                let tail = existing[end_byte..].to_owned();
+                let mut replacement = Vec::with_capacity(3);
+                if !head.is_empty() {
+                    replacement.push(Part::Text(head));
+                }
+                replacement.push(Part::Paste(combined));
+                if !tail.is_empty() {
+                    replacement.push(Part::Text(tail));
+                }
+                self.parts.splice(start_idx..=start_idx, replacement);
+                self.caret = start_stop + 1;
+                self.preferred_col = None;
+                self.normalize();
+                return true;
+            }
+            let added = normalized.graphemes(true).count();
+            self.insert_text_raw(&normalized);
+            self.caret += added;
+            self.preferred_col = None;
+            self.normalize();
+            return true;
+        }
+        false
+    }
+
     pub(in crate::native) fn paste(&mut self, text: &str) {
         let normalized = normalize_paste(text);
         if normalized.is_empty() {
@@ -395,6 +460,41 @@ impl Draft {
 
     pub(in crate::native) fn part(&self, index: usize) -> Option<&Part> {
         self.parts.get(index)
+    }
+
+    pub(in crate::native) const PASTE_EXPAND_MAX_LINES: usize = 80;
+    pub(in crate::native) const PASTE_EXPAND_MAX_BYTES: usize = 8 * 1024;
+
+    /// Expands a `Part::Paste` chip directly into editable text when within the safe inline
+    /// size cap (`<= 80` lines and `<= 8 KiB`). Returns:
+    /// - `Ok(true)` if expanded,
+    /// - `Ok(false)` if `part_index` is not a paste chip,
+    /// - `Err((lines, bytes))` if the pasted text exceeds the inline expansion limit.
+    pub(in crate::native) fn expand_paste(
+        &mut self,
+        part_index: usize,
+    ) -> std::result::Result<bool, (usize, usize)> {
+        let Some(Part::Paste(text)) = self.parts.get(part_index) else {
+            return Ok(false);
+        };
+        let lines = text.lines().count().max(1);
+        let bytes = text.len();
+        if lines > Self::PASTE_EXPAND_MAX_LINES || bytes > Self::PASTE_EXPAND_MAX_BYTES {
+            return Err((lines, bytes));
+        }
+        let text = text.clone();
+        let stops_before: usize = self.parts[..part_index].iter().map(Part::stops).sum();
+        let new_stops = text.graphemes(true).count();
+        self.parts[part_index] = Part::Text(text);
+        if self.caret > stops_before {
+            self.caret = self.caret.saturating_sub(1) + new_stops;
+        } else if self.caret == stops_before {
+            self.caret = stops_before + new_stops;
+        }
+        self.preferred_col = None;
+        self.selected_all = false;
+        self.normalize();
+        Ok(true)
     }
 
     pub(in crate::native) fn remove_part(&mut self, part_index: usize) -> bool {
@@ -624,6 +724,65 @@ impl Draft {
         self.insert_part(part);
     }
 
+    /// Returns `true` when typing `/` at the current caret position starts a fresh token
+    /// (beginning of draft, immediately after a chip, or after whitespace/newline).
+    pub(in crate::native) fn can_start_inline_slash(&self) -> bool {
+        if self.caret == 0 || self.stop_is_chip(self.caret - 1) {
+            return true;
+        }
+        let prefix = self.completion_prefix();
+        prefix.is_empty() || prefix.chars().last().is_some_and(char::is_whitespace)
+    }
+
+    /// If the caret is currently inside a whitespace-delimited `/command` token (e.g.
+    /// `"Сделай сайт /pl"`), returns `(token_grapheme_len, query_after_slash)`.
+    pub(in crate::native) fn slash_context_at_caret(&self) -> Option<(usize, String)> {
+        let prefix = self.completion_prefix();
+        if prefix.is_empty() || prefix.chars().last().is_some_and(char::is_whitespace) {
+            return None;
+        }
+        let token_start = prefix.rfind(char::is_whitespace).map_or(0, |i| {
+            i + prefix[i..].chars().next().map_or(1, char::len_utf8)
+        });
+        let token = &prefix[token_start..];
+        let query = token.strip_prefix('/')?;
+        if query.contains('/') {
+            return None;
+        }
+        Some((token.graphemes(true).count(), query.to_owned()))
+    }
+
+    /// Returns the set of grapheme stop indices belonging to recognized `/command` tokens
+    /// across all `Part::Text` segments so `draw_draft` can highlight them in the theme accent.
+    pub(in crate::native) fn command_highlight_stops(&self) -> std::collections::HashSet<usize> {
+        let mut highlighted = std::collections::HashSet::new();
+        let mut stop = 0usize;
+        for part in &self.parts {
+            match part {
+                Part::Text(text) => {
+                    let ranges = super::catalog::recognized_command_ranges(text);
+                    if !ranges.is_empty() {
+                        let mut range_idx = 0usize;
+                        for (local_stop, (byte_idx, _)) in (stop..).zip(text.grapheme_indices(true))
+                        {
+                            while range_idx < ranges.len() && byte_idx >= ranges[range_idx].1 {
+                                range_idx += 1;
+                            }
+                            if range_idx < ranges.len() && byte_idx >= ranges[range_idx].0 {
+                                highlighted.insert(local_stop);
+                            }
+                        }
+                    }
+                    stop += text.graphemes(true).count();
+                }
+                other => {
+                    stop += other.stops();
+                }
+            }
+        }
+        highlighted
+    }
+
     fn build_inline_lines(&self, width: usize) -> (Vec<InlineLine>, usize, usize) {
         let width = width.max(4);
         let mut all_lines: Vec<InlineLine> = vec![InlineLine::default()];
@@ -636,13 +795,21 @@ impl Draft {
         for (part_index, part) in self.parts.iter().enumerate() {
             match part {
                 Part::Text(text) => {
-                    for grapheme in text.graphemes(true) {
-                        if stop == self.caret {
-                            caret_line = all_lines.len() - 1;
-                            caret_col = col;
-                            caret_found = true;
-                        }
-                        if grapheme == "\n" {
+                    // Collect graphemes with display widths so we can wrap whole words
+                    // before breaking mid-word (only falling back for words wider than `width`).
+                    let graphemes: Vec<(&str, usize)> = text
+                        .graphemes(true)
+                        .map(|g| (g, if g == "\n" { 0 } else { g.width().max(1) }))
+                        .collect();
+                    let mut i = 0usize;
+                    while i < graphemes.len() {
+                        let (g, w) = graphemes[i];
+                        if g == "\n" {
+                            if stop == self.caret {
+                                caret_line = all_lines.len() - 1;
+                                caret_col = col;
+                                caret_found = true;
+                            }
                             all_lines.last_mut().unwrap().end_stop = stop;
                             all_lines.push(InlineLine {
                                 start_stop: stop + 1,
@@ -651,10 +818,52 @@ impl Draft {
                             });
                             col = 0;
                             stop += 1;
+                            i += 1;
                             continue;
                         }
-                        let w = grapheme.width().max(1);
-                        if col + w > width && col > 0 {
+                        if g.chars().all(char::is_whitespace) {
+                            if col + w > width && col > 0 {
+                                all_lines.last_mut().unwrap().end_stop = stop;
+                                all_lines.push(InlineLine {
+                                    start_stop: stop,
+                                    end_stop: stop,
+                                    ..Default::default()
+                                });
+                                col = 0;
+                            }
+                            if stop == self.caret {
+                                caret_line = all_lines.len() - 1;
+                                caret_col = col;
+                                caret_found = true;
+                            }
+                            let line = all_lines.last_mut().unwrap();
+                            line.spans.push(InlineSpan {
+                                text: g.to_owned(),
+                                col,
+                                width: w,
+                                kind: InlineKind::Text { stop },
+                            });
+                            line.stops.push((col, w, stop));
+                            col += w;
+                            stop += 1;
+                            line.end_stop = stop;
+                            i += 1;
+                            continue;
+                        }
+                        // Non-whitespace word token: measure full word width.
+                        let word_start = i;
+                        let mut word_w = 0usize;
+                        while i < graphemes.len() {
+                            let (wg, ww) = graphemes[i];
+                            if wg == "\n" || wg.chars().all(char::is_whitespace) {
+                                break;
+                            }
+                            word_w += ww;
+                            i += 1;
+                        }
+                        // Move the whole word onto a fresh line if it fits on one line
+                        // but doesn't fit in the remaining columns of the current line.
+                        if col > 0 && col + word_w > width && word_w <= width {
                             all_lines.last_mut().unwrap().end_stop = stop;
                             all_lines.push(InlineLine {
                                 start_stop: stop,
@@ -662,22 +871,34 @@ impl Draft {
                                 ..Default::default()
                             });
                             col = 0;
+                        }
+                        for &(wg, ww) in &graphemes[word_start..i] {
+                            if col + ww > width && col > 0 {
+                                all_lines.last_mut().unwrap().end_stop = stop;
+                                all_lines.push(InlineLine {
+                                    start_stop: stop,
+                                    end_stop: stop,
+                                    ..Default::default()
+                                });
+                                col = 0;
+                            }
                             if stop == self.caret {
                                 caret_line = all_lines.len() - 1;
-                                caret_col = 0;
+                                caret_col = col;
+                                caret_found = true;
                             }
+                            let line = all_lines.last_mut().unwrap();
+                            line.spans.push(InlineSpan {
+                                text: wg.to_owned(),
+                                col,
+                                width: ww,
+                                kind: InlineKind::Text { stop },
+                            });
+                            line.stops.push((col, ww, stop));
+                            col += ww;
+                            stop += 1;
+                            line.end_stop = stop;
                         }
-                        let line = all_lines.last_mut().unwrap();
-                        line.spans.push(InlineSpan {
-                            text: grapheme.to_owned(),
-                            col,
-                            width: w,
-                            kind: InlineKind::Text { stop },
-                        });
-                        line.stops.push((col, w, stop));
-                        col += w;
-                        stop += 1;
-                        line.end_stop = stop;
                     }
                 }
                 other => {
@@ -1597,5 +1818,109 @@ mod tests {
         let mut single = Draft::from_text("одна строка");
         assert!(!single.move_up(40));
         assert!(!single.move_down(40));
+    }
+
+    #[test]
+    fn composer_wraps_whole_words_and_preserves_arrow_navigation() {
+        let mut d = Draft::from_text("привет шоколадка");
+        // Width 11 fits "привет " (7) but NOT "привет шоколадка" (16) -> "шоколадка" (9 <= 11)
+        // moves intact onto line 1 instead of splitting into "шоко" / "ладка".
+        let layout = d.layout_inline(11, 4);
+        assert_eq!(layout.lines.len(), 2);
+        let line0: String = layout.lines[0]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        let line1: String = layout.lines[1]
+            .spans
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(line0, "привет ");
+        assert_eq!(line1, "шоколадка");
+
+        // Up/Down navigation across the word-wrapped lines works cleanly
+        d.set_caret(9); // inside "шоколадка" (col 2 on line 1)
+        assert!(d.move_up(11));
+        assert_eq!(d.caret, 2);
+        assert!(d.move_down(11));
+        assert_eq!(d.caret, 9);
+
+        // A single token longer than width falls back to character wrapping without overflow.
+        let long = Draft::from_text("https://example.com/very/long/path");
+        let long_layout = long.layout_inline(10, 8);
+        assert!(long_layout.lines.len() >= 3);
+        assert!(
+            long_layout
+                .lines
+                .iter()
+                .all(|l| { l.spans.iter().map(|s| s.width).sum::<usize>() <= 10 })
+        );
+    }
+
+    #[test]
+    fn paste_chip_expands_inline_under_limit_and_rejects_oversized_pastes() {
+        let mut d = Draft::from_text("Вот лог: ");
+        let small = (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        d.paste(&small);
+        assert_eq!(d.chips(), 1);
+        assert_eq!(d.expand_paste(1), Ok(true));
+        assert_eq!(d.chips(), 0);
+        assert_eq!(d.plain(), format!("Вот лог: {small}"));
+
+        // Oversized paste (> 80 lines) stays a chip and reports (lines, bytes)
+        let mut big_draft = Draft::default();
+        let huge = (1..=120)
+            .map(|i| format!("row {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        big_draft.paste(&huge);
+        assert_eq!(big_draft.chips(), 1);
+        assert!(big_draft.expand_paste(0).is_err());
+        assert_eq!(big_draft.chips(), 1);
+    }
+
+    #[test]
+    fn inline_slash_context_and_command_highlight_stops() {
+        let d = Draft::from_text("Сделай сайт /pl");
+        assert_eq!(d.slash_context_at_caret(), Some((3, "pl".into())));
+
+        let d_space = Draft::from_text("Сделай сайт ");
+        assert!(d_space.can_start_inline_slash());
+        assert_eq!(d_space.slash_context_at_caret(), None);
+
+        let d_path = Draft::from_text("src/main");
+        assert!(!d_path.can_start_inline_slash());
+        assert_eq!(d_path.slash_context_at_caret(), None);
+
+        let d_cmd = Draft::from_text("Сделай сайт /plan сейчас");
+        let stops = d_cmd.command_highlight_stops();
+        // "Сделай сайт " = 12 graphemes -> "/plan" occupies stops 12..17
+        for s in 12..17 {
+            assert!(stops.contains(&s), "missing stop {s}");
+        }
+        assert!(!stops.contains(&11));
+        assert!(!stops.contains(&17));
+    }
+
+    #[test]
+    fn at_start_tracks_empty_and_cursor_position() {
+        let mut d = Draft::default();
+        assert!(d.is_empty());
+        assert!(d.at_start());
+        d.insert("ab");
+        assert!(!d.at_start());
+        d.left();
+        assert!(!d.at_start());
+        d.left();
+        assert!(d.at_start());
+        d.end();
+        assert!(!d.at_start());
+        d.home();
+        assert!(d.at_start());
     }
 }

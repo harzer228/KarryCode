@@ -237,6 +237,12 @@ impl Provider {
             .clamp(1, self.context_limit())
     }
 
+    fn explicit_output_limit(&self) -> Option<u32> {
+        self.output
+            .filter(|&value| value > 0)
+            .map(|value| value.min(self.context_limit()))
+    }
+
     fn uses_deepseek_reasoning(&self) -> bool {
         self.reasoning_api == ReasoningApi::DeepSeek
             || (self.reasoning_api == ReasoningApi::Auto
@@ -316,6 +322,119 @@ fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = (y + i64::from(m <= 2)) as i32;
     (year, m as u32, d as u32)
+}
+
+#[cfg(any(windows, not(target_os = "linux"), test))]
+fn weekday_name(days_since_epoch: i64) -> &'static str {
+    // 1970-01-01 was a Thursday (index 4 when Sunday = 0).
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    DAYS[(days_since_epoch + 4).rem_euclid(7) as usize]
+}
+
+fn format_utc_offset(offset_secs: i64) -> String {
+    let sign = if offset_secs >= 0 { '+' } else { '-' };
+    let total_mins = offset_secs.unsigned_abs() / 60;
+    format!("UTC{sign}{:02}:{:02}", total_mins / 60, total_mins % 60)
+}
+
+#[cfg(any(windows, not(target_os = "linux"), test))]
+fn format_civil_datetime_context(
+    days_since_epoch: i64,
+    hour: u32,
+    minute: u32,
+    offset_secs: i64,
+) -> String {
+    let (year, month, day) = civil_from_days(days_since_epoch);
+    let weekday = weekday_name(days_since_epoch);
+    let offset = format_utc_offset(offset_secs);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02} ({weekday}, {offset})")
+}
+
+/// Formats the local date, time, weekday and UTC offset in pure ASCII (no external time crates).
+pub(in crate::native) fn format_local_datetime_context(ts: u64) -> Option<String> {
+    if ts == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            Foundation::FILETIME, Storage::FileSystem::FileTimeToLocalFileTime,
+        };
+        const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+        let ticks = ts.checked_add(EPOCH_DIFF_SECS)?.checked_mul(10_000_000)?;
+        let utc = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut local = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let local_secs = if unsafe { FileTimeToLocalFileTime(&utc, &mut local) } != 0 {
+            let local_ticks =
+                u64::from(local.dwLowDateTime) | (u64::from(local.dwHighDateTime) << 32);
+            (local_ticks / 10_000_000) as i64 - EPOCH_DIFF_SECS as i64
+        } else {
+            ts as i64
+        };
+        let offset_secs = local_secs - ts as i64;
+        let days = local_secs.div_euclid(86_400);
+        let rem = local_secs.rem_euclid(86_400) as u32;
+        Some(format_civil_datetime_context(
+            days,
+            rem / 3600,
+            (rem % 3600) / 60,
+            offset_secs,
+        ))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let t = ts as libc::time_t;
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return None;
+        }
+        const DAYS: [&str; 7] = [
+            "Sunday",
+            "Monday",
+            "Tuesday",
+            "Wednesday",
+            "Thursday",
+            "Friday",
+            "Saturday",
+        ];
+        let weekday = DAYS.get(tm.tm_wday as usize).copied().unwrap_or("Unknown");
+        #[allow(clippy::unnecessary_cast)]
+        let offset = format_utc_offset(tm.tm_gmtoff as i64);
+        Some(format!(
+            "{:04}-{:02}-{:02} {:02}:{:02} ({weekday}, {offset})",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let secs = ts as i64;
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400) as u32;
+        Some(format_civil_datetime_context(
+            days,
+            rem / 3600,
+            (rem % 3600) / 60,
+            0,
+        ))
+    }
 }
 
 fn local_date_time(ts: u64) -> Option<(i32, u32, u32, u32, u32)> {
@@ -453,8 +572,9 @@ fn state_path(work: &Path) -> PathBuf {
 }
 fn save(work: &Path, state: &State) -> Result<()> {
     let path = state_path(work);
+    let bytes = serde_json::to_vec(state)?;
     ensure!(
-        serde_json::to_vec(state)?.len() <= 32 * 1024 * 1024,
+        bytes.len() <= 32 * 1024 * 1024,
         tr!(
             "История агента достигла 32 МиБ. Удали старые диалоги перед сохранением.",
             "Agent history reached 32 MiB. Remove old conversations before saving."
@@ -462,7 +582,7 @@ fn save(work: &Path, state: &State) -> Result<()> {
     );
     fs::create_dir_all(path.parent().unwrap())?;
     let mut draft = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
-    serde_json::to_writer(draft.as_file_mut(), state)?;
+    std::io::Write::write_all(draft.as_file_mut(), &bytes)?;
     draft.as_file().sync_all()?;
     draft.persist(path)?;
     Ok(())
@@ -526,12 +646,12 @@ pub use agent::run;
 use commands::slash_command;
 use files::{attachment_choices, attachment_prefix, read_file, safe_path};
 #[cfg(test)]
-use provider::Delta;
+use provider::{Delta, prepare_work_request};
 use provider::{
     InputLimitExceeded, InterruptedStream, OutputSpaceExceeded, Reply, RequestMode, RequestPlan,
     Visual, WireCalls, apply_reasoning, attach_image, available_output, constrain_request,
-    input_estimate, prepare_work_request, prepare_work_request_with_extensions, probe_provider,
-    provider_transport_error, request,
+    input_estimate, prepare_work_request_with_extensions, probe_provider, provider_transport_error,
+    request,
 };
 use subagents::{parse_subagent_tasks, run_subagent_group};
 
@@ -721,7 +841,6 @@ mod tests {
             "/mcp",
             "/permissions",
             "/browser",
-            "/search query",
             "/diagnose",
         ] {
             assert!(!permissions::plan_allows_command(command));
@@ -729,6 +848,8 @@ mod tests {
         for command in [
             "/code",
             "/plan cancel",
+            "/search",
+            "/search query",
             "/compact",
             "/exit",
             "Read the project",
@@ -1159,6 +1280,7 @@ mod provider_tests {
             "request_permissions",
             "run_task",
             "shell",
+            "wait",
             "mcp",
         ];
         let modes = [
@@ -1692,7 +1814,7 @@ mod provider_tests {
 
         let invalid = build_request(&provider, &[message(&"x".repeat(600_000))], false, "");
         assert!(invalid.is_err());
-        assert_eq!(input_estimate(&invalid), None);
+        assert_eq!(input_estimate(&invalid), Some(150_000));
     }
 
     #[test]
@@ -1867,6 +1989,93 @@ mod vision_tests {
             format_civil_time(2025, 12, 31, 23, 45, Some(2026)),
             "31.12.2025 23:45"
         );
+        assert_eq!(
+            format_civil_datetime_context(20_813, 20, 15, 3 * 3600),
+            "2026-12-26 20:15 (Saturday, UTC+03:00)"
+        );
+        assert_eq!(
+            format_civil_datetime_context(0, 0, 0, -5 * 3600),
+            "1970-01-01 00:00 (Thursday, UTC-05:00)"
+        );
+        assert_eq!(
+            format_civil_datetime_context(20_813, 9, 30, 5 * 3600 + 1800),
+            "2026-12-26 09:30 (Saturday, UTC+05:30)"
+        );
+        // Verify chat_only system prompt includes local time & event context without project tools.
+        let mut chat_provider = provider_tests::provider("fixture", "", 128_000);
+        chat_provider.chat_only = true;
+        let extra = "Current local time: 2026-12-26 20:15 (Saturday, UTC+03:00).\nCurrent session event: mode=chat, turn=1, branch=main, active_task=none.\n\nSkills:\nsecret-skill";
+        let sys = prompts::system(&chat_provider, RequestMode::default(), extra);
+        assert!(sys.contains("Current local time: 2026-12-26 20:15 (Saturday, UTC+03:00)."));
+        assert!(sys.contains("Current session event: mode=chat, turn=1"));
+        assert!(!sys.contains("secret-skill"));
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_session_directory_handles_portable_absolute_traversal_and_missing() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let bundle = temp.path().join("bundle");
+        let proj_a = bundle.join("Projects/AppA");
+        let outside = temp.path().join("OutsideProj");
+        fs::create_dir_all(&proj_a)?;
+        fs::create_dir_all(&outside)?;
+
+        let (rel, portable) = commands::project_location(&bundle, &proj_a);
+        assert!(portable);
+        let portable_session = Session {
+            project: rel,
+            portable,
+            ..Default::default()
+        };
+        assert_eq!(
+            commands::resolve_session_directory(&bundle, &portable_session),
+            Some(proj_a.canonicalize()?)
+        );
+        assert_eq!(
+            commands::session_project_label(&bundle, &portable_session).as_deref(),
+            Some("AppA")
+        );
+
+        let (abs, abs_portable) = commands::project_location(&bundle, &outside);
+        assert!(!abs_portable);
+        let abs_session = Session {
+            project: abs,
+            portable: abs_portable,
+            ..Default::default()
+        };
+        assert_eq!(
+            commands::resolve_session_directory(&bundle, &abs_session),
+            Some(outside.canonicalize()?)
+        );
+        assert_eq!(
+            commands::session_project_label(&bundle, &abs_session).as_deref(),
+            Some("OutsideProj")
+        );
+
+        // Traversal attempt in portable session MUST be rejected.
+        let escape = Session {
+            project: "../OutsideProj".into(),
+            portable: true,
+            ..Default::default()
+        };
+        assert!(commands::resolve_session_directory(&bundle, &escape).is_none());
+
+        // Missing or empty project returns None without panicking.
+        let missing = Session {
+            project: outside
+                .join("deleted_folder")
+                .to_string_lossy()
+                .into_owned(),
+            portable: false,
+            ..Default::default()
+        };
+        assert!(commands::resolve_session_directory(&bundle, &missing).is_none());
+        assert_eq!(
+            commands::session_project_label(&bundle, &missing).as_deref(),
+            Some("deleted_folder")
+        );
+        assert!(commands::resolve_session_directory(&bundle, &Session::default()).is_none());
         Ok(())
     }
 }

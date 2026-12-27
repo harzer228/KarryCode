@@ -96,6 +96,78 @@ impl Settings {
     pub fn enabled(&self) -> bool {
         self.searx.is_some() || self.keys().next().is_some() || self.mwmbl || self.keenable
     }
+
+    /// Returns the currently active search provider in the exact dispatch precedence of `search()`.
+    pub fn active_provider(&self) -> ActiveProvider {
+        if self.uses_keenable() {
+            ActiveProvider::Keenable {
+                has_key: self.keenable_key.is_some(),
+            }
+        } else if let Some(url) = &self.searx {
+            ActiveProvider::Searx {
+                local: url == LOCAL_SEARX,
+                url: url.clone(),
+            }
+        } else if self.brave_key.is_some() {
+            ActiveProvider::Brave
+        } else if self.exa_key.is_some() {
+            ActiveProvider::Exa
+        } else if self.tavily_key.is_some() {
+            ActiveProvider::Tavily
+        } else if self.mwmbl {
+            ActiveProvider::Mwmbl
+        } else {
+            ActiveProvider::Disabled
+        }
+    }
+
+    pub fn status_summary(&self) -> String {
+        match self.active_provider() {
+            ActiveProvider::Disabled => tr!("○ выключен", "○ disabled").to_owned(),
+            ActiveProvider::Mwmbl => tr!(
+                "● активен · Mwmbl (без ключа)",
+                "● active · Mwmbl (keyless)"
+            )
+            .to_owned(),
+            ActiveProvider::Searx { local: true, .. } => {
+                tr!("● активен · Локальный SearXNG", "● active · Local SearXNG").to_owned()
+            }
+            ActiveProvider::Searx { local: false, url } => {
+                let host = Url::parse(&url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(ToOwned::to_owned))
+                    .unwrap_or(url);
+                trf!(
+                    "● активен · SearXNG ({host})",
+                    "● active · SearXNG ({host})"
+                )
+            }
+            ActiveProvider::Brave => {
+                tr!("● активен · Brave Search", "● active · Brave Search").to_owned()
+            }
+            ActiveProvider::Exa => tr!("● активен · Exa", "● active · Exa").to_owned(),
+            ActiveProvider::Tavily => tr!("● активен · Tavily", "● active · Tavily").to_owned(),
+            ActiveProvider::Keenable { has_key: true } => {
+                tr!("● активен · Keenable (ключ)", "● active · Keenable (key)").to_owned()
+            }
+            ActiveProvider::Keenable { has_key: false } => tr!(
+                "● активен · Keenable (без ключа)",
+                "● active · Keenable (keyless)"
+            )
+            .to_owned(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveProvider {
+    Disabled,
+    Mwmbl,
+    Searx { local: bool, url: String },
+    Brave,
+    Exa,
+    Tavily,
+    Keenable { has_key: bool },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1012,5 +1084,63 @@ mod tests {
 
         let _ = server.join();
         Ok(())
+    }
+
+    #[test]
+    fn active_provider_and_status_summary_cover_every_backend() {
+        let disabled = Settings::default();
+        assert_eq!(disabled.active_provider(), ActiveProvider::Disabled);
+        assert!(disabled.status_summary().contains('○'));
+
+        let mwmbl = Settings::builtin();
+        assert_eq!(mwmbl.active_provider(), ActiveProvider::Mwmbl);
+        assert!(mwmbl.status_summary().contains("Mwmbl"));
+
+        let local = Settings::searx(LOCAL_SEARX.to_owned());
+        assert_eq!(
+            local.active_provider(),
+            ActiveProvider::Searx {
+                local: true,
+                url: LOCAL_SEARX.to_owned()
+            }
+        );
+        assert!(local.status_summary().contains("SearXNG"));
+
+        let custom = Settings::searx("https://search.example.org".to_owned());
+        assert_eq!(
+            custom.active_provider(),
+            ActiveProvider::Searx {
+                local: false,
+                url: "https://search.example.org".to_owned()
+            }
+        );
+        assert!(custom.status_summary().contains("search.example.org"));
+
+        assert_eq!(
+            Settings::brave("synth-key".into()).active_provider(),
+            ActiveProvider::Brave
+        );
+        assert_eq!(
+            Settings::exa("synth-key".into()).active_provider(),
+            ActiveProvider::Exa
+        );
+        assert_eq!(
+            Settings::tavily("synth-key".into()).active_provider(),
+            ActiveProvider::Tavily
+        );
+
+        let keen_key = Settings::keenable(Some("synth-keen".into()));
+        assert_eq!(
+            keen_key.active_provider(),
+            ActiveProvider::Keenable { has_key: true }
+        );
+        assert!(keen_key.status_summary().contains("Keenable"));
+
+        let keen_free = Settings::keenable(None);
+        assert_eq!(
+            keen_free.active_provider(),
+            ActiveProvider::Keenable { has_key: false }
+        );
+        assert!(keen_free.status_summary().contains("Keenable"));
     }
 }

@@ -227,6 +227,18 @@ impl Line {
         self.continuation.unwrap_or("\n")
     }
 
+    pub(super) fn set_copy_bounds(&mut self, start: usize, end: Option<usize>) {
+        self.copy_start = start;
+        self.copy_end = end;
+    }
+
+    pub(super) fn copy_meta_from(&mut self, other: &Self) {
+        self.original = other.original.clone();
+        self.continuation = other.continuation;
+        self.copy_start = other.copy_start;
+        self.copy_end = other.copy_end;
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -419,6 +431,34 @@ impl Flow {
         self.space = false;
     }
 
+    fn push_run(&mut self, run: &[StyledChar<'_>]) {
+        if run.is_empty() {
+            return;
+        }
+        let mut buf = String::with_capacity(run.len());
+        let mut cur_style = run[0].1;
+        let mut cur_url = run[0].2;
+        for &(ch, style, url) in run {
+            let same_url = match (cur_url, url) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
+                _ => false,
+            };
+            if style != cur_style || !same_url {
+                if !buf.is_empty() {
+                    self.current
+                        .push_part(std::mem::take(&mut buf), cur_style, cur_url);
+                }
+                cur_style = style;
+                cur_url = url;
+            }
+            buf.push(ch);
+        }
+        if !buf.is_empty() {
+            self.current.push_part(buf, cur_style, cur_url);
+        }
+    }
+
     fn word(&mut self, word: &[StyledChar<'_>]) {
         let cells: usize = word.iter().map(|(c, _, _)| c.width().unwrap_or(0)).sum();
         let gap = usize::from(self.space && !self.current.is_blank());
@@ -430,22 +470,26 @@ impl Flow {
         }
         self.space = false;
         if cells <= self.width {
-            for (character, style, url) in word {
-                self.current.push_part(character.to_string(), *style, *url);
-            }
+            self.push_run(word);
             self.used += cells;
             return;
         }
-        for (character, style, url) in word {
+        let mut run_start = 0usize;
+        for (i, &(character, _, _)) in word.iter().enumerate() {
             let cell = character.width().unwrap_or(0);
-            if self.used + cell > self.width && !self.current.is_blank() {
+            if self.used + cell > self.width && (!self.current.is_blank() || i > run_start) {
+                self.push_run(&word[run_start..i]);
+                run_start = i;
                 self.break_row("");
             }
             if cell <= self.width {
-                self.current.push_part(character.to_string(), *style, *url);
                 self.used += cell;
+            } else {
+                self.push_run(&word[run_start..i]);
+                run_start = i + 1;
             }
         }
+        self.push_run(&word[run_start..]);
     }
 
     fn finish(mut self) -> Vec<Line> {
@@ -461,17 +505,37 @@ pub fn user(text: &str, width: usize) -> Vec<Line> {
     let mut rows = Vec::new();
     let bar_style = Style::brand().with_bg(SURFACE).bold();
     let text_style = Style::fg(FG).with_bg(SURFACE);
+    let cmd_style = Style::brand().with_bg(CHIP_BG).bold();
     let fill_style = Style::plain().with_bg(SURFACE);
     for raw in text.split('\n') {
         let start = rows.len();
-        let body = Line::of(raw, text_style);
+        let ranges = crate::native::catalog::recognized_command_ranges(raw);
+        let body = if ranges.is_empty() {
+            Line::of(raw, text_style)
+        } else {
+            let mut styled = Line::new();
+            let mut pos = 0usize;
+            for (r_start, r_end) in ranges {
+                if r_start > pos {
+                    styled.push(&raw[pos..r_start], text_style);
+                }
+                styled.push(&raw[r_start..r_end], cmd_style);
+                pos = r_end;
+            }
+            if pos < raw.len() {
+                styled.push(&raw[pos..], text_style);
+            }
+            styled
+        };
         let indent = 2usize;
         if body.is_blank() || indent >= width {
             let mut line = Line::of("▎ ", bar_style);
             line.pad_to(width, fill_style);
-            line.copy_start = indent;
-            line.copy_end = Some(indent);
-            rows.push(line.truncate(width));
+            let mut line = line.truncate(width);
+            let bound = indent.min(width);
+            line.copy_start = bound;
+            line.copy_end = Some(bound);
+            rows.push(line);
         } else {
             let mut wrapped = wrap(&body, width - indent);
             if wrapped.is_empty() {
@@ -480,7 +544,14 @@ pub fn user(text: &str, width: usize) -> Vec<Line> {
             for row in wrapped {
                 let mut line = Line::of("▎ ", bar_style);
                 line.continuation = row.continuation;
-                line.extend(row);
+                for span in row.spans {
+                    let st = if span.style.bg.is_none() {
+                        span.style.with_bg(SURFACE)
+                    } else {
+                        span.style
+                    };
+                    line.push(span.text, st);
+                }
                 let copy_end = line.width().min(width);
                 line.pad_to(width, fill_style);
                 let mut line = line.truncate(width);
@@ -989,6 +1060,9 @@ fn render_table(
     push_table_row(rows, &header_lines, true, Some(header_source));
     rows.push(make_border("├", "┼", "┤"));
     for (idx, row) in body_lines.iter().enumerate() {
+        if idx > 0 {
+            rows.push(make_border("├", "┼", "┤"));
+        }
         push_table_row(rows, row, false, body_sources.get(idx).copied());
     }
     rows.push(make_border("└", "┴", "┘"));
@@ -1440,6 +1514,104 @@ pub fn logo_at(phase: Option<u64>) -> Vec<Line> {
     rows
 }
 
+/// Scaled 24×12 half-block KarryCode mark (24×24 antialiased pixels) for large/fullscreen
+/// Focus Studio start screens, with matching diagonal gleam animation.
+pub fn logo_large_at(phase: Option<u64>) -> Vec<Line> {
+    const LARGE: usize = 24;
+    let phase =
+        phase.filter(|_| super::theme::detect_color_depth() != super::theme::ColorDepth::Ansi16);
+    let (shade, accent) = super::theme::logo_colors();
+    let mut rows = Vec::with_capacity(LARGE / 2);
+    for row in 0..LARGE / 2 {
+        let mut line = Line::new();
+        let mut run = String::new();
+        let mut current: Option<(Option<Color>, Option<Color>)> = None;
+        for column in 0..LARGE {
+            let (foreground, background, glyph) =
+                mark_cell_large(column, row, shade, accent, phase);
+            if current != Some((foreground, background)) {
+                if let Some((fg, bg)) = current {
+                    line.push(run.clone(), palette(fg, bg));
+                    run.clear();
+                }
+                current = Some((foreground, background));
+            }
+            run.push(glyph);
+        }
+        if let Some((fg, bg)) = current {
+            line.push(run, palette(fg, bg));
+        }
+        rows.push(line);
+    }
+    rows
+}
+
+fn mark_cell_large(
+    column: usize,
+    row: usize,
+    shade: [f32; 3],
+    accent: [f32; 3],
+    phase: Option<u64>,
+) -> (Option<Color>, Option<Color>, char) {
+    match (
+        mark_pixel_large(column, 2 * row, shade, accent, phase),
+        mark_pixel_large(column, 2 * row + 1, shade, accent, phase),
+    ) {
+        (None, None) => (None, None, ' '),
+        (Some(top), None) => (Some(top), None, '▀'),
+        (None, Some(bottom)) => (Some(bottom), None, '▄'),
+        (Some(top), Some(bottom)) if top == bottom => (Some(top), None, '█'),
+        (Some(top), Some(bottom)) => (Some(top), Some(bottom), '▀'),
+    }
+}
+
+/// Area-averages the 16×16 `MARK_PIXELS` coverage onto a 24×24 grid (exact 2:3 ratio).
+fn mark_pixel_large(
+    column: usize,
+    row: usize,
+    shade: [f32; 3],
+    accent: [f32; 3],
+    phase: Option<u64>,
+) -> Option<Color> {
+    let mut letter_sum = 0.0f32;
+    let mut dash_sum = 0.0f32;
+    for dy in 0..2 {
+        let sy = (row * 2 + dy) / 3;
+        for dx in 0..2 {
+            let sx = (column * 2 + dx) / 3;
+            match MARK_PIXELS[sy.min(MARK - 1)][sx.min(MARK - 1)] {
+                pixel @ b'1'..=b'4' => letter_sum += f32::from(pixel - b'0') / 4.0,
+                pixel @ b'a'..=b'd' => dash_sum += f32::from(pixel - b'a' + 1) / 4.0,
+                _ => {}
+            }
+        }
+    }
+    let letter_cov = letter_sum / 4.0;
+    let dash_cov = dash_sum / 4.0;
+    let base = if dash_cov > letter_cov && dash_cov >= 0.12 {
+        mix_rgb(shade, MARK_DASH, dash_cov.clamp(0.0, 1.0))
+    } else if letter_cov >= 0.12 {
+        mix_rgb(shade, accent, letter_cov.clamp(0.0, 1.0))
+    } else {
+        return None;
+    };
+    let rgb = if let Some(phase) = phase {
+        let boost = super::motion::logo_shimmer_factor_for(column, row, 24, phase) * 0.42;
+        if boost > 0.001 {
+            mix_rgb(base, [250., 252., 255.], boost)
+        } else {
+            base
+        }
+    } else {
+        base
+    };
+    Some(Color::Rgb {
+        r: rgb[0].round().clamp(0.0, 255.0) as u8,
+        g: rgb[1].round().clamp(0.0, 255.0) as u8,
+        b: rgb[2].round().clamp(0.0, 255.0) as u8,
+    })
+}
+
 fn mark_cell(
     column: usize,
     row: usize,
@@ -1597,6 +1769,31 @@ mod tests {
     }
 
     #[test]
+    fn large_logo_renders_24x12_with_shimmer() {
+        super::super::theme::set(super::super::theme::Theme::Sage);
+        let calm = logo_large_at(None);
+        let gleamed = logo_large_at(Some(4));
+        assert_eq!(calm.len(), 12);
+        assert_eq!(gleamed.len(), 12);
+        assert!(calm.iter().all(|line| line.width() == 24));
+        assert!(gleamed.iter().all(|line| line.width() == 24));
+        assert!(calm.iter().all(|row| {
+            row.plain_text()
+                .chars()
+                .all(|c| matches!(c, ' ' | '▀' | '▄' | '█'))
+        }));
+        // Verify pixel-level shimmer math directly independent of headless ANSI16 detection.
+        let (shade, accent) = super::super::theme::logo_colors();
+        let any_brightened = (0..24).any(|r| {
+            (0..24).any(|c| {
+                mark_pixel_large(c, r, shade, accent, None)
+                    != mark_pixel_large(c, r, shade, accent, Some(4))
+            })
+        });
+        assert!(any_brightened);
+    }
+
+    #[test]
     fn control_sequences_never_reach_the_screen() {
         let line = inline("hello\x1b[2Jworld");
         assert!(!line.plain_text().contains('\x1b'));
@@ -1748,11 +1945,12 @@ mod tests {
         let rendered: Vec<String> = rows.iter().map(Line::plain_text).collect();
         assert!(rendered.first().unwrap().starts_with('┌'));
         assert!(rendered.last().unwrap().starts_with('└'));
-        assert!(
-            rendered
-                .iter()
-                .any(|l| l.starts_with('├') && l.contains('┼'))
-        );
+        // Horizontal row separators appear after the header AND between body rows.
+        let mid_dividers = rendered
+            .iter()
+            .filter(|l| l.starts_with('├') && l.contains('┼'))
+            .count();
+        assert_eq!(mid_dividers, 2, "{}", rendered.join("\n"));
         let joined = rendered.join("\n");
         assert!(joined.contains("foo|bar"));
         assert!(joined.contains("длинный"));
@@ -1764,6 +1962,18 @@ mod tests {
                 .iter()
                 .any(|s| s.style.bold && s.style.bg == Some(SURFACE))
         );
+        // Recognized slash commands in user messages get theme accent highlighting.
+        let user_rows = user("Сделай сайт /plan и /unknown", 60);
+        assert!(user_rows.iter().any(|r| {
+            r.spans
+                .iter()
+                .any(|s| s.text == "/plan" && s.style.fg == Some(BRAND) && s.style.bold)
+        }));
+        assert!(!user_rows.iter().any(|r| {
+            r.spans
+                .iter()
+                .any(|s| s.text == "/unknown" && s.style.fg == Some(BRAND))
+        }));
         // Narrow terminal falls back cleanly without panicking or exceeding width
         let narrow = assistant(md, 14);
         assert!(narrow.iter().all(|r| r.width() <= 14));
@@ -1840,5 +2050,22 @@ mod tests {
                 .iter()
                 .any(|s| s.text == "real_italic" && s.style.italic)
         );
+    }
+
+    #[test]
+    fn wrap_coalesces_runs_and_blank_user_row_clamps_copy_bounds() {
+        let mut styled = Line::new();
+        styled.push("Привет ", Style::fg(FG));
+        styled.push("длинное_слово_для_переноса", Style::brand().bold());
+        let wrapped = wrap(&styled, 12);
+        assert!(wrapped.len() >= 3);
+        let rejoined: String = wrapped.iter().map(Line::plain_text).collect();
+        assert!(rejoined.contains("Привет"));
+        assert!(rejoined.contains("переноса"));
+        // Verify narrow blank user message clamps copy bounds to width (Audit #17).
+        let narrow = user("", 1);
+        assert_eq!(narrow.len(), 1);
+        assert_eq!(narrow[0].copy_start, 1);
+        assert_eq!(narrow[0].copy_end, Some(1));
     }
 }

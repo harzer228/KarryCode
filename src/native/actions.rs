@@ -1,5 +1,5 @@
 use super::agent::{Agent, restore_appearance};
-use super::commands::run_web_search;
+use super::commands::{LiveSessionOutcome, run_web_search};
 use super::files::{list_files, search_project};
 use super::*;
 pub(super) fn validated_tool_root(
@@ -68,20 +68,21 @@ pub(super) const RETRY_HINT: &str =
 
 fn record_tool_failure(
     errors: &mut Vec<String>,
-    repeated_failure: &mut Option<(String, String)>,
+    repeated_failure: &mut Option<(String, String, u8)>,
     name: &str,
     detail: &str,
 ) -> String {
     if !errors.iter().any(|error| error == detail) {
         errors.push(detail.to_owned());
     }
-    if repeated_failure
-        .as_ref()
-        .is_some_and(|(previous, error)| previous == name && error == detail)
+    if let Some((previous, error, count)) = repeated_failure.as_mut()
+        && previous == name
+        && error == detail
     {
+        *count = count.saturating_add(1);
         format!("{detail}{RETRY_HINT}")
     } else {
-        *repeated_failure = Some((name.into(), detail.into()));
+        *repeated_failure = Some((name.into(), detail.into(), 1));
         detail.into()
     }
 }
@@ -102,6 +103,7 @@ impl std::error::Error for TurnStopped {}
 pub(super) struct RoundProgress {
     first: usize,
     next: usize,
+    call_pushed: bool,
     events: Vec<Message>,
     errors: Vec<String>,
     settings_changed: bool,
@@ -124,7 +126,7 @@ pub(super) struct ToolRound<'a> {
     pub mode: RequestMode,
     pub installed_tools: &'a [extensions::Tool],
     pub draft: &'a mut work_plan::WorkPlan,
-    pub repeated_failure: &'a mut Option<(String, String)>,
+    pub repeated_failure: &'a mut Option<(String, String, u8)>,
 }
 
 impl Agent<'_> {
@@ -149,12 +151,14 @@ impl Agent<'_> {
         let RoundProgress {
             first,
             next,
+            call_pushed,
             mut events,
             mut errors,
             mut settings_changed,
         } = progress.unwrap_or_else(|| RoundProgress {
             first: self.history.len(),
             next: 0,
+            call_pushed: false,
             events: Vec::new(),
             errors: Vec::new(),
             settings_changed: false,
@@ -194,7 +198,7 @@ impl Agent<'_> {
             actions.into_iter().enumerate().skip(next)
         {
             if let Some(arguments) = arguments
-                && !(resuming && index == next)
+                && !(resuming && index == next && call_pushed)
             {
                 self.history.push(Message {
                     role: "assistant".into(),
@@ -250,7 +254,7 @@ impl Agent<'_> {
                 let mut hidden = Vec::new();
                 let repeated = repeated_failure
                     .as_ref()
-                    .is_some_and(|(prev, err)| prev == tool_name && err == &detail);
+                    .is_some_and(|(prev, err, _)| prev == tool_name && err == &detail);
                 let text = record_tool_failure(&mut hidden, repeated_failure, tool_name, &detail);
                 if repeated {
                     let visible = trf!(
@@ -278,7 +282,7 @@ impl Agent<'_> {
             let selected_root =
                 validated_tool_root(&action, mode, permissions, directory, installed_tools)
                     .and_then(|root| {
-                        if !self.plugins.active || (resuming && index == next) {
+                        if !self.plugins.active || (resuming && index == next && call_pushed) {
                             return Ok(root);
                         }
                         let original = action.clone();
@@ -340,7 +344,7 @@ impl Agent<'_> {
                                     "The user canceled subagent launch."
                                 )
                                 .into()),
-                                ui::ReviewOutcome::Confirm => {
+                                ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways => {
                                     let provider = turn_provider.clone();
                                     let connection = provider.connection.id;
                                     let delegate_root = directory.to_path_buf();
@@ -531,10 +535,33 @@ impl Agent<'_> {
                             )? {
                                 ui::QuestionOutcome::Answer(value) => Ok(value.to_string()),
                                 ui::QuestionOutcome::Switch(cmd) => {
-                                    switch = Some((cmd, index));
+                                    switch = Some((cmd, index, true));
                                     break;
                                 }
                             },
+                        }
+                    } else if questions::Questions::is_single_multi(&action) {
+                        let options: Vec<String> = action["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .take(8)
+                            .map(|value| value.chars().take(180).collect())
+                            .collect();
+                        let group = questions::Questions::from_single_multi(
+                            field(&action, "text"),
+                            options,
+                        );
+                        match self
+                            .screen
+                            .ask_questions(&self.history, label, directory, group)?
+                        {
+                            ui::QuestionOutcome::Answer(value) => Ok(value.to_string()),
+                            ui::QuestionOutcome::Switch(cmd) => {
+                                switch = Some((cmd, index, true));
+                                break;
+                            }
                         }
                     } else {
                         let options: Vec<String> = action["options"]
@@ -622,7 +649,7 @@ impl Agent<'_> {
                         ui::ReviewOutcome::DeclineStep => {
                             Ok("User declined the web request".into())
                         }
-                        ui::ReviewOutcome::Confirm => {
+                        ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways => {
                             let url = field(&action, "url").to_owned();
                             let web_settings = self.state.web.clone();
                             match self.screen.wait_for_web(
@@ -647,6 +674,7 @@ impl Agent<'_> {
                                 | "snapshot"
                                 | "tabs"
                                 | "console"
+                                | "resize"
                                 | "screenshot"
                                 | "select_tab"
                         )
@@ -687,7 +715,7 @@ impl Agent<'_> {
                             ui::ReviewOutcome::DeclineStep => {
                                 Ok("User canceled the browser action".into())
                             }
-                            ui::ReviewOutcome::Confirm => {
+                            ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways => {
                                 let started = if self.browser.is_none() {
                                     browser::Browser::start().map(|session| {
                                         self.browser = Some(session);
@@ -725,11 +753,19 @@ impl Agent<'_> {
                     {
                         Ok(format!("Preview: {}", preview::Preview::url(server)))
                     } else if !self.diagnose {
-                        match preview::Preview::start(directory, field(&action, "entry")) {
+                        let entry = field(&action, "entry");
+                        match preview::Preview::start(directory, entry) {
                             Ok(server) => {
                                 let url = server.url().to_owned();
                                 self.preview = Some(server);
-                                Ok(format!("Preview: {url}"))
+                                let shown_entry = if entry.is_empty() {
+                                    "index.html"
+                                } else {
+                                    entry
+                                };
+                                Ok(format!(
+                                    "Preview: {url} (serving project root; entry: {shown_entry}; Cache-Control: no-store)"
+                                ))
                             }
                             Err(error) => Err(error),
                         }
@@ -898,6 +934,8 @@ impl Agent<'_> {
                 "shell" if !self.diagnose => {
                     let script = field(&action, "command");
                     let timeout = action["timeout"].as_u64().unwrap_or(120).clamp(1, 300);
+                    let direct = action["direct"].as_bool().unwrap_or(false);
+                    let direct_reason = field(&action, "reason");
                     let path = action["path"]
                         .as_str()
                         .filter(|p| !p.is_empty())
@@ -918,6 +956,8 @@ impl Agent<'_> {
                                 CommandRequest {
                                     failed: &mut command_failed,
                                     is_shell: true,
+                                    direct,
+                                    direct_reason,
                                     root: directory,
                                     cwd: &cwd,
                                     process: command,
@@ -999,7 +1039,7 @@ impl Agent<'_> {
                                 "The user declined the MCP call."
                             )
                             .to_owned()),
-                            ui::ReviewOutcome::Confirm => {
+                            ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways => {
                                 if ask && permissions == permissions::Mode::Auto {
                                     self.hub.grant(key);
                                 }
@@ -1049,6 +1089,8 @@ impl Agent<'_> {
                 }
                 "run" | "run_task" if !self.diagnose => {
                     let task = field(&action, "task");
+                    let direct = action["direct"].as_bool().unwrap_or(false);
+                    let direct_reason = field(&action, "reason");
                     let path = action["path"]
                         .as_str()
                         .filter(|p| !p.is_empty())
@@ -1073,7 +1115,10 @@ impl Agent<'_> {
                                 op_key,
                                 CommandRequest {
                                     failed:&mut command_failed,
-                                    is_shell:false,root: directory,
+                                    is_shell:false,
+                                    direct,
+                                    direct_reason,
+                                    root: directory,
                                     cwd: &cwd,
                                     process: command,
                                     display_command,
@@ -1093,6 +1138,18 @@ impl Agent<'_> {
                                 )
                             }
                         })
+                }
+                "wait" if !self.diagnose => {
+                    let raw_secs = action["seconds"]
+                        .as_u64()
+                        .or_else(|| {
+                            action["seconds"]
+                                .as_f64()
+                                .map(|f| f.round().max(0.0) as u64)
+                        })
+                        .unwrap_or(0);
+                    let reason = field(&action, "reason");
+                    self.wait_timed(label, turn_provider.connection.id, raw_secs, reason)
                 }
                 "edit" if !self.diagnose => {
                     let edit = &action["edit"];
@@ -1220,14 +1277,15 @@ impl Agent<'_> {
                 && index + 1 < total_actions
                 && let Some(cmd) = self.pending_tab_cmd.take()
             {
-                switch = Some((cmd, index + 1));
+                switch = Some((cmd, index + 1, false));
                 break;
             }
         }
-        if let Some((cmd, next)) = switch {
+        if let Some((cmd, next, call_pushed)) = switch {
             let progress = RoundProgress {
                 first,
                 next,
+                call_pushed,
                 events,
                 errors,
                 settings_changed,
@@ -1268,7 +1326,7 @@ fn request_permissions(screen: &mut ui::Screen, action: &Value) -> Result<String
         .into());
     }
     match screen.request_permission(mode, reason)? {
-        ui::ReviewOutcome::Confirm => Ok(trf!(
+        ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways => Ok(trf!(
             "Разрешения подтверждены: {} ({})",
             "Permission granted: {} ({})",
             mode.label(),
@@ -1286,6 +1344,8 @@ fn request_permissions(screen: &mut ui::Screen, action: &Value) -> Result<String
 struct CommandRequest<'a> {
     failed: &'a mut bool,
     is_shell: bool,
+    direct: bool,
+    direct_reason: &'a str,
     root: &'a Path,
     cwd: &'a Path,
     process: std::process::Command,
@@ -1387,92 +1447,280 @@ impl Agent<'_> {
             ui::StreamControl::Stop => {
                 cancel.store(true, Ordering::Relaxed);
             }
-            ui::StreamControl::Command(cmd) => {
+            ui::StreamControl::OpenModal(req) => {
                 *dirty = true;
-                if let Some(tab_cmd) = tabs::parse_control(&cmd) {
-                    match tab_cmd {
-                        tabs::TabCommand::PollBg => {}
-                        tabs::TabCommand::CloseActive => {
-                            self.close_after_turn = true;
-                            cancel.store(true, Ordering::Relaxed);
-                        }
-                        tabs::TabCommand::Close(idx) => {
-                            if let Some(id) = self.tabs.order().get(idx).copied()
-                                && id != self.session_id
-                            {
-                                if self.tabs.is_busy(id) {
-                                    self.screen.notice(tr!(
-                                        "В этой вкладке выполняется ход. Переключись на неё, чтобы остановить.",
-                                        "A turn is running in that tab. Switch to it to stop it."
-                                    ));
-                                } else {
-                                    self.tabs.close_idle(id);
-                                    self.sync_tab_bar();
-                                }
-                            }
-                        }
-                        tabs::TabCommand::New
-                        | tabs::TabCommand::Restore
-                        | tabs::TabCommand::Switch(_)
-                        | tabs::TabCommand::Step(_)
-                        | tabs::TabCommand::SelectSlot(_) => {
-                            let options = [
-                                tr!(
-                                    "Остановить инструмент и переключиться сейчас",
-                                    "Stop tool and switch now"
-                                )
-                                .to_owned(),
-                                tr!(
-                                    "Переключиться после завершения инструмента",
-                                    "Switch when the tool finishes"
-                                )
-                                .to_owned(),
-                            ];
-                            match self.screen.choose(
-                                tr!("Инструмент выполняется", "Tool is running"),
-                                &options,
-                            )? {
-                                Some(0) => {
-                                    self.pending_tab_cmd = Some(tab_cmd);
-                                    cancel.store(true, Ordering::Relaxed);
-                                }
-                                Some(1) => {
-                                    self.pending_tab_cmd = Some(tab_cmd);
-                                    self.screen.notice(tr!(
-                                        "Переключение вкладок выполнится сразу после инструмента.",
-                                        "Tab switch will run right after the tool finishes."
-                                    ));
-                                }
-                                _ => {}
-                            }
-                        }
+                let dir = self.directory.clone();
+                self.screen.attach_live_modal_stream(ui::LiveModalStream {
+                    op_key: self.keys.op(),
+                    rx: None,
+                    buffered: Vec::new(),
+                    history: self.history.clone(),
+                    output: String::new(),
+                    reasoning: String::new(),
+                    tool_label: None,
+                    model: label.to_owned(),
+                    directory: dir.clone(),
+                    finished: false,
+                    final_drawn: false,
+                    last_draw: std::time::Instant::now(),
+                });
+                let modal_res = self.screen.run_live_modal(req, &self.history, &dir);
+                let _ = self.screen.detach_live_modal_stream();
+                self.flush_default_permission()?;
+                match modal_res? {
+                    ui::LiveModalOutcome::None => {}
+                    ui::LiveModalOutcome::MessageAction { index, action } => {
+                        self.pending_message_action = Some((index, action));
+                        cancel.store(true, Ordering::Relaxed);
                     }
-                } else {
-                    let directory = self.directory.clone();
-                    let mut settings_changed = false;
-                    if self.handle_live_command(
-                        &cmd,
-                        label,
-                        connection,
-                        &directory,
-                        &mut settings_changed,
-                    )? {
-                        if settings_changed && !self.recovery {
-                            if !self.temporary {
-                                let idx = self.sync_session_index();
-                                self.state.sessions[idx].model = self.choice.clone();
-                                self.state.sessions[idx].efforts = self.efforts.clone();
-                            }
-                            save(self.profile.work.path(), &self.state)?;
-                            self.profile.save_background()?;
-                        }
-                    } else {
+                    ui::LiveModalOutcome::CloseActiveTab => {
+                        self.close_after_turn = true;
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    ui::LiveModalOutcome::Command(cmd) => {
                         self.screen.defer_command(cmd);
                     }
                 }
             }
+            ui::StreamControl::Command(cmd) => {
+                *dirty = true;
+                self.screen.attach_live_modal_stream(ui::LiveModalStream {
+                    op_key: self.keys.op(),
+                    rx: None,
+                    buffered: Vec::new(),
+                    history: self.history.clone(),
+                    output: String::new(),
+                    reasoning: String::new(),
+                    tool_label: None,
+                    model: label.to_owned(),
+                    directory: self.directory.clone(),
+                    finished: false,
+                    final_drawn: false,
+                    last_draw: std::time::Instant::now(),
+                });
+                let cmd_res: Result<()> = (|| {
+                    if let Some(tab_cmd) = tabs::parse_control(&cmd) {
+                        match tab_cmd {
+                            tabs::TabCommand::PollBg => {}
+                            tabs::TabCommand::CloseActive => {
+                                self.close_after_turn = true;
+                                cancel.store(true, Ordering::Relaxed);
+                            }
+                            tabs::TabCommand::Close(idx) => {
+                                if let Some(id) = self.tabs.order().get(idx).copied()
+                                    && id != self.session_id
+                                {
+                                    if self.tabs.is_busy(id) {
+                                        self.screen.notice(tr!(
+                                        "В этой вкладке выполняется ход. Переключись на неё, чтобы остановить.",
+                                        "A turn is running in that tab. Switch to it to stop it."
+                                    ));
+                                    } else {
+                                        self.tabs.close_idle(id);
+                                        self.sync_tab_bar();
+                                    }
+                                }
+                            }
+                            tabs::TabCommand::New
+                            | tabs::TabCommand::Restore
+                            | tabs::TabCommand::Switch(_)
+                            | tabs::TabCommand::Step(_)
+                            | tabs::TabCommand::SelectSlot(_) => {
+                                let options = [
+                                    tr!(
+                                        "Остановить инструмент и переключиться сейчас",
+                                        "Stop tool and switch now"
+                                    )
+                                    .to_owned(),
+                                    tr!(
+                                        "Переключиться после завершения инструмента",
+                                        "Switch when the tool finishes"
+                                    )
+                                    .to_owned(),
+                                ];
+                                match self.screen.choose(
+                                    tr!("Инструмент выполняется", "Tool is running"),
+                                    &options,
+                                )? {
+                                    Some(0) => {
+                                        self.pending_tab_cmd = Some(tab_cmd);
+                                        cancel.store(true, Ordering::Relaxed);
+                                    }
+                                    Some(1) => {
+                                        self.pending_tab_cmd = Some(tab_cmd);
+                                        self.screen.notice(tr!(
+                                        "Переключение вкладок выполнится сразу после инструмента.",
+                                        "Tab switch will run right after the tool finishes."
+                                    ));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    } else {
+                        let directory = self.directory.clone();
+                        let live_scope = catalog::Scope::for_screen(
+                            self.recovery,
+                            self.planning,
+                            catalog::Source::Streaming,
+                        );
+                        if matches!(catalog::route(&cmd, live_scope), Some(("/sessions", ""))) {
+                            match self.sessions_menu_live(&directory, label)? {
+                                LiveSessionOutcome::Stay => {}
+                                LiveSessionOutcome::OpenSession(idx) => {
+                                    self.pending_open_session = Some(idx);
+                                    self.screen.notice(tr!(
+                                    "Выбранная сессия откроется сразу после завершения инструмента.",
+                                    "Selected session will open right after the tool finishes."
+                                ));
+                                }
+                                LiveSessionOutcome::OpenArchive => {
+                                    self.screen.defer_command("/archive".into());
+                                }
+                                LiveSessionOutcome::DeleteActive(idx) => {
+                                    self.pending_delete_session = Some(idx);
+                                    cancel.store(true, Ordering::Relaxed);
+                                }
+                                LiveSessionOutcome::NewSession => {
+                                    self.pending_tab_cmd = Some(tabs::TabCommand::New);
+                                    self.screen.notice(tr!(
+                                    "Новая вкладка откроется сразу после завершения инструмента.",
+                                    "New tab will open right after the tool finishes."
+                                ));
+                                }
+                            }
+                            return Ok(());
+                        }
+                        let mut settings_changed = false;
+                        if self.handle_live_command(
+                            &cmd,
+                            label,
+                            connection,
+                            &directory,
+                            &mut settings_changed,
+                        )? {
+                            if settings_changed && !self.recovery {
+                                if !self.temporary {
+                                    let idx = self.sync_session_index();
+                                    self.state.sessions[idx].model = self.choice.clone();
+                                    self.state.sessions[idx].efforts = self.efforts.clone();
+                                }
+                                save(self.profile.work.path(), &self.state)?;
+                                self.profile.save_background()?;
+                            }
+                        } else {
+                            self.screen.defer_command(cmd);
+                        }
+                    }
+                    Ok(())
+                })();
+                let _ = self.screen.detach_live_modal_stream();
+                self.flush_default_permission()?;
+                cmd_res?;
+            }
         }
         Ok(())
+    }
+
+    fn wait_timed(
+        &mut self,
+        label: &str,
+        connection: u32,
+        seconds: u64,
+        reason: &str,
+    ) -> Result<String> {
+        ensure!(
+            seconds >= 1,
+            "{}",
+            tr!(
+                "Укажи длительность ожидания от 1 до 300 секунд.",
+                "Specify a wait duration from 1 to 300 seconds."
+            )
+        );
+        let total_secs = seconds.min(300);
+        let reason_short: String = reason
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(64)
+            .collect();
+        let started = std::time::Instant::now();
+        let total = std::time::Duration::from_secs(total_secs);
+        let deadline = started + total;
+        let cancel = AtomicBool::new(false);
+        self.screen.reset_stream_escape();
+
+        let format_status = |rem: u64| -> String {
+            if reason_short.is_empty() {
+                trf!(
+                    "Жду {rem}s / {total_secs}s",
+                    "Waiting {rem}s / {total_secs}s"
+                )
+            } else {
+                trf!(
+                    "Жду {rem}s / {total_secs}s — {reason_short}",
+                    "Waiting {rem}s / {total_secs}s — {reason_short}"
+                )
+            }
+        };
+
+        let mut last_rem = u64::MAX;
+        let mut dirty = true;
+        let mut interrupted_by_user = false;
+        let loop_res: Result<()> = (|| {
+            loop {
+                if cancel.load(Ordering::Relaxed) || self.screen.has_after_step_queued() {
+                    interrupted_by_user = true;
+                    break;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let rem = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .div_ceil(1000)
+                    .clamp(1, total_secs as u128) as u64;
+                let redraw = if rem != last_rem {
+                    last_rem = rem;
+                    self.screen.active_tool = Some(format_status(rem));
+                    dirty = true;
+                    true
+                } else {
+                    std::mem::take(&mut dirty)
+                };
+                self.poll_live(label, connection, &cancel, 16, redraw, &mut dirty)?;
+            }
+            Ok(())
+        })();
+
+        self.screen.active_tool = None;
+        self.screen.reset_stream_escape();
+        let dir = self.directory.clone();
+        self.screen.tool_background(&self.history, label, &dir)?;
+        loop_res?;
+
+        if interrupted_by_user {
+            if self.pending_message_action.is_some()
+                || self.pending_delete_session.is_some()
+                || self.close_after_turn
+                || self.pending_tab_cmd.is_some()
+            {
+                return Err(TurnStopped.into());
+            }
+            let elapsed = started.elapsed().as_secs();
+            return Ok(format!(
+                "Wait interrupted by user after {elapsed}s (requested {total_secs}s). Continue immediately."
+            ));
+        }
+        if reason_short.is_empty() {
+            Ok(format!("Waited {total_secs}s."))
+        } else {
+            Ok(format!("Waited {total_secs}s ({reason_short})."))
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1544,6 +1792,8 @@ impl Agent<'_> {
         let CommandRequest {
             failed,
             is_shell,
+            direct,
+            direct_reason,
             root,
             cwd,
             process,
@@ -1552,6 +1802,16 @@ impl Agent<'_> {
             timeout,
             secrets,
         } = request;
+        let sandbox_network = self.state.settings.sandbox_network;
+        let direct_mode = self.state.settings.direct_shell;
+        if direct && direct_mode == settings::DirectShellMode::Off {
+            *failed = true;
+            return Ok(tr!(
+                "Прямой запуск команд вне песочницы отключён в /setting («Прямой доступ команд → Только песочница»). Пользователь может разрешить его или включить «Интернет в песочнице» в /setting.",
+                "Direct unsandboxed shell execution is disabled in /setting (Direct shell access → Sandbox only). The user can enable Direct shell access or Sandbox internet in /setting."
+            )
+            .to_owned());
+        }
         let masked_detail = output::scrub_text(detail, secrets);
         let masked_command = output::scrub_text(
             &display_command
@@ -1565,89 +1825,151 @@ impl Agent<'_> {
         let relative = cwd.strip_prefix(root.canonicalize()?)?.to_path_buf();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut probe = events::Probe::new(op_key);
-        let (tx, rx) = mpsc::channel::<(events::OpKey, Result<sandbox::Workspace>)>();
-        let probe_root = root.to_path_buf();
-        let probe_rel = relative.clone();
-        let probe_cmd = clone_command(&process);
-        let prepare = if is_shell {
-            sandbox::Workspace::prepare_shell
+        let sandbox: Option<Result<sandbox::Workspace>> = if direct {
+            probe.accept(op_key);
+            None
         } else {
-            sandbox::Workspace::prepare_cancellable
-        };
-        let probe_cancel = Arc::clone(&cancel);
-        std::thread::spawn(move || {
-            let outcome = prepare(&probe_root, &probe_cancel).and_then(|workspace| {
-                workspace.probe_cancellable(&probe_rel, &probe_cmd, &probe_cancel)?;
-                Ok(workspace)
+            let (tx, rx) = mpsc::channel::<(events::OpKey, Result<sandbox::Workspace>)>();
+            let probe_root = root.to_path_buf();
+            let probe_rel = relative.clone();
+            let probe_cmd = clone_command(&process);
+            let prepare = if is_shell {
+                sandbox::Workspace::prepare_shell
+            } else {
+                sandbox::Workspace::prepare_cancellable
+            };
+            let probe_cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || {
+                let outcome = prepare(&probe_root, &probe_cancel).and_then(|workspace| {
+                    workspace.probe_cancellable(&probe_rel, &probe_cmd, &probe_cancel)?;
+                    Ok(workspace)
+                });
+                let _ = tx.send((op_key, outcome));
             });
-            let _ = tx.send((op_key, outcome));
-        });
-        let started = std::time::Instant::now();
-        let mut dirty = false;
-        self.screen.reset_stream_escape();
-        self.screen.active_tool = Some(tr!("Проверяю песочницу", "Checking isolation").to_owned());
-        let pending = (|| -> Result<_> {
-            let mut shown = false;
-            loop {
-                match rx.try_recv() {
-                    Ok((key, value)) if probe.accept(key) => return Ok(value),
-                    Ok(_) | Err(mpsc::TryRecvError::Disconnected) => return Err(TurnStopped.into()),
-                    Err(mpsc::TryRecvError::Empty) => {}
+            let started = std::time::Instant::now();
+            let mut dirty = false;
+            self.screen.reset_stream_escape();
+            self.screen.active_tool =
+                Some(tr!("Проверяю песочницу", "Checking isolation").to_owned());
+            let pending = (|| -> Result<_> {
+                let mut shown = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok((key, value)) if probe.accept(key) => return Ok(value),
+                        Ok(_) | Err(mpsc::TryRecvError::Disconnected) => {
+                            return Err(TurnStopped.into());
+                        }
+                        Err(mpsc::TryRecvError::Empty) => {}
+                    }
+                    let visible = probe.visible(started.elapsed().as_millis() as u64);
+                    let redraw = std::mem::take(&mut dirty) || (visible && !shown);
+                    shown |= visible;
+                    self.poll_live(model_label, connection, &cancel, 16, redraw, &mut dirty)?;
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(TurnStopped.into());
+                    }
                 }
-                let visible = probe.visible(started.elapsed().as_millis() as u64);
-                let redraw = std::mem::take(&mut dirty) || (visible && !shown);
-                shown |= visible;
-                self.poll_live(model_label, connection, &cancel, 16, redraw, &mut dirty)?;
-                if cancel.load(Ordering::Relaxed) {
-                    return Err(TurnStopped.into());
-                }
+            })();
+            self.screen.active_tool = None;
+            self.screen.reset_stream_escape();
+            if pending.is_err() {
+                probe.cancel();
+                cancel.store(true, Ordering::Relaxed);
             }
-        })();
-        self.screen.active_tool = None;
-        self.screen.reset_stream_escape();
-        if pending.is_err() {
-            probe.cancel();
-            cancel.store(true, Ordering::Relaxed);
-        }
-        let sandbox = pending?;
-        let screen = &mut self.screen;
-        let history = &self.history;
-        let writes = &self.writes;
-        screen.tool_background(history, model_label, root)?;
+            Some(pending?)
+        };
+        self.screen
+            .tool_background(&self.history, model_label, root)?;
         if cancel.load(Ordering::Relaxed) || !probe.is_accepted() {
             return Err(TurnStopped.into());
         }
-        let mode = match &sandbox {
-            Ok(ws) if ws.skipped_large() > 0 => trf!(
-                "Изолировано · временная копия (пропущено крупных файлов: {})",
-                "Isolated · temporary copy (skipped {} large file(s))",
-                ws.skipped_large()
-            ),
-            Ok(_) => tr!(
-                "Изолировано · временная копия проекта",
-                "Isolated · temporary project copy"
+        let sandbox_failed = sandbox.as_ref().is_some_and(Result::is_err);
+        let unisolated = direct || sandbox_failed;
+        let mode = if direct {
+            let reason_line = if direct_reason.trim().is_empty() {
+                String::new()
+            } else {
+                trf!("Причина: {}\n", "Reason: {}\n", direct_reason.trim())
+            };
+            trf!(
+                "{reason_line}Прямой запуск вне песочницы в папке проекта (доступ к файлам, сети, npm/git).",
+                "{reason_line}Direct execution outside the sandbox in the project folder (filesystem, network, npm/git access)."
             )
-            .to_owned(),
-            Err(error) => trf!(
-                "Изоляция недоступна. {}\nГраницы: процесс запускается напрямую с правами пользователя (доступ к файлам и сети).\nКоординатор блокирует записи только внутри этого экземпляра KarryCode.\nОднократный запуск с твоими правами.",
-                "Isolation unavailable. {}\nBoundaries: the process runs directly with your user permissions (filesystem and network access).\nWrite coordination applies only inside this KarryCode instance.\nRun once with your permissions.",
-                isolation_reason(error)
-            ),
+        } else {
+            match sandbox.as_ref().expect("sandbox prepared") {
+                Ok(ws) if ws.skipped_large() > 0 => trf!(
+                    "Изолировано · временная копия{} (пропущено крупных файлов: {})",
+                    "Isolated · temporary copy{} (skipped {} large file(s))",
+                    if sandbox_network {
+                        tr!(" · с интернетом", " · internet on")
+                    } else {
+                        ""
+                    },
+                    ws.skipped_large()
+                ),
+                Ok(_) if sandbox_network => tr!(
+                    "Изолировано · временная копия проекта · с интернетом",
+                    "Isolated · temporary project copy · internet on"
+                )
+                .to_owned(),
+                Ok(_) => tr!(
+                    "Изолировано · временная копия проекта",
+                    "Isolated · temporary project copy"
+                )
+                .to_owned(),
+                Err(error) => trf!(
+                    "Изоляция недоступна. {}\nГраницы: процесс запускается напрямую с правами пользователя (доступ к файлам и сети).\nКоординатор блокирует записи только внутри этого экземпляра KarryCode.\nОднократный запуск с твоими правами.",
+                    "Isolation unavailable. {}\nBoundaries: the process runs directly with your user permissions (filesystem and network access).\nWrite coordination applies only inside this KarryCode instance.\nRun once with your permissions.",
+                    isolation_reason(error)
+                ),
+            }
         };
-        let danger = permissions::dangerous_command(display_command);
-        let danger_note = danger.map(|reason| {
+        let dangers = permissions::dangerous_commands(display_command);
+        let missing_dangers: Vec<&permissions::DangerMatch> = dangers
+            .iter()
+            .filter(|d| {
+                !self
+                    .state
+                    .settings
+                    .always_allow_commands
+                    .contains(&d.pattern)
+            })
+            .collect();
+        let danger_active = !missing_dangers.is_empty();
+        let danger_note = danger_active.then(|| {
+            let mut reasons: Vec<&str> = Vec::new();
+            for item in &missing_dangers {
+                if !reasons.contains(&item.reason) {
+                    reasons.push(item.reason);
+                }
+            }
+            let reason = reasons.join("; ");
             trf!(
                 "⚠ Потенциально опасная команда: {reason}.\nТребуется явное подтверждение.",
                 "⚠ Potentially dangerous command: {reason}.\nExplicit confirmation is required."
             )
         });
-        let needs_approval = sandbox.is_err()
-            || screen.permission_mode() == permissions::Mode::Ask
-            || (danger.is_some() && screen.permission_mode() != permissions::Mode::Full);
+        let direct_needs_approval = direct
+            && (direct_mode != settings::DirectShellMode::Allow
+                || self.screen.permission_mode() == permissions::Mode::Ask);
+        let unisolated_needs_approval = sandbox_failed || direct_needs_approval;
+        let needs_approval = unisolated_needs_approval
+            || self.screen.permission_mode() == permissions::Mode::Ask
+            || (danger_active && self.screen.permission_mode() != permissions::Mode::Full);
+        let always_label = (danger_active
+            && !unisolated_needs_approval
+            && self.screen.permission_mode() == permissions::Mode::Auto)
+            .then(|| {
+                missing_dangers
+                    .iter()
+                    .map(|d| d.pattern.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            });
         let decision = if needs_approval {
-            let title = if sandbox.is_err() {
+            let title = if unisolated_needs_approval {
                 tr!("Запустить без изоляции?", "Run without isolation?")
-            } else if danger.is_some() {
+            } else if danger_active {
                 tr!(
                     "Потенциально опасная команда",
                     "Potentially dangerous command"
@@ -1659,7 +1981,7 @@ impl Agent<'_> {
                 Some(note) => format!("{note}\n{mode}"),
                 None => mode,
             };
-            screen.review_in_turn(
+            self.screen.review_command_in_turn(
                 title,
                 &trf!(
                     "{}\nПапка: {}\nЛимит: {} с\n\n{}",
@@ -1669,6 +1991,7 @@ impl Agent<'_> {
                     timeout,
                     masked_detail
                 ),
+                always_label.as_deref(),
             )?
         } else {
             ui::ReviewOutcome::Confirm
@@ -1676,12 +1999,37 @@ impl Agent<'_> {
         if decision == ui::ReviewOutcome::StopTurn {
             return Err(TurnStopped.into());
         }
-        let approved = decision == ui::ReviewOutcome::Confirm;
+        if decision == ui::ReviewOutcome::ConfirmAlways && !missing_dangers.is_empty() {
+            let mut added = Vec::new();
+            for item in &missing_dangers {
+                if self
+                    .state
+                    .settings
+                    .always_allow_commands
+                    .insert(item.pattern.clone())
+                {
+                    added.push(item.pattern.as_str());
+                }
+            }
+            if !added.is_empty() && !self.recovery {
+                save(self.profile.work.path(), &self.state)?;
+                self.profile.save_background()?;
+                self.screen.notice(&trf!(
+                    "Запомнил «Подтверждать всегда»: {}",
+                    "Saved always-allow rule: {}",
+                    added.join(", ")
+                ));
+            }
+        }
+        let approved = matches!(
+            decision,
+            ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways
+        );
         if !can_launch_after_probe(&probe, op_key, &cancel, approved) {
             if cancel.load(Ordering::Relaxed) {
                 return Err(TurnStopped.into());
             }
-            return Ok(if !approved && sandbox.is_err() {
+            return Ok(if !approved && unisolated {
             tr!(
                 "Запуск без изоляции отклонён. Для проверки файлов используй встроенные read, search или glob.",
                 "Running without isolation was declined. Use built-in read, search, or glob to inspect project files."
@@ -1691,7 +2039,7 @@ impl Agent<'_> {
         }
         .into());
         }
-        let container = sandbox.ok();
+        let container = sandbox.and_then(Result::ok);
         #[cfg(windows)]
         let process = {
             if is_shell && let Some(ws) = &container {
@@ -1704,11 +2052,11 @@ impl Agent<'_> {
         // exclusive write lease; isolated temporary copies enter the coordinator only when transferring
         // resulting changes back to the project.
         let _direct_lease = if container.is_none() {
-            let Some(lease) = screen.wait_for_write_lease(
-                history,
+            let Some(lease) = self.screen.wait_for_write_lease(
+                &self.history,
                 model_label,
                 root,
-                writes,
+                &self.writes,
                 writes::Scope::Global,
                 &cancel,
             )?
@@ -1734,9 +2082,14 @@ impl Agent<'_> {
             let cancel = cancel.as_ref();
             let relative = relative.as_path();
             let worker = scope.spawn(move || match sandbox {
-                Some(workspace) => {
-                    workspace.execute_streamed(relative, &process, timeout, cancel, sink)
-                }
+                Some(workspace) => workspace.execute_streamed(
+                    relative,
+                    &process,
+                    timeout,
+                    cancel,
+                    sink,
+                    sandbox_network,
+                ),
                 None => tasks::execute_streamed(process, cwd, timeout, cancel, sink),
             });
             self.wait_live(
@@ -1867,7 +2220,7 @@ pub(super) fn review_changes(
             tr!("Изменения проекта", "Project changes"),
             &format!("{reason}\n{}", current_batch.preview()),
         )? {
-            ui::ReviewOutcome::Confirm => {}
+            ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways => {}
             ui::ReviewOutcome::DeclineStep => {
                 return Ok(tr!("Изменения отменены.", "Changes canceled.").into());
             }
@@ -1926,7 +2279,7 @@ pub(super) fn review_changes(
                                 tr!("Подтвердить обновлённую правку", "Confirm refreshed edit"),
                                 &format!("{reason}\n{}", refreshed_batch.preview()),
                             )? {
-                                ui::ReviewOutcome::Confirm => {}
+                                ui::ReviewOutcome::Confirm | ui::ReviewOutcome::ConfirmAlways => {}
                                 ui::ReviewOutcome::DeclineStep => {
                                     return Ok(tr!(
                                         "Обновлённая правка отменена.",

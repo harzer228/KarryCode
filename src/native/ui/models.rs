@@ -33,6 +33,7 @@ pub(in crate::native) enum ProviderAction {
     Edit(usize),
     Delete(usize),
     Test(usize),
+    Sync(usize),
     Close,
 }
 
@@ -729,147 +730,336 @@ impl Screen {
         models: &[SavedModel],
         active: Option<usize>,
         default_model: Option<usize>,
+        collapsed_providers: &mut std::collections::BTreeSet<u32>,
     ) -> Result<ModelAction> {
-        let entries: Vec<_> = connections
+        let mut query = Editor::new();
+        let mut searching = false;
+        let (initial_rows, _, _) =
+            build_model_rows(connections, models, active, collapsed_providers, "");
+        let mut selected = initial_rows
             .iter()
-            .flat_map(|connection| {
-                models
-                    .iter()
-                    .enumerate()
-                    .filter(move |(_, model)| model.connection == connection.id)
-                    .map(move |(index, model)| (connection, index, &model.settings))
+            .position(|row| matches!(row, ModelRow::Item { model_index, .. } if Some(*model_index) == active))
+            .or_else(|| {
+                let active_conn = active.and_then(|idx| models.get(idx)).map(|m| m.connection);
+                active_conn.and_then(|cid| {
+                    initial_rows.iter().position(|row| {
+                        matches!(row, ModelRow::Header { connection_id, .. } if *connection_id == cid)
+                    })
+                })
             })
-            .collect();
-        let mut selected = entries
-            .iter()
-            .position(|(_, index, _)| Some(*index) == active)
             .unwrap_or(0);
-        let mut scroll = 0;
+        let mut scroll = 0usize;
         let mut click = PanelClick::default();
         loop {
-            let mut lines = Vec::new();
-            let mut group = None;
-            let mut focus = 0;
-            let mut row_entries: Vec<Option<usize>> = Vec::new();
-            for (row, (connection, index, settings)) in entries.iter().enumerate() {
-                if group != Some(connection.id) {
-                    lines.push(Line::of(
-                        format!(" {}", connection.display_name(connections)),
-                        Style::brand().bold(),
-                    ));
-                    row_entries.push(None);
-                    group = Some(connection.id);
-                }
-                if row == selected {
-                    focus = lines.len();
-                }
-                let mark = if Some(*index) == active { "●" } else { " " };
-                let is_default = Some(*index) == default_model;
-                let model = if settings.name == settings.model {
-                    settings.name.clone()
-                } else {
-                    format!("{} · {}", settings.name, settings.model)
-                };
-                let label = if is_default {
-                    format!("{mark} {model}  ★ {}", tr!("по умолч.", "default"))
-                } else {
-                    format!("{mark} {model}")
-                };
-                lines.push(marked(&label, row == selected));
-                row_entries.push(Some(row));
+            let inner_w = self.panel_inner_width()?;
+            let visible_cap = self.panel_visible_cap()?;
+            let raw_query = query.text();
+            let (rows, matched_count, total_count) =
+                build_model_rows(connections, models, active, collapsed_providers, &raw_query);
+            if rows.is_empty() {
+                selected = 0;
+            } else {
+                selected = selected.min(rows.len() - 1);
             }
-            if lines.is_empty() {
+
+            // Row 0: high-contrast search bar on INPUT_BG with ⌕ icon and N / M counter
+            let input_bg = Style::plain().with_bg(render::INPUT_BG);
+            let counter_text = format!(" {matched_count} / {total_count} ");
+            let prefix = " ⌕ ";
+            let prefix_w = prefix.width();
+            let counter_w = counter_text.width();
+            let input_budget = inner_w.saturating_sub(prefix_w + counter_w + 1).max(4);
+            let (shown_query, caret) = query.view(input_budget);
+            let mut search_row = Line::of(
+                prefix,
+                if searching {
+                    Style::brand().with_bg(render::INPUT_BG).bold()
+                } else {
+                    Style::dim().with_bg(render::INPUT_BG).bold()
+                },
+            );
+            if query.is_empty() {
+                let placeholder = if searching {
+                    tr!(
+                        "Введи имя модели или провайдера…",
+                        "Type model or provider name…"
+                    )
+                } else {
+                    tr!(
+                        "/ или Ctrl+F — поиск модели или провайдера…",
+                        "/ or Ctrl+F — search models or providers…"
+                    )
+                };
+                search_row.push(
+                    clip(placeholder, input_budget),
+                    Style::dim().with_bg(render::INPUT_BG),
+                );
+            } else {
+                search_row.push(
+                    shown_query,
+                    Style::fg(render::INPUT_FG).with_bg(render::INPUT_BG),
+                );
+            }
+            let counter_start = inner_w.saturating_sub(counter_w);
+            if search_row.width() > counter_start {
+                search_row = search_row.truncate(counter_start);
+            }
+            search_row.pad_to(counter_start, input_bg);
+            let counter_style = if !query.is_empty() && matched_count > 0 {
+                Style::brand().with_bg(render::INPUT_BG)
+            } else {
+                Style::dim().with_bg(render::INPUT_BG)
+            };
+            search_row.push(counter_text, counter_style);
+            search_row.pad_to(inner_w, input_bg);
+
+            let list_cap = visible_cap.saturating_sub(1).max(1);
+            scroll = scroll_to(selected, scroll, rows.len(), list_cap);
+            let thumb = scrollbar_thumb(rows.len(), list_cap, scroll);
+            let row_w = if thumb.is_some() {
+                inner_w.saturating_sub(2).max(12)
+            } else {
+                inner_w
+            };
+
+            let mut lines = Vec::with_capacity(1 + list_cap);
+            lines.push(search_row);
+            if rows.is_empty() {
                 lines.push(Line::of(
                     if connections.is_empty() {
                         tr!(
-                            "Сначала добавь подключение через /provider.",
-                            "Add a connection through /provider first."
+                            "   Сначала добавь подключение через /provider.",
+                            "   Add a connection through /provider first."
+                        )
+                    } else if models.is_empty() {
+                        tr!(
+                            "   A — добавить модель · C — загрузить каталог",
+                            "   A adds a model · C loads a catalog"
                         )
                     } else {
                         tr!(
-                            "A — добавить модель · C — загрузить каталог",
-                            "A adds a model · C loads a catalog"
+                            "   Модели не найдены. Esc — сбросить поиск.",
+                            "   No matching models. Press Esc to clear search."
                         )
                     },
                     Style::dim(),
                 ));
+            } else {
+                for (vis_idx, row_idx) in (scroll..(scroll + list_cap).min(rows.len())).enumerate()
+                {
+                    let is_sel = row_idx == selected;
+                    let mut line = render_model_row(
+                        &rows[row_idx],
+                        models,
+                        active,
+                        default_model,
+                        is_sel,
+                        row_w,
+                    );
+                    if let Some(thumb_row) = thumb {
+                        line.push(" ", Style::plain());
+                        if vis_idx == thumb_row {
+                            line.push("█", Style::brand());
+                        } else {
+                            line.push("│", Style::dim());
+                        }
+                    }
+                    lines.push(line);
+                }
             }
-            scroll = scroll_to(focus, scroll, lines.len(), self.panel_visible_cap()?);
-            let panel = self.draw_panel(
-                tr!("Модели", "Models"),
+
+            let footer = if searching {
                 tr!(
-                    "Enter чат · Пробел по умолч. · A + · C каталог · E правка · Del удалить · T тест · Esc",
-                    "Enter chat · Space default · A add · C catalog · E edit · Del delete · T test · Esc"
-                ),
-                &lines,
-                scroll,
-                None,
-            )?;
+                    "↑↓ выбор · Enter открыть · Tab к списку · Esc сброс поиска",
+                    "↑↓ select · Enter open · Tab to list · Esc clear search"
+                )
+            } else {
+                tr!(
+                    "Enter выбор/свернуть · ←→ группы · / поиск · A + · C кат. · E · Del · Esc",
+                    "Enter open/toggle · ←→ groups · / search · A add · C cat. · E · Del · Esc"
+                )
+            };
+            let cursor = searching.then_some((0, prefix_w + caret));
+            let panel = self.draw_panel(tr!("Модели", "Models"), footer, &lines, 0, cursor)?;
             match self.read_panel_event(&panel)? {
                 Event::Key(event) if event.kind != KeyEventKind::Release => {
                     let event = normalize_key(event);
                     match event.code {
-                        KeyCode::Up if !entries.is_empty() => {
-                            selected = (selected + entries.len() - 1) % entries.len();
-                        }
-                        KeyCode::Down if !entries.is_empty() => {
-                            selected = (selected + 1) % entries.len();
-                        }
-                        KeyCode::PageUp => {
-                            selected = selected.saturating_sub(panel.visible.max(1));
-                        }
-                        KeyCode::PageDown => {
-                            selected = (selected + panel.visible.max(1))
-                                .min(entries.len().saturating_sub(1));
-                        }
-                        KeyCode::Home => selected = 0,
-                        KeyCode::End => selected = entries.len().saturating_sub(1),
                         KeyCode::Char('c') if event.modifiers == KeyModifiers::CONTROL => {
                             return Ok(ModelAction::Close);
                         }
-                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => return Ok(ModelAction::Add),
-                        KeyCode::Char('c' | 'C' | 'с' | 'С') | KeyCode::F(4) => {
-                            return Ok(ModelAction::Catalog);
+                        KeyCode::Char('f') if event.modifiers == KeyModifiers::CONTROL => {
+                            searching = true;
                         }
-                        KeyCode::Esc => return Ok(ModelAction::Close),
-                        code => {
-                            if let Some((_, index, _)) = entries.get(selected) {
-                                match code {
-                                    KeyCode::Enter => return Ok(ModelAction::Activate(*index)),
-                                    KeyCode::Char(' ') => {
-                                        return Ok(ModelAction::SetDefault(*index));
-                                    }
-                                    KeyCode::Char('e' | 'E' | 'у' | 'У') => {
-                                        return Ok(ModelAction::Edit(*index));
-                                    }
-                                    KeyCode::Delete | KeyCode::Char('d' | 'D' | 'в' | 'В') => {
-                                        return Ok(ModelAction::Delete(*index));
-                                    }
-                                    KeyCode::Char('t' | 'T' | 'е' | 'Е') => {
-                                        return Ok(ModelAction::Test(*index));
-                                    }
-                                    KeyCode::F(5) | KeyCode::Char('r' | 'R' | 'к' | 'К') => {
-                                        return Ok(ModelAction::Auto(*index));
-                                    }
-                                    _ => {}
+                        KeyCode::Esc => {
+                            if !query.is_empty() {
+                                query.clear();
+                                searching = false;
+                                selected = 0;
+                                scroll = 0;
+                            } else if searching {
+                                searching = false;
+                            } else {
+                                return Ok(ModelAction::Close);
+                            }
+                        }
+                        KeyCode::Tab | KeyCode::BackTab => {
+                            searching = !searching;
+                        }
+                        KeyCode::Up if !rows.is_empty() => {
+                            selected = (selected + rows.len() - 1) % rows.len();
+                        }
+                        KeyCode::Down if !rows.is_empty() => {
+                            selected = (selected + 1) % rows.len();
+                        }
+                        KeyCode::PageUp if !rows.is_empty() => {
+                            selected = selected.saturating_sub(list_cap.max(1));
+                        }
+                        KeyCode::PageDown if !rows.is_empty() => {
+                            selected = (selected + list_cap.max(1)).min(rows.len() - 1);
+                        }
+                        KeyCode::F(4) => return Ok(ModelAction::Catalog),
+                        KeyCode::F(5) => {
+                            if let Some(ModelRow::Item { model_index, .. }) = rows.get(selected) {
+                                return Ok(ModelAction::Auto(*model_index));
+                            }
+                        }
+                        KeyCode::Enter => match rows.get(selected) {
+                            Some(ModelRow::Header { connection_id, .. })
+                                if raw_query.trim().is_empty() =>
+                            {
+                                let cid = *connection_id;
+                                if !collapsed_providers.remove(&cid) {
+                                    collapsed_providers.insert(cid);
+                                }
+                                let (next_rows, _, _) = build_model_rows(
+                                    connections,
+                                    models,
+                                    active,
+                                    collapsed_providers,
+                                    &raw_query,
+                                );
+                                if let Some(pos) = next_rows.iter().position(|r| {
+                                    matches!(r, ModelRow::Header { connection_id, .. } if *connection_id == cid)
+                                }) {
+                                    selected = pos;
+                                }
+                            }
+                            Some(ModelRow::Item { model_index, .. }) => {
+                                return Ok(ModelAction::Activate(*model_index));
+                            }
+                            _ => {}
+                        },
+                        _ if searching => {
+                            if event.code == KeyCode::Delete && query.is_empty() {
+                                if let Some(ModelRow::Item { model_index, .. }) = rows.get(selected)
+                                {
+                                    return Ok(ModelAction::Delete(*model_index));
+                                }
+                            } else {
+                                let before = query.text();
+                                edit(&mut query, event, false);
+                                if query.text() != before {
+                                    selected = 0;
+                                    scroll = 0;
                                 }
                             }
                         }
+                        KeyCode::Home if !rows.is_empty() => selected = 0,
+                        KeyCode::End if !rows.is_empty() => selected = rows.len() - 1,
+                        KeyCode::Char('/') => {
+                            searching = true;
+                        }
+                        KeyCode::Left if raw_query.trim().is_empty() => match rows.get(selected) {
+                            Some(ModelRow::Header { connection_id, .. }) => {
+                                collapsed_providers.insert(*connection_id);
+                            }
+                            Some(ModelRow::Item { connection_id, .. }) => {
+                                let cid = *connection_id;
+                                collapsed_providers.insert(cid);
+                                let (next_rows, _, _) = build_model_rows(
+                                    connections,
+                                    models,
+                                    active,
+                                    collapsed_providers,
+                                    &raw_query,
+                                );
+                                if let Some(pos) = next_rows.iter().position(|r| {
+                                    matches!(r, ModelRow::Header { connection_id, .. } if *connection_id == cid)
+                                }) {
+                                    selected = pos;
+                                }
+                            }
+                            None => {}
+                        },
+                        KeyCode::Right if raw_query.trim().is_empty() => {
+                            if let Some(ModelRow::Header { connection_id, .. }) = rows.get(selected)
+                            {
+                                collapsed_providers.remove(connection_id);
+                            }
+                        }
+                        KeyCode::Char('a' | 'A' | 'ф' | 'Ф') => return Ok(ModelAction::Add),
+                        KeyCode::Char('c' | 'C' | 'с' | 'С') => return Ok(ModelAction::Catalog),
+                        code => match rows.get(selected) {
+                            Some(ModelRow::Header { connection_id, .. })
+                                if code == KeyCode::Char(' ') && raw_query.trim().is_empty() =>
+                            {
+                                let cid = *connection_id;
+                                if !collapsed_providers.remove(&cid) {
+                                    collapsed_providers.insert(cid);
+                                }
+                            }
+                            Some(ModelRow::Item { model_index, .. }) => match code {
+                                KeyCode::Char(' ') => {
+                                    return Ok(ModelAction::SetDefault(*model_index));
+                                }
+                                KeyCode::Char('e' | 'E' | 'у' | 'У') => {
+                                    return Ok(ModelAction::Edit(*model_index));
+                                }
+                                KeyCode::Delete | KeyCode::Char('d' | 'D' | 'в' | 'В') => {
+                                    return Ok(ModelAction::Delete(*model_index));
+                                }
+                                KeyCode::Char('t' | 'T' | 'е' | 'Е') => {
+                                    return Ok(ModelAction::Test(*model_index));
+                                }
+                                KeyCode::Char('r' | 'R' | 'к' | 'К') => {
+                                    return Ok(ModelAction::Auto(*model_index));
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        },
+                    }
+                }
+                Event::Paste(value) => {
+                    searching = true;
+                    let before = query.text();
+                    paste(&mut query, &value, false);
+                    if query.text() != before {
+                        selected = 0;
+                        scroll = 0;
                     }
                 }
                 Event::Mouse(mouse) => match mouse.kind {
                     MouseEventKind::Moved => {
                         self.update_panel_hover(&panel, mouse.column, mouse.row);
                     }
-                    MouseEventKind::ScrollUp => selected = selected.saturating_sub(1),
-                    MouseEventKind::ScrollDown => {
-                        selected = (selected + 1).min(entries.len().saturating_sub(1));
+                    MouseEventKind::ScrollUp if !rows.is_empty() => {
+                        selected = selected.saturating_sub(1);
+                    }
+                    MouseEventKind::ScrollDown if !rows.is_empty() => {
+                        selected = (selected + 1).min(rows.len() - 1);
                     }
                     MouseEventKind::Down(MouseButton::Left) => {
-                        if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row)
-                            && let Some(Some(entry_row)) = row_entries.get(hit)
-                        {
-                            selected = *entry_row;
+                        if let PanelTarget::Row(hit) = click.down(&panel, mouse.column, mouse.row) {
+                            if hit == 0 {
+                                searching = true;
+                                query.end();
+                            } else if let Some(row_idx) = hit.checked_sub(1).map(|o| scroll + o)
+                                && row_idx < rows.len()
+                            {
+                                selected = row_idx;
+                            }
                         }
                     }
                     MouseEventKind::Drag(MouseButton::Left) => {
@@ -880,11 +1070,29 @@ impl Screen {
                             Some(PanelTarget::Close | PanelTarget::Outside) => {
                                 return Ok(ModelAction::Close);
                             }
+                            Some(PanelTarget::Row(0)) => {
+                                searching = true;
+                                query.end();
+                            }
                             Some(PanelTarget::Row(hit)) => {
-                                if let Some(Some(entry_row)) = row_entries.get(hit)
-                                    && let Some((_, index, _)) = entries.get(*entry_row)
+                                if let Some(row_idx) = hit.checked_sub(1).map(|o| scroll + o)
+                                    && let Some(row) = rows.get(row_idx)
                                 {
-                                    return Ok(ModelAction::Activate(*index));
+                                    selected = row_idx;
+                                    match row {
+                                        ModelRow::Header { connection_id, .. }
+                                            if raw_query.trim().is_empty() =>
+                                        {
+                                            let cid = *connection_id;
+                                            if !collapsed_providers.remove(&cid) {
+                                                collapsed_providers.insert(cid);
+                                            }
+                                        }
+                                        ModelRow::Item { model_index, .. } => {
+                                            return Ok(ModelAction::Activate(*model_index));
+                                        }
+                                        _ => {}
+                                    }
                                 }
                             }
                             _ => {}
@@ -1715,6 +1923,239 @@ fn filter_providers(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+enum ModelRow {
+    Header {
+        connection_id: u32,
+        name: String,
+        total_count: usize,
+        visible_count: usize,
+        collapsed: bool,
+        has_active: bool,
+    },
+    Item {
+        connection_id: u32,
+        model_index: usize,
+        highlight: Option<(usize, usize)>,
+    },
+}
+
+fn match_model_tokens(provider_name: &str, settings: &ModelSettings, tokens: &[String]) -> bool {
+    let haystack = format!(
+        "{} {} {}",
+        provider_name.to_lowercase(),
+        settings.name.to_lowercase(),
+        settings.model.to_lowercase()
+    );
+    tokens.iter().all(|tok| haystack.contains(tok.as_str()))
+}
+
+fn build_model_rows(
+    connections: &[Connection],
+    models: &[SavedModel],
+    active: Option<usize>,
+    collapsed_providers: &std::collections::BTreeSet<u32>,
+    query: &str,
+) -> (Vec<ModelRow>, usize, usize) {
+    let trimmed = query.trim();
+    let filtering = !trimmed.is_empty();
+    let orig_lc = trimmed.to_lowercase();
+    let orig_tokens: Vec<String> = orig_lc.split_whitespace().map(str::to_owned).collect();
+    let flipped = flip_keyboard_layout(trimmed);
+    let flipped_lc = flipped.to_lowercase();
+    let use_flipped = filtering && flipped_lc != orig_lc;
+    let flipped_tokens: Vec<String> = if use_flipped {
+        flipped_lc.split_whitespace().map(str::to_owned).collect()
+    } else {
+        Vec::new()
+    };
+
+    let mut rows = Vec::new();
+    let mut matched_models = 0usize;
+    let mut total_models = 0usize;
+
+    for connection in connections {
+        let provider_models: Vec<(usize, &SavedModel)> = models
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.connection == connection.id)
+            .collect();
+        if provider_models.is_empty() {
+            continue;
+        }
+        let provider_total = provider_models.len();
+        total_models += provider_total;
+        let provider_name = connection.display_name(connections);
+        let has_active = provider_models.iter().any(|(idx, _)| Some(*idx) == active);
+
+        let mut visible_items: Vec<(usize, Option<(usize, usize)>)> = Vec::new();
+        for (index, saved) in provider_models {
+            if !filtering {
+                visible_items.push((index, None));
+                continue;
+            }
+            let winning = if match_model_tokens(&provider_name, &saved.settings, &orig_tokens) {
+                Some(&orig_tokens)
+            } else if use_flipped
+                && match_model_tokens(&provider_name, &saved.settings, &flipped_tokens)
+            {
+                Some(&flipped_tokens)
+            } else {
+                None
+            };
+            if let Some(tokens) = winning {
+                let label = if saved.settings.name == saved.settings.model {
+                    saved.settings.name.clone()
+                } else {
+                    format!("{} · {}", saved.settings.name, saved.settings.model)
+                };
+                visible_items.push((index, find_highlight_range(&label, tokens)));
+            }
+        }
+
+        if filtering && visible_items.is_empty() {
+            continue;
+        }
+        matched_models += visible_items.len();
+
+        let is_collapsed = !filtering && collapsed_providers.contains(&connection.id);
+        rows.push(ModelRow::Header {
+            connection_id: connection.id,
+            name: provider_name,
+            total_count: provider_total,
+            visible_count: visible_items.len(),
+            collapsed: is_collapsed,
+            has_active,
+        });
+        if !is_collapsed {
+            for (model_index, highlight) in visible_items {
+                rows.push(ModelRow::Item {
+                    connection_id: connection.id,
+                    model_index,
+                    highlight,
+                });
+            }
+        }
+    }
+
+    (rows, matched_models, total_models)
+}
+
+fn render_model_row(
+    row: &ModelRow,
+    models: &[SavedModel],
+    active: Option<usize>,
+    default_model: Option<usize>,
+    selected: bool,
+    width: usize,
+) -> Line {
+    let fill = if selected {
+        Style::plain().with_bg(render::CHIP_BG)
+    } else {
+        Style::plain()
+    };
+    let mut line = match row {
+        ModelRow::Header {
+            name,
+            total_count,
+            visible_count,
+            collapsed,
+            has_active,
+            ..
+        } => {
+            let arrow = if *collapsed { "›" } else { "⌄" };
+            let count_str = if visible_count != total_count {
+                format!(" ({visible_count}/{total_count})")
+            } else {
+                format!(" ({total_count})")
+            };
+            let prefix_st = if selected {
+                Style::brand().with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::brand().bold()
+            };
+            let count_st = if selected {
+                Style::fg(render::FG).with_bg(render::CHIP_BG)
+            } else {
+                Style::dim()
+            };
+            let mut l = Line::of(format!(" {arrow} "), prefix_st);
+            let active_badge = if *collapsed && *has_active {
+                " · ●"
+            } else {
+                ""
+            };
+            let budget = width
+                .saturating_sub(3 + count_str.width() + active_badge.width())
+                .max(6);
+            l.push(clip(name, budget), prefix_st);
+            l.push(count_str, count_st);
+            if !active_badge.is_empty() {
+                l.push(active_badge, prefix_st);
+            }
+            l
+        }
+        ModelRow::Item {
+            model_index,
+            highlight,
+            ..
+        } => {
+            let settings = &models[*model_index].settings;
+            let is_active = Some(*model_index) == active;
+            let is_default = Some(*model_index) == default_model;
+            let prefix = if selected { "   › " } else { "     " };
+            let mark = if is_active { "● " } else { "  " };
+            let prefix_st = if selected {
+                Style::brand().with_bg(render::CHIP_BG).bold()
+            } else if is_active {
+                Style::brand().bold()
+            } else {
+                Style::plain()
+            };
+            let base_st = if selected {
+                Style::brand().with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::fg(render::FG)
+            };
+            let match_st = if selected {
+                Style::fg(render::INPUT_FG).with_bg(render::CHIP_BG).bold()
+            } else {
+                Style::brand().bold()
+            };
+            let suffix = if is_default {
+                format!("  ★ {}", tr!("по умолч.", "default"))
+            } else {
+                String::new()
+            };
+            let label = if settings.name == settings.model {
+                settings.name.clone()
+            } else {
+                format!("{} · {}", settings.name, settings.model)
+            };
+            let mut l = Line::of(prefix, prefix_st);
+            l.push(mark, prefix_st);
+            let budget = width
+                .saturating_sub(prefix.width() + mark.width() + suffix.width())
+                .max(8);
+            push_highlighted_name(&mut l, &label, *highlight, budget, base_st, match_st);
+            if !suffix.is_empty() {
+                let suf_st = if selected {
+                    Style::brand().with_bg(render::CHIP_BG).bold()
+                } else {
+                    Style::brand()
+                };
+                l.push(suffix, suf_st);
+            }
+            l
+        }
+    };
+    if line.width() > width {
+        line = line.truncate(width);
+    }
+    line.pad_to(width, fill);
+    line
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum PickerRow {
     Custom {
         label: String,
@@ -2039,8 +2480,8 @@ impl Screen {
             let panel = self.draw_panel(
                 tr!("Провайдеры", "Providers"),
                 tr!(
-                    "Enter/E править · A каталог · N свой · T тест · Del удалить · Esc",
-                    "Enter/E edit · A catalog · N custom · T test · Del delete · Esc"
+                    "Enter/E править · A каталог · N свой · R модели · T тест · Del удалить · Esc",
+                    "Enter/E edit · A catalog · N custom · R sync · T test · Del delete · Esc"
                 ),
                 &lines,
                 scroll,
@@ -2087,6 +2528,9 @@ impl Screen {
                                 }
                                 KeyCode::Char('t' | 'T' | 'е' | 'Е') => {
                                     return Ok((ProviderAction::Test(idx), selected));
+                                }
+                                KeyCode::Char('r' | 'R' | 'к' | 'К') => {
+                                    return Ok((ProviderAction::Sync(idx), selected));
                                 }
                                 _ => {}
                             }
@@ -2893,6 +3337,95 @@ mod tests {
                 prefill_url: None,
                 ..
             } if name == "MyInternalLLM"
+        ));
+    }
+
+    #[test]
+    fn model_list_supports_collapsible_provider_groups_and_live_search() {
+        let connections = vec![
+            Connection {
+                id: 1,
+                name: "CommandCode".into(),
+                ..Connection::default()
+            },
+            Connection {
+                id: 2,
+                name: "OpenAI".into(),
+                ..Connection::default()
+            },
+        ];
+        let models = vec![
+            SavedModel {
+                connection: 1,
+                settings: ModelSettings {
+                    name: "DeepSeek V4.1 Flash".into(),
+                    model: "deepseek/deepseek-v4.1-flash".into(),
+                    ..ModelSettings::default()
+                },
+            },
+            SavedModel {
+                connection: 1,
+                settings: ModelSettings {
+                    name: "Claude Sonnet 4.6".into(),
+                    model: "anthropic/claude-sonnet-4-6".into(),
+                    ..ModelSettings::default()
+                },
+            },
+            SavedModel {
+                connection: 2,
+                settings: ModelSettings {
+                    name: "GPT-5".into(),
+                    model: "gpt-5".into(),
+                    ..ModelSettings::default()
+                },
+            },
+        ];
+
+        let mut collapsed = std::collections::BTreeSet::new();
+        let (rows, matched, total) =
+            build_model_rows(&connections, &models, Some(0), &collapsed, "");
+        assert_eq!((matched, total), (3, 3));
+        assert_eq!(rows.len(), 5); // 2 headers + 3 items
+
+        // Collapsing provider 1 hides its 2 models while marking its header with `has_active: true`.
+        collapsed.insert(1);
+        let (collapsed_rows, _, _) =
+            build_model_rows(&connections, &models, Some(0), &collapsed, "");
+        assert_eq!(collapsed_rows.len(), 3); // header 1 + header 2 + item 2
+        assert!(matches!(
+            collapsed_rows[0],
+            ModelRow::Header {
+                connection_id: 1,
+                collapsed: true,
+                has_active: true,
+                total_count: 2,
+                ..
+            }
+        ));
+
+        // Live search (including flipped RU layout `вуузыуул` -> `deepseek`) temporarily expands
+        // matching collapsed groups and hides non-matching providers.
+        let (search_rows, matched, total) =
+            build_model_rows(&connections, &models, Some(0), &collapsed, "вуузыуул");
+        assert_eq!((matched, total), (1, 3));
+        assert_eq!(search_rows.len(), 2); // CommandCode header + DeepSeek item
+        assert!(matches!(
+            search_rows[0],
+            ModelRow::Header {
+                connection_id: 1,
+                collapsed: false,
+                visible_count: 1,
+                total_count: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            search_rows[1],
+            ModelRow::Item {
+                model_index: 0,
+                highlight: Some(_),
+                ..
+            }
         ));
     }
 }

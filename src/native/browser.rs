@@ -22,8 +22,8 @@ pub(super) fn review_required(
         Mode::Ask => true,
         Mode::Auto => match operation {
             "navigate" | "snapshot" | "tabs" | "console" | "select_tab" | "new_tab"
-            | "close_tab" => false,
-            "click" | "fill" | "type" | "scroll" => !local_preview(),
+            | "close_tab" | "resize" => false,
+            "click" | "fill" | "type" | "scroll" | "eval" => !local_preview(),
             _ => true,
         },
     }
@@ -444,6 +444,69 @@ impl Browser {
                     "No console messages or failed requests observed".into()
                 } else {
                     self.events.iter().cloned().collect::<Vec<_>>().join("\n")
+                }
+            }
+            "resize" => {
+                let width = args["width"].as_u64().unwrap_or(1280).clamp(240, 3840);
+                let height = args["height"].as_u64().unwrap_or(900).clamp(240, 2160);
+                let mobile = args["mobile"].as_bool().unwrap_or(width <= 500);
+                self.rpc(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": width,
+                        "height": height,
+                        "deviceScaleFactor": 1,
+                        "mobile": mobile,
+                    }),
+                    true,
+                )?;
+                format!("Viewport resized to {width}x{height} (mobile={mobile})")
+            }
+            "eval" => {
+                let expression = args["expression"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .context(tr!(
+                        "Укажи JS-выражение в expression",
+                        "Provide a JS expression in 'expression'"
+                    ))?;
+                ensure!(expression.len() <= 8192, "JS expression exceeds 8192 bytes");
+                let result = self.rpc(
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": expression,
+                        "returnByValue": true,
+                        "awaitPromise": true,
+                    }),
+                    true,
+                )?;
+                if let Some(exc) = result.get("exceptionDetails") {
+                    let msg = exc["exception"]["description"]
+                        .as_str()
+                        .or_else(|| exc["text"].as_str())
+                        .unwrap_or("JavaScript exception");
+                    bail!("JS error: {msg}");
+                }
+                let val = &result["result"];
+                let rendered = if let Some(v) = val.get("value") {
+                    if let Some(s) = v.as_str() {
+                        s.to_owned()
+                    } else {
+                        serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+                    }
+                } else if let Some(desc) = val["description"].as_str() {
+                    desc.to_owned()
+                } else {
+                    val["type"].as_str().unwrap_or("undefined").to_owned()
+                };
+                if rendered.len() > 16 * 1024 {
+                    let mut end = 16 * 1024;
+                    while !rendered.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!("{}… (truncated)", &rendered[..end])
+                } else {
+                    rendered
                 }
             }
             "screenshot" => {

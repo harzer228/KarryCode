@@ -1,5 +1,5 @@
 use super::actions::review_changes;
-use super::agent::{Agent, restore_appearance, turn_context};
+use super::agent::{Agent, restore_appearance};
 use super::*;
 
 pub(super) enum Flow {
@@ -44,6 +44,21 @@ impl Agent<'_> {
             return Ok(Flow::Next);
         }
         if command.starts_with("/skill ") {
+            return Ok(Flow::Turn(None));
+        }
+        if !self.recovery
+            && let Some((mode_cmd, _)) = catalog::extract_inline_mode_command(command)
+        {
+            let enable_plan = mode_cmd == "/plan";
+            if enable_plan {
+                self.planning = true;
+                self.proposed_plan = None;
+                self.resume_turn = false;
+                self.screen.set_planning(true);
+            } else if self.planning {
+                self.planning = false;
+                self.screen.set_planning(false);
+            }
             return Ok(Flow::Turn(None));
         }
         let (cmd_key, cmd_arg) = if command.starts_with('/') {
@@ -177,6 +192,7 @@ impl Agent<'_> {
                             directory,
                             &self.state.settings.extensions,
                         );
+                        self.clear_workspace_pool();
                         self.skills = skills::discover(directory, self.root);
                         self.registry.skills(&mut self.skills);
                         if !self.safe_ui {
@@ -217,6 +233,9 @@ impl Agent<'_> {
                 let effective = match self.resolve_effective(directory, self.screen.dialog_mode()) {
                     Ok(Some(resolved)) => {
                         let model = resolved.provider;
+                        let out_label = model
+                            .explicit_output_limit()
+                            .map_or_else(|| tr!("авто", "auto").to_owned(), |v| v.to_string());
                         format!(
                             "{} / {} · {} · {} / {} / {}",
                             model.connection.name,
@@ -224,7 +243,7 @@ impl Agent<'_> {
                             model.reasoning.identifier(),
                             model.context,
                             model.input_limit(),
-                            model.output_limit()
+                            out_label
                         )
                     }
                     Ok(None) => no_model_label(&self.state).into(),
@@ -417,6 +436,7 @@ impl Agent<'_> {
             ("/model" | "/provider", _) => {
                 let before = self.state.active_provider(DialogMode::Agent);
                 let old_choice = self.choice.clone();
+                let old_collapsed = self.state.settings.collapsed_model_providers.clone();
                 let changed = edit_agent_settings(
                     &mut self.screen,
                     &mut self.state,
@@ -425,8 +445,12 @@ impl Agent<'_> {
                     &mut self.model_files,
                     &mut self.choice,
                 )?;
-                if changed || old_choice != self.choice {
-                    if self.state.active_provider(DialogMode::Agent) != before {
+                let collapsed_changed =
+                    self.state.settings.collapsed_model_providers != old_collapsed;
+                if changed || old_choice != self.choice || collapsed_changed {
+                    if self.state.active_provider(DialogMode::Agent) != before
+                        || old_choice != self.choice
+                    {
                         self.wire.clear();
                         self.images.clear();
                     }
@@ -439,7 +463,7 @@ impl Agent<'_> {
                     if cmd_key == "/model" && changed {
                         self.screen
                             .notice(tr!("Список моделей сохранён.", "Models saved."));
-                    } else if !changed {
+                    } else if !changed && !collapsed_changed {
                         self.screen.notice("");
                     }
                 }
@@ -726,6 +750,10 @@ impl Agent<'_> {
                 self.sessions_menu(directory, label)?;
                 return Ok(Flow::Next);
             }
+            ("/fork", _) => {
+                self.fork_conversation(None, directory)?;
+                return Ok(Flow::Next);
+            }
             ("/archive", _) => {
                 self.archive_menu(directory, label)?;
                 return Ok(Flow::Next);
@@ -795,18 +823,19 @@ impl Agent<'_> {
                     return Ok(Flow::Next);
                 };
                 let provider = resolved.provider;
-                let mode = self
+                let mut mode = self
                     .state
                     .request_mode(&provider, self.diagnose, self.planning);
-                let extra = turn_context(
-                    &self.skills,
-                    &self.hub,
-                    directory,
-                    self.screen.permission_mode(),
-                    &self.plan,
-                    mode,
-                    &preferences,
-                );
+                mode.headless = self.screen.is_headless();
+                mode.creator = self.authoring && !self.diagnose && !self.planning;
+                mode.browser = self.browser_enabled;
+                mode.mcp = !self.hub.tools().is_empty();
+                let ext_tools = if provider.chat_only || self.recovery {
+                    Vec::new()
+                } else {
+                    self.registry.tools(mode)
+                };
+                let extra = self.build_turn_context(directory, &self.plan, mode, &preferences);
                 let outcome = compact::run(
                     &mut self.screen,
                     &provider,
@@ -816,8 +845,8 @@ impl Agent<'_> {
                     compact::Trigger::Manual,
                     &mut self.plugins,
                     |messages, wire| {
-                        input_estimate(&prepare_work_request(
-                            &provider, messages, mode, &extra, wire,
+                        input_estimate(&prepare_work_request_with_extensions(
+                            &provider, messages, mode, &extra, wire, &ext_tools,
                         ))
                     },
                 )?;
@@ -1153,6 +1182,7 @@ impl Agent<'_> {
             restore_appearance(&mut self.screen, &self.packs, &self.state.settings)?;
         }
         self.hub = mcp::Hub::load(&self.directory);
+        self.prune_workspace_pool();
         self.preview = None;
         self.proposed_plan = None;
         self.batch_undo = None;
@@ -1236,7 +1266,85 @@ impl Agent<'_> {
         (left, date_col)
     }
 
-    fn sessions_menu(&mut self, directory: &Path, label: &str) -> Result<()> {
+    fn build_sessions_drawer_state(
+        &self,
+        directory: &Path,
+        preserve_selected: Option<usize>,
+        show_all_projects: bool,
+    ) -> ui::DrawerState {
+        let (project, portable) = project_location(&self.bundle, directory);
+        let mut other_projects_count = 0usize;
+        let mut candidates: Vec<(usize, u64, ui::SessionEntry)> = Vec::new();
+        for (i, session) in self.state.sessions.iter().enumerate() {
+            if session.archived {
+                continue;
+            }
+            let same_project = session.project == project && session.portable == portable;
+            if !same_project {
+                other_projects_count += 1;
+                if !show_all_projects {
+                    continue;
+                }
+            }
+            let ts = session.last_timestamp();
+            let sid = tabs::session_id(session).unwrap_or(0);
+            let title = Self::session_display_title(session);
+            let project_label = (!same_project)
+                .then(|| session_project_label(&self.bundle, session))
+                .flatten();
+            let msg_count = session
+                .messages
+                .iter()
+                .filter(|msg| msg.role == "user" && !msg.summary)
+                .count();
+            let date_col = ts.map(format_session_time).unwrap_or_default();
+            let is_active = sid == self.session_id && !self.temporary;
+            let is_open_tab = self.tabs.order().contains(&sid);
+            let is_busy = self.bg_turns.contains_key(&sid) || self.tabs.is_busy(sid);
+            candidates.push((
+                i,
+                ts.unwrap_or(0),
+                ui::SessionEntry {
+                    session_index: i,
+                    session_id: sid,
+                    title,
+                    project_label,
+                    date_col,
+                    msg_count,
+                    is_active,
+                    is_open_tab,
+                    is_busy,
+                },
+            ));
+        }
+        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+        let entries: Vec<ui::SessionEntry> =
+            candidates.into_iter().map(|(_, _, entry)| entry).collect();
+        let archived_count = self
+            .state
+            .sessions
+            .iter()
+            .filter(|session| {
+                session.archived
+                    && (show_all_projects
+                        || (session.project == project && session.portable == portable))
+            })
+            .count();
+        let default_sel = entries.iter().position(|e| e.is_active).unwrap_or(0);
+        let mut state = ui::DrawerState {
+            entries,
+            selected: preserve_selected.unwrap_or(default_sel),
+            scroll: 0,
+            pending_delete: None,
+            archived_count,
+            show_all_projects,
+            other_projects_count,
+        };
+        state.clamp();
+        state
+    }
+
+    fn sessions_menu(&mut self, _directory: &Path, label: &str) -> Result<()> {
         if !self.temporary {
             let idx = self.sync_session_index();
             if self.state.sessions[idx].messages.is_empty()
@@ -1245,80 +1353,276 @@ impl Agent<'_> {
                 self.state.sessions[idx].touch(now_unix_secs());
             }
         }
-        let (project, portable) = project_location(&self.bundle, directory);
-        let mut candidates: Vec<(usize, u64, (String, String))> = self
-            .state
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, session)| {
-                session.project == project && session.portable == portable && !session.archived
-            })
-            .map(|(i, session)| {
-                let ts = session.last_timestamp();
-                (i, ts.unwrap_or(0), self.session_list_row(session, true, ts))
-            })
-            .collect();
-        candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-        let archived_count = self
-            .state
-            .sessions
-            .iter()
-            .filter(|session| {
-                session.project == project && session.portable == portable && session.archived
-            })
-            .count();
-        let mut rows: Vec<(String, String)> =
-            candidates.iter().map(|(_, _, row)| row.clone()).collect();
-        if archived_count > 0 {
-            rows.push((
-                trf!("  Архив ({archived_count})", "  Archive ({archived_count})"),
-                "/archive".to_owned(),
-            ));
-        }
-        if rows.is_empty() {
+        let mut show_all_projects = false;
+        let cur_dir = self.directory.clone();
+        let initial = self.build_sessions_drawer_state(&cur_dir, None, show_all_projects);
+        if initial.total_rows() == 0
+            && initial.other_projects_count == 0
+            && self.screen.is_headless()
+        {
             self.screen.notice(tr!(
                 "В этом проекте пока нет сохранённых диалогов.",
                 "No saved conversations in this project yet."
             ));
             return Ok(());
         }
-        if let Some(selected) = self
-            .screen
-            .choose_columns(tr!("Диалоги", "Conversations"), &rows)?
-        {
-            if selected < candidates.len() {
-                self.open_session_tab(candidates[selected].0)?;
-            } else {
-                self.archive_menu(directory, label)?;
+        let mut current_entries = initial.entries.clone();
+        self.screen
+            .open_sessions_drawer(&self.history, label, &cur_dir, initial)?;
+        loop {
+            let cur_dir = self.directory.clone();
+            match self
+                .screen
+                .poll_sessions_drawer(&self.history, label, &cur_dir)?
+            {
+                ui::DrawerAction::Tick => {
+                    let _ = self.poll_background_turns()?;
+                    self.sync_tab_bar();
+                    let cur_dir = self.directory.clone();
+                    let refreshed =
+                        self.build_sessions_drawer_state(&cur_dir, None, show_all_projects);
+                    current_entries = refreshed.entries.clone();
+                    self.screen.refresh_sessions_entries(
+                        refreshed.entries,
+                        refreshed.archived_count,
+                        refreshed.other_projects_count,
+                    );
+                }
+                ui::DrawerAction::ToggleScope => {
+                    show_all_projects = !show_all_projects;
+                    let cur_dir = self.directory.clone();
+                    let next = self.build_sessions_drawer_state(&cur_dir, None, show_all_projects);
+                    current_entries = next.entries.clone();
+                    self.screen.update_sessions_drawer(next);
+                }
+                ui::DrawerAction::Close => {
+                    self.screen
+                        .close_sessions_drawer(&self.history, label, &cur_dir)?;
+                    break;
+                }
+                ui::DrawerAction::Open(row_idx) => {
+                    let target = current_entries.get(row_idx).map(|e| e.session_index);
+                    self.screen.close_sessions_drawer_instant();
+                    if let Some(session_index) = target
+                        && session_index < self.state.sessions.len()
+                    {
+                        self.open_session_tab(session_index)?;
+                    }
+                    break;
+                }
+                ui::DrawerAction::Delete(row_idx) => {
+                    if let Some(entry) = current_entries.get(row_idx) {
+                        let _ = self.delete_session(entry.session_index, &cur_dir)?;
+                        let fresh_dir = self.directory.clone();
+                        let next = self.build_sessions_drawer_state(
+                            &fresh_dir,
+                            Some(row_idx),
+                            show_all_projects,
+                        );
+                        current_entries = next.entries.clone();
+                        self.screen.update_sessions_drawer(next);
+                    }
+                }
+                ui::DrawerAction::OpenArchive => {
+                    self.screen
+                        .close_sessions_drawer(&self.history, label, &cur_dir)?;
+                    self.archive_menu(&cur_dir, label)?;
+                    break;
+                }
+                ui::DrawerAction::NewSession => {
+                    self.screen.close_sessions_drawer_instant();
+                    let cur_dir = self.directory.clone();
+                    let (project, portable) = project_location(&self.bundle, &cur_dir);
+                    let id = tabs::fresh_id()?;
+                    let now = now_unix_secs();
+                    self.stash_active_tab();
+                    self.state.sessions.push(Session {
+                        id: Some(tabs::format_id(id)),
+                        project,
+                        portable,
+                        messages: vec![],
+                        mode: DialogMode::Agent,
+                        created_at: (now > 0).then_some(now),
+                        updated_at: (now > 0).then_some(now),
+                        ..Default::default()
+                    });
+                    self.tabs.open(id);
+                    let st = tabs::TabState::fresh(id, cur_dir, false)
+                        .with_permission_mode(self.state.settings.default_permission_mode);
+                    self.tab_states.insert(id, st);
+                    self.activate_tab_state(id)?;
+                    self.sync_tab_bar();
+                    save(self.profile.work.path(), &self.state)?;
+                    self.profile.save_background()?;
+                    break;
+                }
             }
         }
         Ok(())
     }
 
-    fn archive_menu(&mut self, directory: &Path, label: &str) -> Result<()> {
+    pub(super) fn sessions_menu_live(
+        &mut self,
+        _directory: &Path,
+        label: &str,
+    ) -> Result<LiveSessionOutcome> {
+        if !self.temporary {
+            let idx = self.sync_session_index();
+            if self.state.sessions[idx].messages.is_empty()
+                && self.state.sessions[idx].last_timestamp().is_none()
+            {
+                self.state.sessions[idx].touch(now_unix_secs());
+            }
+        }
+        let mut show_all_projects = false;
+        let cur_dir = self.directory.clone();
+        let initial = self.build_sessions_drawer_state(&cur_dir, None, show_all_projects);
+        if initial.total_rows() == 0
+            && initial.other_projects_count == 0
+            && self.screen.is_headless()
+        {
+            self.screen.notice(tr!(
+                "В этом проекте пока нет сохранённых диалогов.",
+                "No saved conversations in this project yet."
+            ));
+            return Ok(LiveSessionOutcome::Stay);
+        }
+        let mut current_entries = initial.entries.clone();
+        self.screen
+            .open_sessions_drawer(&self.history, label, &cur_dir, initial)?;
         loop {
-            let (project, portable) = project_location(&self.bundle, directory);
-            let mut archived: Vec<(usize, u64, (String, String))> = self
-                .state
-                .sessions
-                .iter()
-                .enumerate()
-                .filter(|(_, session)| {
-                    session.project == project && session.portable == portable && session.archived
-                })
-                .map(|(i, session)| {
-                    let ts = session.last_timestamp().or(session.archived_at);
-                    let sort_key = session.archived_at.or(ts).unwrap_or(0);
-                    (i, sort_key, self.session_list_row(session, false, ts))
-                })
-                .collect();
+            let cur_dir = self.directory.clone();
+            match self
+                .screen
+                .poll_sessions_drawer(&self.history, label, &cur_dir)?
+            {
+                ui::DrawerAction::Tick => {
+                    let _ = self.poll_background_turns()?;
+                    self.sync_tab_bar();
+                    let cur_dir = self.directory.clone();
+                    let refreshed =
+                        self.build_sessions_drawer_state(&cur_dir, None, show_all_projects);
+                    current_entries = refreshed.entries.clone();
+                    self.screen.refresh_sessions_entries(
+                        refreshed.entries,
+                        refreshed.archived_count,
+                        refreshed.other_projects_count,
+                    );
+                }
+                ui::DrawerAction::ToggleScope => {
+                    show_all_projects = !show_all_projects;
+                    let cur_dir = self.directory.clone();
+                    let next = self.build_sessions_drawer_state(&cur_dir, None, show_all_projects);
+                    current_entries = next.entries.clone();
+                    self.screen.update_sessions_drawer(next);
+                }
+                ui::DrawerAction::Close => {
+                    self.screen
+                        .close_sessions_drawer(&self.history, label, &cur_dir)?;
+                    return Ok(LiveSessionOutcome::Stay);
+                }
+                ui::DrawerAction::Open(row_idx) => {
+                    let target = current_entries
+                        .get(row_idx)
+                        .map(|e| (e.session_index, e.session_id));
+                    if let Some((session_index, sid)) = target
+                        && sid != self.session_id
+                        && session_index < self.state.sessions.len()
+                    {
+                        self.screen.close_sessions_drawer_instant();
+                        return Ok(LiveSessionOutcome::OpenSession(session_index));
+                    }
+                    self.screen
+                        .close_sessions_drawer(&self.history, label, &cur_dir)?;
+                    return Ok(LiveSessionOutcome::Stay);
+                }
+                ui::DrawerAction::Delete(row_idx) => {
+                    if let Some(entry) = current_entries.get(row_idx).cloned() {
+                        if entry.session_id == self.session_id {
+                            if self.screen.confirm_close_busy_tab()? {
+                                self.screen.close_sessions_drawer(
+                                    &self.history,
+                                    label,
+                                    &cur_dir,
+                                )?;
+                                return Ok(LiveSessionOutcome::DeleteActive(entry.session_index));
+                            }
+                        } else {
+                            let _ = self.delete_session(entry.session_index, &cur_dir)?;
+                            let fresh_dir = self.directory.clone();
+                            let next = self.build_sessions_drawer_state(
+                                &fresh_dir,
+                                Some(row_idx),
+                                show_all_projects,
+                            );
+                            current_entries = next.entries.clone();
+                            self.screen.update_sessions_drawer(next);
+                        }
+                    }
+                }
+                ui::DrawerAction::OpenArchive => {
+                    self.screen
+                        .close_sessions_drawer(&self.history, label, &cur_dir)?;
+                    return Ok(LiveSessionOutcome::OpenArchive);
+                }
+                ui::DrawerAction::NewSession => {
+                    self.screen.close_sessions_drawer_instant();
+                    return Ok(LiveSessionOutcome::NewSession);
+                }
+            }
+        }
+    }
+
+    fn archive_menu(&mut self, _directory: &Path, label: &str) -> Result<()> {
+        let mut show_all_projects = false;
+        loop {
+            let cur_dir = self.directory.clone();
+            let (project, portable) = project_location(&self.bundle, &cur_dir);
+            let mut other_archived = 0usize;
+            let mut archived: Vec<(usize, u64, (String, String))> = Vec::new();
+            for (i, session) in self.state.sessions.iter().enumerate() {
+                if !session.archived {
+                    continue;
+                }
+                let same_project = session.project == project && session.portable == portable;
+                if !same_project {
+                    other_archived += 1;
+                    if !show_all_projects {
+                        continue;
+                    }
+                }
+                let ts = session.last_timestamp().or(session.archived_at);
+                let sort_key = session.archived_at.or(ts).unwrap_or(0);
+                let (mut left, date_col) = self.session_list_row(session, false, ts);
+                if !same_project && let Some(folder) = session_project_label(&self.bundle, session)
+                {
+                    left.push_str(&format!("  [{folder}]"));
+                }
+                archived.push((i, sort_key, (left, date_col)));
+            }
             archived.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
 
             let mut rows = vec![(
                 tr!("+ Архивировать текущий чат", "+ Archive current chat").to_owned(),
                 String::new(),
             )];
+            let has_scope_row = other_archived > 0 || show_all_projects;
+            if has_scope_row {
+                if show_all_projects {
+                    rows.push((
+                        tr!("⇄ Только текущая папка", "⇄ Current folder only").to_owned(),
+                        tr!("фильтр", "filter").to_owned(),
+                    ));
+                } else {
+                    rows.push((
+                        trf!(
+                            "⇄ Показать все проекты (+{other_archived})",
+                            "⇄ Show all projects (+{other_archived})"
+                        ),
+                        tr!("фильтр", "filter").to_owned(),
+                    ));
+                }
+            }
             rows.extend(archived.iter().map(|(_, _, row)| row.clone()));
 
             let title = if archived.is_empty() {
@@ -1344,8 +1648,19 @@ impl Agent<'_> {
                     ));
                     return Ok(());
                 }
+                let old_sid = self.session_id;
+                let is_busy = self.bg_turns.contains_key(&old_sid) || self.tabs.is_busy(old_sid);
+                if is_busy && !self.screen.confirm_close_busy_tab()? {
+                    continue;
+                }
+                if let Some(bg) = self.bg_turns.remove(&old_sid) {
+                    bg.canceled.store(true, Ordering::Relaxed);
+                }
+                self.pending_titles.remove(&old_sid);
+
                 let now = now_unix_secs();
                 let idx = self.sync_session_index();
+                self.state.sessions[idx].title = self.title.clone();
                 self.state.sessions[idx].messages = self.history.clone();
                 self.state.sessions[idx].mode = self.screen.dialog_mode();
                 self.state.sessions[idx].plan = self.plan.clone();
@@ -1357,14 +1672,17 @@ impl Agent<'_> {
                 self.state.sessions[idx].archived_at = (now > 0).then_some(now);
                 self.state.sessions[idx].touch(now);
 
-                let old_sid = self.session_id;
                 self.tabs.forget(old_sid);
                 self.tab_states.remove(&old_sid);
                 self.runtime.clear_session(old_sid);
+                self.preview = None;
                 #[cfg(windows)]
-                if self.desktop_owner == Some(old_sid) {
+                {
+                    self.desktop_access.end_turn();
                     self.desktop = None;
-                    self.desktop_owner = None;
+                    if self.desktop_owner == Some(old_sid) {
+                        self.desktop_owner = None;
+                    }
                     self.screen.desktop_active(false);
                 }
 
@@ -1383,14 +1701,16 @@ impl Agent<'_> {
                         ..Default::default()
                     });
                     self.tabs.open(fresh_id);
-                    let st = tabs::TabState::fresh(fresh_id, self.directory.clone(), false)
+                    let st = tabs::TabState::fresh(fresh_id, cur_dir, false)
                         .with_permission_mode(self.state.settings.default_permission_mode);
                     self.tab_states.insert(fresh_id, st);
                     self.activate_tab_state(fresh_id)?;
                 }
                 self.sync_tab_bar();
+                self.prune_workspace_pool();
+                let active_dir = self.directory.clone();
                 self.screen
-                    .tool_background(&self.history, label, directory)?;
+                    .tool_background(&self.history, label, &active_dir)?;
                 save(self.profile.work.path(), &self.state)?;
                 self.profile.save_background()?;
                 self.screen.notice(tr!(
@@ -1399,8 +1719,12 @@ impl Agent<'_> {
                 ));
                 return Ok(());
             }
-
-            let session_idx = archived[choice - 1].0;
+            if has_scope_row && choice == 1 {
+                show_all_projects = !show_all_projects;
+                continue;
+            }
+            let item_offset = 1 + usize::from(has_scope_row);
+            let session_idx = archived[choice - item_offset].0;
             let item_title = Self::session_display_title(&self.state.sessions[session_idx]);
             let actions = [
                 tr!("Разархивировать и открыть", "Unarchive and open").to_owned(),
@@ -1810,6 +2134,50 @@ pub(super) fn project_location(bundle: &Path, directory: &Path) -> (String, bool
     }
 }
 
+/// Resolves a saved `Session.(project, portable)` back to its canonical directory on disk.
+/// Returns `None` when the path is empty, invalid, escapes `bundle` (for portable paths),
+/// or no longer exists as a directory.
+pub(super) fn resolve_session_directory(bundle: &Path, session: &Session) -> Option<PathBuf> {
+    if session.portable {
+        let root = bundle.canonicalize().ok()?;
+        let relative = Path::new(&session.project);
+        if !relative.as_os_str().is_empty() && !crate::identity::valid(relative) {
+            return None;
+        }
+        let path = root.join(relative).canonicalize().ok()?;
+        (path.starts_with(&root) && path.is_dir()).then_some(path)
+    } else {
+        if session.project.is_empty() {
+            return None;
+        }
+        let path = Path::new(&session.project);
+        if !path.is_absolute() {
+            return None;
+        }
+        let canonical = path.canonicalize().ok()?;
+        canonical.is_dir().then_some(canonical)
+    }
+}
+
+/// Returns a short display folder name for a session belonging to another project.
+pub(super) fn session_project_label(bundle: &Path, session: &Session) -> Option<String> {
+    if let Some(dir) = resolve_session_directory(bundle, session) {
+        return dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| Some(crate::folders::display(&dir)));
+    }
+    if session.project.is_empty() {
+        return None;
+    }
+    Path::new(&session.project)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| Some(session.project.clone()))
+}
+
 pub(super) fn move_session(
     sessions: &mut Vec<Session>,
     index: usize,
@@ -1820,6 +2188,14 @@ pub(super) fn move_session(
     (session.project, session.portable) = project_location(bundle, directory);
     sessions.push(session);
     sessions.len() - 1
+}
+
+pub(super) enum LiveSessionOutcome {
+    Stay,
+    OpenSession(usize),
+    NewSession,
+    OpenArchive,
+    DeleteActive(usize),
 }
 
 pub(super) fn no_model_label(state: &State) -> &'static str {
@@ -1841,6 +2217,7 @@ pub(super) fn live_reasoning(
 ) -> bool {
     match set_session_reasoning(resolved, efforts, level) {
         Ok(()) => {
+            screen.set_reasoning(level);
             screen.notice(tr!(
                 "Рассуждение применится к следующему запросу.",
                 "Reasoning applies to the next request."
@@ -1859,26 +2236,114 @@ pub(super) fn search_menu(
     settings: &mut web::Settings,
     history: &mut Vec<Message>,
 ) -> Result<bool> {
-    let options = [
-        tr!("Найти в интернете", "Search the web").into(),
-        tr!(
-            "Встроенный поиск · Mwmbl без ключа",
-            "Built-in search · Mwmbl without an API key"
-        )
-        .into(),
-        tr!(
-            "Локальный SearXNG · подключиться к серверу на 127.0.0.1:8080",
-            "Local SearXNG · connect to the server at 127.0.0.1:8080"
-        )
-        .into(),
-        tr!("Другой URL SearXNG", "Custom SearXNG URL").into(),
-        "Brave Search".into(),
-        "Exa".into(),
-        "Tavily".into(),
-        "Keenable".into(),
-        tr!("Выключить веб-поиск", "Disable web search").into(),
+    let active = settings.active_provider();
+    let search_right = match &active {
+        web::ActiveProvider::Disabled => {
+            tr!("○ выключен · выбери ниже", "○ off · pick below").into()
+        }
+        web::ActiveProvider::Mwmbl => "Mwmbl".into(),
+        web::ActiveProvider::Searx { local: true, .. } => "SearXNG · 127.0.0.1:8080".into(),
+        web::ActiveProvider::Searx { local: false, url } => url.clone(),
+        web::ActiveProvider::Brave => "Brave Search".into(),
+        web::ActiveProvider::Exa => "Exa".into(),
+        web::ActiveProvider::Tavily => "Tavily".into(),
+        web::ActiveProvider::Keenable { has_key: true } => {
+            tr!("Keenable (ключ)", "Keenable (key)").into()
+        }
+        web::ActiveProvider::Keenable { has_key: false } => {
+            tr!("Keenable (без ключа)", "Keenable (keyless)").into()
+        }
+    };
+    let is_mwmbl = matches!(active, web::ActiveProvider::Mwmbl);
+    let is_local_searx = matches!(active, web::ActiveProvider::Searx { local: true, .. });
+    let custom_searx_url = match &active {
+        web::ActiveProvider::Searx { local: false, url } => Some(url.clone()),
+        _ => None,
+    };
+    let is_brave = matches!(active, web::ActiveProvider::Brave);
+    let is_exa = matches!(active, web::ActiveProvider::Exa);
+    let is_tavily = matches!(active, web::ActiveProvider::Tavily);
+    let keenable_state = match active {
+        web::ActiveProvider::Keenable { has_key } => Some(has_key),
+        _ => None,
+    };
+    let is_disabled = matches!(active, web::ActiveProvider::Disabled);
+
+    let rows: Vec<(String, String)> = vec![
+        (
+            tr!("Найти в интернете", "Search the web").into(),
+            search_right,
+        ),
+        (
+            tr!("Встроенный поиск · Mwmbl", "Built-in search · Mwmbl").into(),
+            if is_mwmbl {
+                tr!("● активен · без ключа", "● active · keyless").into()
+            } else {
+                tr!("без ключа", "keyless").into()
+            },
+        ),
+        (
+            tr!("Локальный SearXNG", "Local SearXNG").into(),
+            if is_local_searx {
+                tr!("● активен · 127.0.0.1:8080", "● active · 127.0.0.1:8080").into()
+            } else {
+                "127.0.0.1:8080".into()
+            },
+        ),
+        (
+            tr!("Другой URL SearXNG", "Custom SearXNG URL").into(),
+            match custom_searx_url {
+                Some(url) => trf!("● активен · {url}", "● active · {url}"),
+                None => tr!("свой сервер", "custom server").into(),
+            },
+        ),
+        (
+            "Brave Search".into(),
+            if is_brave {
+                tr!("● активен · с ключом", "● active · API key").into()
+            } else {
+                tr!("API-ключ", "API key").into()
+            },
+        ),
+        (
+            "Exa".into(),
+            if is_exa {
+                tr!("● активен · с ключом", "● active · API key").into()
+            } else {
+                tr!("API-ключ", "API key").into()
+            },
+        ),
+        (
+            "Tavily".into(),
+            if is_tavily {
+                tr!("● активен · с ключом", "● active · API key").into()
+            } else {
+                tr!("API-ключ", "API key").into()
+            },
+        ),
+        (
+            "Keenable".into(),
+            match keenable_state {
+                Some(true) => tr!("● активен · с ключом", "● active · API key").into(),
+                Some(false) => tr!("● активен · без ключа", "● active · keyless").into(),
+                None => tr!("MCP · ключ или без", "MCP · key or keyless").into(),
+            },
+        ),
+        (
+            tr!("Выключить веб-поиск", "Disable web search").into(),
+            if is_disabled {
+                tr!("○ выключен", "○ disabled").into()
+            } else {
+                tr!("отключить", "turn off").into()
+            },
+        ),
     ];
-    match screen.choose(tr!("Веб-поиск", "Web search"), &options)? {
+    let title = format!(
+        "{} · {}",
+        tr!("Веб-поиск", "Web search"),
+        settings.status_summary()
+    );
+    match screen.choose_columns(&title, &rows)? {
         Some(0) => {
             if let Some(query) =
                 screen.ask_text(tr!("Найти в интернете", "Search the web"), false)?
@@ -1934,7 +2399,8 @@ pub(super) fn search_menu(
             }
         }
         Some(index @ 4..=6) => {
-            let label = trf!("API-ключ {}", "{} API key", options[index]);
+            let provider_name = ["Brave Search", "Exa", "Tavily"][index - 4];
+            let label = trf!("API-ключ {}", "{} API key", provider_name);
             let Some(key) = screen.ask_text(&label, true)? else {
                 return Ok(false);
             };

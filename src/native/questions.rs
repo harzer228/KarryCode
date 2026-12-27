@@ -2,6 +2,7 @@
 
 use anyhow::{Result, bail, ensure};
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 
 const MAX_QUESTIONS: usize = 12;
 const MAX_OPTIONS: usize = 8;
@@ -22,6 +23,7 @@ pub(in crate::native) struct QuestionItem {
     pub title: String,
     pub text: String,
     pub options: Vec<QuestionOption>,
+    pub multi_select: bool,
 }
 
 /// Interactive state for a multi-question `ask_user` group with an editable Summary tab.
@@ -30,16 +32,64 @@ pub(in crate::native) struct QuestionItem {
 pub(in crate::native) struct Questions {
     items: Vec<QuestionItem>,
     answers: Vec<Option<String>>,
+    selected_multi: Vec<BTreeSet<usize>>,
+    custom_checked: Vec<bool>,
     custom_drafts: Vec<String>,
     custom_carets: Vec<usize>,
     selected_rows: Vec<usize>,
     pub tab: usize,
     pub summary_row: usize,
+    pub body_scroll: usize,
+    pub body_scroll_manual: bool,
 }
 
 impl Questions {
     pub(in crate::native) fn has_group(action: &Value) -> bool {
         action.get("questions").is_some()
+    }
+
+    pub(in crate::native) fn is_single_multi(action: &Value) -> bool {
+        !Self::has_group(action) && parse_multi_flag(action)
+    }
+
+    pub(in crate::native) fn from_single_multi(text: &str, options: Vec<String>) -> Self {
+        let cleaned = clean_inline(text);
+        let question_text = if cleaned.is_empty() {
+            tr!("Вопрос агента", "Agent question").to_owned()
+        } else {
+            truncate_chars(&cleaned, MAX_TEXT_CHARS)
+        };
+        let title = tr!("Выбор", "Selection").to_owned();
+        let parsed_options = options
+            .into_iter()
+            .take(MAX_OPTIONS)
+            .filter_map(|raw| {
+                let label = truncate_chars(&clean_inline(&raw), MAX_OPTION_CHARS);
+                (!label.is_empty()).then_some(QuestionOption {
+                    label,
+                    description: String::new(),
+                    recommended: false,
+                })
+            })
+            .collect();
+        Self {
+            items: vec![QuestionItem {
+                title,
+                text: question_text,
+                options: parsed_options,
+                multi_select: true,
+            }],
+            answers: vec![None],
+            selected_multi: vec![BTreeSet::new()],
+            custom_checked: vec![false],
+            custom_drafts: vec![String::new()],
+            custom_carets: vec![0],
+            selected_rows: vec![0],
+            tab: 0,
+            summary_row: 1,
+            body_scroll: 0,
+            body_scroll_manual: false,
+        }
     }
 
     pub(in crate::native) fn parse(action: &Value) -> Result<Self> {
@@ -146,21 +196,27 @@ impl Questions {
                     }
                 }
             }
+            let multi_select = parse_multi_flag(raw);
             items.push(QuestionItem {
                 title,
                 text,
                 options,
+                multi_select,
             });
         }
         let n = items.len();
         Ok(Self {
             items,
             answers: vec![None; n],
+            selected_multi: vec![BTreeSet::new(); n],
+            custom_checked: vec![false; n],
             custom_drafts: vec![String::new(); n],
             custom_carets: vec![0; n],
             selected_rows: vec![0; n],
             tab: 0,
             summary_row: n, // Confirm button focused by default when arriving at Summary
+            body_scroll: 0,
+            body_scroll_manual: false,
         })
     }
 
@@ -170,6 +226,121 @@ impl Questions {
 
     pub(in crate::native) fn items(&self) -> &[QuestionItem] {
         &self.items
+    }
+
+    pub(in crate::native) fn is_multi(&self, q: usize) -> bool {
+        self.items.get(q).is_some_and(|item| item.multi_select)
+    }
+
+    pub(in crate::native) fn is_checked(&self, q: usize, row: usize) -> bool {
+        if !self.is_multi(q) {
+            return false;
+        }
+        let custom_idx = self.custom_index(q);
+        if row < custom_idx {
+            self.selected_multi
+                .get(q)
+                .is_some_and(|set| set.contains(&row))
+        } else if row == custom_idx {
+            self.custom_checked.get(q).copied().unwrap_or(false)
+                && !self.custom_draft(q).trim().is_empty()
+        } else {
+            false
+        }
+    }
+
+    pub(in crate::native) fn selected_values(&self, q: usize) -> Vec<String> {
+        let Some(item) = self.items.get(q) else {
+            return Vec::new();
+        };
+        if !item.multi_select {
+            return self
+                .answers
+                .get(q)
+                .and_then(|a| a.as_deref())
+                .map(|s| vec![s.to_owned()])
+                .unwrap_or_default();
+        }
+        let mut out = Vec::new();
+        if let Some(set) = self.selected_multi.get(q) {
+            for &idx in set {
+                if let Some(opt) = item.options.get(idx) {
+                    out.push(opt.label.clone());
+                }
+            }
+        }
+        if self.custom_checked.get(q).copied().unwrap_or(false) {
+            let custom = clean_inline(self.custom_draft(q));
+            if !custom.is_empty() && !out.contains(&custom) {
+                out.push(truncate_chars(&custom, MAX_CUSTOM_CHARS));
+            }
+        }
+        out
+    }
+
+    pub(in crate::native) fn checked_count(&self, q: usize) -> usize {
+        self.selected_values(q).len()
+    }
+
+    fn sync_multi_answer(&mut self, q: usize) {
+        if !self.is_multi(q) {
+            return;
+        }
+        let values = self.selected_values(q);
+        if let Some(slot) = self.answers.get_mut(q) {
+            *slot = if values.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(&values.join(", "), MAX_CUSTOM_CHARS))
+            };
+        }
+    }
+
+    /// Toggles option `row` (or non-empty custom draft when `row == custom_index`)
+    /// on a `multi_select` question without leaving the tab.
+    pub(in crate::native) fn toggle_option(&mut self, q: usize, row: usize) -> bool {
+        if !self.is_multi(q) {
+            return false;
+        }
+        let custom_idx = self.custom_index(q);
+        self.set_selected_row(q, row);
+        if row < custom_idx {
+            if let Some(set) = self.selected_multi.get_mut(q)
+                && !set.remove(&row)
+            {
+                set.insert(row);
+            }
+            self.sync_multi_answer(q);
+            true
+        } else if row == custom_idx {
+            let has_text = !self.custom_draft(q).trim().is_empty();
+            if let Some(checked) = self.custom_checked.get_mut(q) {
+                *checked = has_text && !*checked;
+            }
+            self.sync_multi_answer(q);
+            has_text
+        } else {
+            false
+        }
+    }
+
+    /// Commits a `multi_select` question once at least one option/custom value is checked
+    /// and advances to the next unanswered question (or Summary).
+    pub(in crate::native) fn commit_multi(&mut self, q: usize) -> bool {
+        if !self.is_multi(q) {
+            return false;
+        }
+        self.sync_multi_answer(q);
+        if self.answers.get(q).is_none_or(Option::is_none) {
+            return false;
+        }
+        self.tab = self.next_target_after(q);
+        self.body_scroll = 0;
+        self.body_scroll_manual = false;
+        if self.is_summary() {
+            self.summary_row = self.items.len();
+        }
+        true
     }
 
     pub(in crate::native) fn answered_count(&self) -> usize {
@@ -211,6 +382,7 @@ impl Questions {
     pub(in crate::native) fn set_selected_row(&mut self, q: usize, row: usize) {
         if let Some(slot) = self.selected_rows.get_mut(q) {
             *slot = row.min(self.items[q].options.len());
+            self.body_scroll_manual = false;
         }
     }
 
@@ -235,6 +407,12 @@ impl Questions {
             if let Some(c) = caret {
                 *c = pos + 1;
             }
+            if self.is_multi(q) {
+                if let Some(checked) = self.custom_checked.get_mut(q) {
+                    *checked = !self.custom_drafts[q].trim().is_empty();
+                }
+                self.sync_multi_answer(q);
+            }
         }
     }
 
@@ -254,6 +432,12 @@ impl Questions {
                 if let Some(c) = caret {
                     *c = pos - 1;
                 }
+                if self.is_multi(q) {
+                    if let Some(checked) = self.custom_checked.get_mut(q) {
+                        *checked = !self.custom_drafts[q].trim().is_empty();
+                    }
+                    self.sync_multi_answer(q);
+                }
             }
         }
     }
@@ -271,6 +455,12 @@ impl Questions {
                 let start = char_to_byte(draft, pos);
                 let end = char_to_byte(draft, pos + 1);
                 draft.replace_range(start..end, "");
+                if self.is_multi(q) {
+                    if let Some(checked) = self.custom_checked.get_mut(q) {
+                        *checked = !self.custom_drafts[q].trim().is_empty();
+                    }
+                    self.sync_multi_answer(q);
+                }
             }
         }
     }
@@ -321,6 +511,12 @@ impl Questions {
             if let Some(c) = self.custom_carets.get_mut(q) {
                 *c = start;
             }
+            if self.is_multi(q) {
+                if let Some(checked) = self.custom_checked.get_mut(q) {
+                    *checked = !self.custom_drafts[q].trim().is_empty();
+                }
+                self.sync_multi_answer(q);
+            }
         }
     }
 
@@ -330,6 +526,12 @@ impl Questions {
         }
         if let Some(c) = self.custom_carets.get_mut(q) {
             *c = 0;
+        }
+        if self.is_multi(q) {
+            if let Some(checked) = self.custom_checked.get_mut(q) {
+                *checked = false;
+            }
+            self.sync_multi_answer(q);
         }
     }
 
@@ -362,6 +564,8 @@ impl Questions {
         }
         self.answer(q, &text);
         self.tab = self.next_target_after(q);
+        self.body_scroll = 0;
+        self.body_scroll_manual = false;
         if self.is_summary() {
             self.summary_row = self.items.len();
         }
@@ -380,7 +584,12 @@ impl Questions {
 
     pub(in crate::native) fn switch_tab(&mut self, next: usize) {
         let max_tab = self.items.len();
-        self.tab = next.min(max_tab);
+        let next_tab = next.min(max_tab);
+        if self.tab != next_tab {
+            self.body_scroll = 0;
+            self.body_scroll_manual = false;
+        }
+        self.tab = next_tab;
         if self.tab == max_tab {
             self.summary_row = if self.is_complete() {
                 self.items.len()
@@ -402,6 +611,11 @@ impl Questions {
             return;
         }
         self.tab = index;
+        self.body_scroll = 0;
+        self.body_scroll_manual = false;
+        if self.is_multi(index) {
+            return;
+        }
         if let Some(existing) = self.answers[index].clone() {
             if let Some(opt_idx) = self.items[index]
                 .options
@@ -426,7 +640,16 @@ impl Questions {
                     index + 1
                 ));
             };
-            answers.push(json!({"index": index, "answer": answer}));
+            if self.is_multi(index) {
+                let selected = self.selected_values(index);
+                answers.push(json!({
+                    "index": index,
+                    "answer": answer,
+                    "selected": selected,
+                }));
+            } else {
+                answers.push(json!({"index": index, "answer": answer}));
+            }
         }
         Ok(json!({"answers": answers}))
     }
@@ -434,6 +657,15 @@ impl Questions {
     pub(in crate::native) fn cancel(&self) -> Value {
         json!({"cancelled": true})
     }
+}
+
+fn parse_multi_flag(value: &Value) -> bool {
+    value
+        .get("multi_select")
+        .or_else(|| value.get("allow_multiple"))
+        .or_else(|| value.get("multiple"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn clean_inline(text: &str) -> String {
@@ -561,6 +793,86 @@ mod tests {
         q.custom_end(0);
         q.custom_kill_word(0);
         assert_eq!(q.custom_draft(0), "hello ");
+        Ok(())
+    }
+
+    #[test]
+    fn multi_select_toggle_custom_summary_edit_and_json_payload() -> anyhow::Result<()> {
+        let mut q = Questions::parse(&json!({"questions":[
+            {
+                "title": "Фичи",
+                "text": "Какие разделы включить на сайт?",
+                "multi_select": true,
+                "options": [
+                    {"label": "Hero", "description": "Интерактивный терминал"},
+                    {"label": "Тарифы", "description": "Сравнение планов"},
+                    {"label": "FAQ", "description": "Частые вопросы"}
+                ]
+            },
+            {
+                "title": "Язык",
+                "text": "Основной язык?",
+                "options": [{"label": "Русский"}, {"label": "English"}]
+            }
+        ]}))?;
+        assert!(q.is_multi(0));
+        assert!(!q.is_multi(1));
+        assert!(!q.commit_multi(0));
+
+        // Toggle multiple preset options without advancing tab
+        assert!(q.toggle_option(0, 0));
+        assert!(q.toggle_option(0, 2));
+        assert_eq!(q.tab, 0);
+        assert!(q.is_checked(0, 0));
+        assert!(!q.is_checked(0, 1));
+        assert!(q.is_checked(0, 2));
+        assert_eq!(q.checked_count(0), 2);
+        assert_eq!(q.answer_of(0), Some("Hero, FAQ"));
+
+        // Typing custom draft auto-checks it; clearing unchecks it
+        let custom_idx = q.custom_index(0);
+        for ch in "Блог".chars() {
+            q.push_custom_char(0, ch);
+        }
+        assert!(q.is_checked(0, custom_idx));
+        assert_eq!(q.selected_values(0), vec!["Hero", "FAQ", "Блог"]);
+
+        // Commit advances to Q1, then single-select Q1 advances to Summary
+        assert!(q.commit_multi(0));
+        assert_eq!(q.tab, 1);
+        assert!(q.choose_row(1, 0));
+        assert!(q.is_summary());
+
+        // Returning to Q0 from Summary preserves all checkboxes & custom text
+        q.edit_from_summary(0);
+        assert_eq!(q.tab, 0);
+        assert!(q.is_checked(0, 0));
+        assert!(q.is_checked(0, 2));
+        assert!(q.is_checked(0, custom_idx));
+        // Uncheck FAQ
+        assert!(q.toggle_option(0, 2));
+        assert!(q.commit_multi(0));
+        assert!(q.is_summary());
+
+        assert_eq!(
+            q.confirm()?,
+            json!({"answers":[
+                {"index": 0, "answer": "Hero, Блог", "selected": ["Hero", "Блог"]},
+                {"index": 1, "answer": "Русский"}
+            ]})
+        );
+
+        // Single-question multi_select helper
+        let mut single =
+            Questions::from_single_multi("Выбери модули", vec!["A".into(), "B".into(), "C".into()]);
+        assert!(single.is_multi(0));
+        assert!(single.toggle_option(0, 1));
+        assert!(single.toggle_option(0, 2));
+        assert!(single.commit_multi(0));
+        assert_eq!(
+            single.confirm()?,
+            json!({"answers":[{"index": 0, "answer": "B, C", "selected": ["B", "C"]}]})
+        );
         Ok(())
     }
 }

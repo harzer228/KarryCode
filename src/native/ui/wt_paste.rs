@@ -13,8 +13,12 @@ struct State {
     chord_at: Option<Instant>,
     terminal: bool,
 }
+fn detect_wt_env() -> bool {
+    std::env::var_os("WT_SESSION").is_some() || std::env::var_os("WT_PROFILE_ID").is_some()
+}
+
 thread_local! { static STATE: RefCell<State> = RefCell::new(State {
-    terminal: std::env::var_os("WT_SESSION").is_some(), ..Default::default()
+    terminal: detect_wt_env(), ..Default::default()
 }); }
 pub(super) fn enabled() -> bool {
     STATE.with_borrow(|s| s.terminal)
@@ -35,10 +39,25 @@ fn foreground() -> usize {
 }
 
 pub(super) fn track(event: &Event) {
-    if !enabled() {
-        return;
-    }
-    STATE.with_borrow_mut(|s| s.track(event, foreground));
+    STATE.with_borrow_mut(|s| {
+        if !s.terminal {
+            if matches!(
+                event,
+                Event::FocusGained
+                    | Event::Key(_)
+                    | Event::Mouse(super::MouseEvent {
+                        kind: super::MouseEventKind::Down(_),
+                        ..
+                    })
+            ) && foreground() != 0
+            {
+                s.terminal = true;
+            } else {
+                return;
+            }
+        }
+        s.track(event, foreground);
+    });
 }
 
 impl State {
@@ -51,16 +70,25 @@ impl State {
                 self.held = true;
                 self.lost_focus = true;
             }
-            // Panes in a split terminal share one foreground HWND. A mouse
-            // report, buffered paste or key release cannot restore focus.
-            Event::Mouse(_) if self.lost_focus => {}
+            // Panes in a split terminal share one foreground HWND. Hover motion,
+            // buffered paste or key release cannot restore focus, while an explicit
+            // mouse click in this pane can (ConPTY occasionally drops FocusGained
+            // after Win+Shift+S / Win+V overlays).
+            Event::Mouse(m)
+                if self.lost_focus && !matches!(m.kind, super::MouseEventKind::Down(_)) => {}
             Event::Key(k) if k.kind == super::KeyEventKind::Release => {}
             Event::FocusGained | Event::Key(_) | Event::Mouse(_) => {
+                let regaining = self.lost_focus || matches!(event, Event::FocusGained);
                 self.lost_focus = false;
-                if self.window == 0 || matches!(event, Event::FocusGained) {
+                if self.window == 0 || regaining {
                     self.window = current_window();
                 }
-                if matches!(event,Event::Key(k) if super::is_composer_paste_key(*k)) {
+                if regaining {
+                    // Do not swallow an immediate Ctrl+V (e.g. Windows Win+V clipboard
+                    // history injects Ctrl+V right after FocusGained).
+                    self.held = false;
+                }
+                if matches!(event, Event::Key(k) if super::is_composer_paste_key(*k)) {
                     self.held = true;
                     self.chord_at = Some(Instant::now());
                 }
@@ -97,6 +125,23 @@ fn inactive_pane_cannot_rearm_paste_by_mouse_motion_or_buffered_events() {
     }
     state.track(&Event::FocusGained, || 31);
     assert_eq!(state.window, 31);
+    assert!(!state.held);
+
+    // Explicit click into the pane also restores focus and clears `held` (Win+Shift+S / Win+V).
+    state.track(&Event::FocusLost, || unreachable!());
+    assert!(state.lost_focus);
+    state.track(
+        &Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(super::MouseButton::Left),
+            column: 4,
+            row: 4,
+            modifiers: KeyModifiers::NONE,
+        }),
+        || 42,
+    );
+    assert!(!state.lost_focus);
+    assert_eq!(state.window, 42);
+    assert!(!state.held);
 }
 
 fn down(key: u16) -> bool {
@@ -145,12 +190,18 @@ pub(super) fn paste_chord_recent(window: Duration) -> bool {
 
 pub(super) fn pressed() -> bool {
     STATE.with_borrow_mut(|s| {
-        if !s.terminal || s.window == 0 || s.window != foreground() {
+        if s.lost_focus || !s.terminal {
             return false;
         }
-        let chord = down(VK_CONTROL)
-            && down(VK_V)
-            && ![VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN].into_iter().any(down);
+        let fg = foreground();
+        if s.window == 0 {
+            s.window = fg;
+        }
+        if s.window == 0 || s.window != fg {
+            return false;
+        }
+        let chord =
+            down(VK_CONTROL) && down(VK_V) && ![VK_MENU, VK_LWIN, VK_RWIN].into_iter().any(down);
         let previous = std::mem::replace(&mut s.held, chord);
         if chord {
             s.chord_at = Some(Instant::now());
@@ -195,4 +246,20 @@ fn deduplicate_only_matching_clipboard_events() {
         assert_eq!(state.duplicate(terminal, sequence), duplicate);
         assert!(!state.duplicate(terminal, sequence));
     }
+}
+
+#[test]
+fn non_wt_terminal_never_enables_or_grabs_foreign_wt_window() {
+    STATE.with_borrow_mut(|s| {
+        *s = State {
+            terminal: false,
+            ..Default::default()
+        };
+    });
+    assert!(!enabled());
+    assert!(!pressed());
+    STATE.with_borrow(|s| {
+        assert!(!s.terminal);
+        assert_eq!(s.window, 0);
+    });
 }

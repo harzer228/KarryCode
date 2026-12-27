@@ -381,6 +381,10 @@ impl Tabs {
         &self.order
     }
 
+    pub(in crate::native) fn is_tracked(&self, session: u128) -> bool {
+        self.order.contains(&session) || self.closed.contains(&session)
+    }
+
     #[allow(dead_code)]
     pub(in crate::native) fn len(&self) -> usize {
         self.order.len()
@@ -751,6 +755,21 @@ mod tests {
         assert_eq!(
             session_title(&[pasted_msg]),
             "Create a highly realistic 3D plush toy"
+        );
+    }
+
+    #[test]
+    fn is_tracked_drops_evicted_closed_tabs_past_history_limit() {
+        let mut tabs = Tabs::new(1);
+        for id in 2u128..=45 {
+            tabs.open(id);
+            assert!(tabs.close_idle(id));
+        }
+        assert!(tabs.is_tracked(1));
+        assert!(tabs.is_tracked(45));
+        assert!(
+            !tabs.is_tracked(2),
+            "evicted closed tab past MAX_CLOSED_HISTORY must no longer be tracked"
         );
     }
 }

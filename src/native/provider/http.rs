@@ -327,7 +327,7 @@ pub(in crate::native) fn request(
     canceled: &AtomicBool,
     sender: mpsc::Sender<Delta>,
 ) -> Result<Reply> {
-    request_with_timeout(provider, plan, canceled, sender, 180)
+    request_with_timeout(provider, plan, canceled, sender, 300)
 }
 
 pub(in crate::native) fn request_with_timeout(
@@ -407,7 +407,11 @@ pub(in crate::native) fn request_with_timeout(
         Err(error) => return Err(map_request_error(*error, &provider.connection.key)),
     };
     decode_stream_mode(
-        BufReader::new(response.into_reader().take(16 * 1024 * 1024)),
+        BufReader::new(
+            response
+                .into_reader()
+                .take((super::stream::STREAM_BYTE_LIMIT + 1) as u64),
+        ),
         provider.anthropic(),
         provider.responses(),
         canceled,
@@ -418,27 +422,39 @@ pub(in crate::native) fn request_with_timeout(
         if let Some(trunc) = error.downcast_ref::<OutputTruncated>() {
             let limit = plan.body[output_field(provider)]
                 .as_u64()
-                .unwrap_or(provider.output_limit().into());
-            let detail = match (trunc.output, trunc.reasoning) {
-                (Some(actual), Some(reason)) if u64::from(actual) + 1024 < limit => trf!(
+                .or_else(|| provider.explicit_output_limit().map(u64::from));
+            let detail = match (limit, trunc.output, trunc.reasoning) {
+                (Some(limit), Some(actual), Some(reason)) if u64::from(actual) + 1024 < limit => trf!(
                     "{error} Сервер остановил генерацию на {actual} токенах (из них рассуждения: {reason}) при запрошенном лимите {limit} — вероятно, сработал потолок самого провайдера. Снизь уровень рассуждений в /reasoning или разбей задачу.",
                     "{error} Server stopped at {actual} tokens (reasoning: {reason}) with {limit} requested — the provider likely enforced a lower cap. Lower /reasoning or split the task."
                 ),
-                (Some(actual), None) if u64::from(actual) + 1024 < limit => trf!(
+                (Some(limit), Some(actual), None) if u64::from(actual) + 1024 < limit => trf!(
                     "{error} Сервер остановил генерацию на {actual} токенах при запрошенном лимите {limit} — вероятно, сработал потолок самого провайдера. Снизь уровень рассуждений в /reasoning или разбей задачу.",
                     "{error} Server stopped at {actual} tokens with {limit} requested — the provider likely enforced a lower cap. Lower /reasoning or split the task."
                 ),
-                (Some(actual), Some(reason)) => trf!(
+                (Some(limit), Some(actual), Some(reason)) => trf!(
                     "{error} Сгенерировано {actual} токенов (рассуждения: {reason}) из лимита {limit}. Снизь уровень рассуждений или разбей задачу.",
                     "{error} Generated {actual} tokens (reasoning: {reason}) out of {limit}. Reduce reasoning or split the task."
                 ),
-                (Some(actual), None) => trf!(
+                (Some(limit), Some(actual), None) => trf!(
                     "{error} Сгенерировано {actual} токенов из лимита {limit} (включая рассуждения). Снизь уровень рассуждений или разбей задачу.",
                     "{error} Generated {actual} tokens out of {limit} (including reasoning). Reduce reasoning or split the task."
                 ),
-                (None, _) => trf!(
+                (Some(limit), None, _) => trf!(
                     "{error} В запросе до {limit} токенов, включая рассуждения. Снизь уровень рассуждений или разбей задачу.",
                     "{error} Requested up to {limit} tokens including reasoning. Reduce reasoning or split the task."
+                ),
+                (None, Some(actual), Some(reason)) => trf!(
+                    "{error} Сервер остановил генерацию на {actual} токенах (рассуждения: {reason}) по собственному потолку модели. Снизь уровень рассуждений в /reasoning или разбей задачу.",
+                    "{error} Server stopped at {actual} tokens (reasoning: {reason}) at the model's native cap. Lower /reasoning or split the task."
+                ),
+                (None, Some(actual), None) => trf!(
+                    "{error} Сервер остановил генерацию на {actual} токенах по собственному потолку модели. Снизь уровень рассуждений в /reasoning или разбей задачу.",
+                    "{error} Server stopped at {actual} tokens at the model's native cap. Lower /reasoning or split the task."
+                ),
+                (None, None, _) => trf!(
+                    "{error} Провайдер достиг собственного лимита вывода модели. Снизь уровень рассуждений в /reasoning или разбей задачу.",
+                    "{error} The provider hit the model's native output cap. Lower /reasoning or split the task."
                 ),
             };
             anyhow::anyhow!("{detail}")

@@ -2,15 +2,18 @@
 use super::{
     clip,
     input::{HitMap, HitTarget},
-    layout::{Rect, StartLayout},
+    layout::{HeroSize, Rect, StartLayout},
     motion, put_line,
     render::{self, Line, Style},
 };
 use crate::native::appearance::Appearance;
 use std::{
+    collections::HashMap,
     fs,
     io::{self, Read as _},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -50,7 +53,7 @@ pub(super) struct HeroContext<'a> {
 
 /// Reads the current git branch or short detached commit hash directly from `.git/HEAD`
 /// (supporting worktree/submodule `.git` files) without spawning an external `git` process.
-pub(super) fn detect_git_branch(dir: &Path) -> Option<String> {
+pub(in crate::native) fn detect_git_branch(dir: &Path) -> Option<String> {
     let mut current = Some(dir);
     for _ in 0..16 {
         let base = current?;
@@ -70,6 +73,30 @@ pub(super) fn detect_git_branch(dir: &Path) -> Option<String> {
         current = base.parent();
     }
     None
+}
+
+/// Cached variant of `detect_git_branch` with a 2-second per-directory TTL so tab switches
+/// and main-loop iterations avoid repeated `.git/HEAD` filesystem walks.
+pub(in crate::native) fn cached_git_branch(dir: &Path) -> Option<String> {
+    type BranchCache = HashMap<PathBuf, (Instant, Option<String>)>;
+    const TTL: Duration = Duration::from_secs(2);
+    static CACHE: OnceLock<Mutex<BranchCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(guard) = cache.lock()
+        && let Some((ts, branch)) = guard.get(dir)
+        && now.saturating_duration_since(*ts) < TTL
+    {
+        return branch.clone();
+    }
+    let branch = detect_git_branch(dir);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 64 {
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) < TTL);
+        }
+        guard.insert(dir.to_path_buf(), (now, branch.clone()));
+    }
+    branch
 }
 
 fn resolve_gitdir_head(base: &Path, dot_git_file: &Path) -> Option<PathBuf> {
@@ -128,7 +155,7 @@ fn read_capped(path: &Path, cap: u64) -> Option<String> {
 }
 
 pub(super) fn chips_for_width(width: usize, recovery: bool, planning: bool) -> Vec<StartChip> {
-    let specs: Vec<(&'static str, &str)> = if recovery {
+    let mut specs: Vec<(&'static str, &str)> = if recovery {
         vec![
             ("/help", tr!("Справка", "Help")),
             ("/theme", tr!("Тема", "Theme")),
@@ -149,6 +176,13 @@ pub(super) fn chips_for_width(width: usize, recovery: bool, planning: bool) -> V
             ("/sessions", tr!("Недавние", "Recent")),
         ]
     };
+    // On wide/fullscreen start screens, surface extra quick-access actions cleanly.
+    if !recovery && width >= 102 {
+        specs.push(("/search", tr!("Поиск", "Search")));
+        if !planning && width >= 118 {
+            specs.push(("/model", tr!("Модель", "Model")));
+        }
+    }
 
     let all: Vec<StartChip> = specs
         .into_iter()
@@ -227,7 +261,11 @@ fn workspace_line(directory: &Path, branch: Option<&str>, max_w: usize) -> Line 
         .filter(|name| !name.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| crate::folders::display(directory));
-    line.push(clip(&folder, max_w.min(28)), Style::fg(render::FG).bold());
+    let folder_cap = if max_w >= 72 { 40 } else { 28 };
+    line.push(
+        clip(&folder, max_w.min(folder_cap)),
+        Style::fg(render::FG).bold(),
+    );
     if let Some(branch) = branch {
         let branch_part = format!(" ⎇ {branch}");
         if line.width() + branch_part.width() <= max_w {
@@ -313,18 +351,18 @@ fn update_notice_line(version: &str, max_w: usize, hovered: bool) -> Option<(Lin
 }
 
 /// Draws the Focus Studio hero block above the centered composer.
-/// Returns `Some((x, y))` for `logo_rect` when the built-in half-block `K—` mark was drawn.
+/// Returns `Some((x, y, large))` for `logo_rect` when the built-in half-block `K—` mark was drawn.
 pub(super) fn draw_hero(
     out: &mut Vec<u8>,
     ctx: &HeroContext<'_>,
     hits: &mut HitMap,
-) -> io::Result<Option<(usize, usize)>> {
+) -> io::Result<Option<(usize, usize, bool)>> {
     let x = usize::from(ctx.layout.hero.x);
     let y = usize::from(ctx.layout.hero.y);
     let w = usize::from(ctx.layout.hero.w);
     let update_hovered = ctx.hovered_id == Some(START_UPDATE_ID);
 
-    if ctx.layout.compact_hero {
+    if ctx.layout.hero_size == HeroSize::Compact {
         let mut top_line = brand_line(ctx);
         if let Some(version) = ctx.available_update {
             let remaining = w.saturating_sub(top_line.width() + 2);
@@ -357,22 +395,42 @@ pub(super) fn draw_hero(
         return Ok(None);
     }
 
+    let is_large = ctx.layout.hero_size == HeroSize::Large;
     let custom_logo = ctx
         .appearance
         .map(|appearance| &appearance.layout().logo)
         .filter(|rows| !rows.is_empty());
-    let (mark_lines, logo_rect) = if let Some(rows) = custom_logo {
+    let (mark_lines, mark_w, mark_y_offset, logo_rect) = if let Some(rows) = custom_logo {
         let lines = (0..8)
             .map(|i| Line::of(rows.get(i).map_or("", String::as_str), Style::brand()))
             .collect();
-        (lines, None)
+        let y_off = if is_large { 2 } else { 0 };
+        (lines, 16usize, y_off, None)
+    } else if is_large {
+        let active = ctx.animate_logo && motion::logo_shimmer_active(ctx.phase);
+        (
+            render::logo_large_at(active.then_some(ctx.phase)),
+            24usize,
+            0usize,
+            Some((x, y, true)),
+        )
     } else {
         let active = ctx.animate_logo && motion::logo_shimmer_active(ctx.phase);
-        (render::logo_at(active.then_some(ctx.phase)), Some((x, y)))
+        (
+            render::logo_at(active.then_some(ctx.phase)),
+            16usize,
+            0usize,
+            Some((x, y, false)),
+        )
     };
 
-    let info_x = x + 19;
-    let info_w = w.saturating_sub(19);
+    let info_gap = if is_large && custom_logo.is_none() {
+        4
+    } else {
+        3
+    };
+    let info_x = x + mark_w + info_gap;
+    let info_w = w.saturating_sub(mark_w + info_gap);
     let brand = brand_line(ctx);
     let workspace = workspace_line(ctx.directory, ctx.branch, info_w);
     let env = environment_line(ctx.info, ctx.recovery, info_w);
@@ -381,24 +439,25 @@ pub(super) fn draw_hero(
         .and_then(|ver| update_notice_line(ver, info_w, update_hovered));
 
     for (row, mark_line) in mark_lines.iter().enumerate() {
-        put_line(out, x, y + row, mark_line, 16)?;
-        if info_w > 0 {
-            match row {
-                2 => put_line(out, info_x, y + row, &brand, info_w)?,
-                3 => put_line(out, info_x, y + row, &workspace, info_w)?,
-                4 => put_line(out, info_x, y + row, &env, info_w)?,
-                5 => {
-                    if let Some((badge, bw)) = &update_badge {
-                        put_line(out, info_x, y + row, badge, info_w)?;
-                        hits.push(
-                            Rect::new(info_x as u16, (y + row) as u16, *bw as u16, 1),
-                            START_UPDATE_ID,
-                            HitTarget::StartAction("/update"),
-                        );
-                    }
-                }
-                _ => {}
-            }
+        put_line(out, x, y + mark_y_offset + row, mark_line, mark_w)?;
+    }
+
+    if info_w > 0 {
+        let (brand_row, ws_row, env_row, badge_row) = if is_large {
+            (3usize, 5usize, 7usize, 9usize)
+        } else {
+            (2usize, 3usize, 4usize, 5usize)
+        };
+        put_line(out, info_x, y + brand_row, &brand, info_w)?;
+        put_line(out, info_x, y + ws_row, &workspace, info_w)?;
+        put_line(out, info_x, y + env_row, &env, info_w)?;
+        if let Some((badge, bw)) = &update_badge {
+            put_line(out, info_x, y + badge_row, badge, info_w)?;
+            hits.push(
+                Rect::new(info_x as u16, (y + badge_row) as u16, *bw as u16, 1),
+                START_UPDATE_ID,
+                HitTarget::StartAction("/update"),
+            );
         }
     }
     Ok(logo_rect)
@@ -532,5 +591,12 @@ mod tests {
         let plan = chips_for_width(88, false, true);
         assert_eq!(plan[0].cmd, "/plan cancel");
         assert!(plan.iter().all(|c| c.cmd != "/plugins"));
+
+        let ultrawide = chips_for_width(124, false, false);
+        assert!(ultrawide.iter().any(|c| c.cmd == "/search"));
+        assert!(ultrawide.iter().any(|c| c.cmd == "/model"));
+
+        let plan_wide = chips_for_width(110, false, true);
+        assert!(plan_wide.iter().any(|c| c.cmd == "/search"));
     }
 }

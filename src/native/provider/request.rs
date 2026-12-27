@@ -19,6 +19,7 @@ pub(in crate::native) struct RequestMode {
     pub(in crate::native) diagnose: bool,
     pub(in crate::native) planning: bool,
     pub(in crate::native) worker: bool,
+    pub(in crate::native) greeting: bool,
     pub(in crate::native) delegate_limit: u8,
     pub(in crate::native) desktop: bool,
     pub(in crate::native) headless: bool,
@@ -26,6 +27,8 @@ pub(in crate::native) struct RequestMode {
     pub(in crate::native) browser: bool,
     pub(in crate::native) search: bool,
     pub(in crate::native) mcp: bool,
+    pub(in crate::native) sandbox_network: bool,
+    pub(in crate::native) direct_shell: super::super::settings::DirectShellMode,
 }
 
 impl Default for RequestMode {
@@ -34,6 +37,7 @@ impl Default for RequestMode {
             diagnose: false,
             planning: false,
             worker: false,
+            greeting: false,
             delegate_limit: 2,
             desktop: cfg!(windows),
             headless: false,
@@ -41,6 +45,8 @@ impl Default for RequestMode {
             browser: true,
             search: true,
             mcp: true,
+            sandbox_network: false,
+            direct_shell: super::super::settings::DirectShellMode::Ask,
         }
     }
 }
@@ -59,6 +65,8 @@ impl State {
             delegate_limit: self.settings.delegate_limit(provider.connection.id),
             desktop: cfg!(windows) && self.settings.desktop,
             search: self.web.enabled(),
+            sandbox_network: self.settings.sandbox_network,
+            direct_shell: self.settings.direct_shell,
             ..Default::default()
         }
     }
@@ -313,15 +321,17 @@ pub(in crate::native) fn apply_reasoning(provider: &Provider, body: &mut Value) 
             "Для xhigh или max выбери адаптивный режим Anthropic",
             "Select Anthropic adaptive mode for xhigh or max"
         ))?;
-        ensure!(
-            provider.output_limit() > budget,
-            trf!(
-                "Лимит выхода {} должен быть больше бюджета reasoning {}",
-                "Output limit {} must be greater than the reasoning budget {}",
-                provider.output_limit(),
-                budget
-            )
-        );
+        if let Some(limit) = provider.explicit_output_limit() {
+            ensure!(
+                limit > budget,
+                trf!(
+                    "Лимит выхода {} должен быть больше бюджета reasoning {}",
+                    "Output limit {} must be greater than the reasoning budget {}",
+                    limit,
+                    budget
+                )
+            );
+        }
         body["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
     } else if provider.responses() {
         body["reasoning"] = json!({"effort":level,"summary":"auto"});
@@ -389,7 +399,8 @@ pub(in crate::native) fn prepare_work_request_with_extensions(
         .map(|message| message.content.len())
         .sum();
     if total > compact::HISTORY_BYTES {
-        return Err(compact::HistoryTooLarge.into());
+        let estimated = u32::try_from(total.div_ceil(4)).unwrap_or(u32::MAX);
+        return Err(compact::HistoryTooLarge(estimated).into());
     }
     if let Some(last_user) = history
         .iter()
@@ -429,7 +440,7 @@ pub(in crate::native) fn prepare_work_request_with_extensions(
         ("chat/completions", body)
     };
     apply_reasoning(provider, &mut body)?;
-    if !provider.chat_only {
+    if !provider.chat_only && !mode.greeting {
         if provider.responses() {
             body["parallel_tool_calls"] = json!(false);
         }
@@ -484,6 +495,11 @@ pub(in crate::native) fn input_estimate(request: &Result<RequestPlan>) -> Option
                 error
                     .downcast_ref::<OutputSpaceExceeded>()
                     .map(|exceeded| exceeded.estimated)
+            })
+            .or_else(|| {
+                error
+                    .downcast_ref::<compact::HistoryTooLarge>()
+                    .map(|exceeded| exceeded.0)
             }),
     }
 }
@@ -538,8 +554,71 @@ pub(super) fn output_field(provider: &Provider) -> &'static str {
     }
 }
 
+/// Fixed estimated byte-equivalent per vision image block (4096 bytes / 4 = 1024 tokens,
+/// matching `draft::estimated_extra_tokens`), preventing 100-500x inflation from raw base64 data.
+pub(in crate::native) const IMAGE_ESTIMATED_BYTES: usize = 4096;
+
+fn is_image_block(map: &serde_json::Map<String, Value>) -> bool {
+    matches!(
+        map.get("type").and_then(Value::as_str),
+        Some("image" | "input_image" | "image_url")
+    )
+}
+
+/// Counts escaped JSON bytes without allocating a serialized string, replacing inline
+/// vision image blocks (base64 payloads) with `IMAGE_ESTIMATED_BYTES`.
+pub(in crate::native) fn estimated_json_bytes(value: &Value) -> usize {
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    fn walk(value: &Value, total: &mut usize) {
+        match value {
+            Value::Object(map) => {
+                if is_image_block(map) {
+                    *total = total.saturating_add(IMAGE_ESTIMATED_BYTES);
+                    return;
+                }
+                *total = total.saturating_add(2);
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        *total = total.saturating_add(1);
+                    }
+                    let mut c = Counter(0);
+                    let _ = serde_json::to_writer(&mut c, k);
+                    *total = total.saturating_add(c.0).saturating_add(1);
+                    walk(v, total);
+                }
+            }
+            Value::Array(arr) => {
+                *total = total.saturating_add(2);
+                for (i, item) in arr.iter().enumerate() {
+                    if i > 0 {
+                        *total = total.saturating_add(1);
+                    }
+                    walk(item, total);
+                }
+            }
+            leaf => {
+                let mut c = Counter(0);
+                let _ = serde_json::to_writer(&mut c, leaf);
+                *total = total.saturating_add(c.0);
+            }
+        }
+    }
+    let mut total = 0usize;
+    walk(value, &mut total);
+    total
+}
+
 pub(in crate::native) fn constrain_request(provider: &Provider, body: &mut Value) -> Result<u32> {
-    let input_tokens = u32::try_from(body.to_string().len().div_ceil(4))
+    let input_tokens = u32::try_from(estimated_json_bytes(body).div_ceil(4))
         .unwrap_or(u32::MAX)
         .saturating_add(128);
     let limit = provider.input_limit();
@@ -551,23 +630,46 @@ pub(in crate::native) fn constrain_request(provider: &Provider, body: &mut Value
         .into());
     }
     let field = output_field(provider);
-    let requested = body[field]
+    let body_requested = body[field]
         .as_u64()
-        .and_then(|number| u32::try_from(number).ok())
-        .unwrap_or(provider.output_limit());
-    let output = available_output(provider.context_limit(), limit, requested, input_tokens);
+        .and_then(|number| u32::try_from(number).ok());
     let reasoning_budget = body["thinking"]["budget_tokens"]
         .as_u64()
         .unwrap_or_default() as u32;
-    if output <= reasoning_budget {
-        return Err(OutputSpaceExceeded {
-            estimated: input_tokens,
-            available: output,
-            reasoning_budget,
+    let headroom = provider.context_limit().saturating_sub(input_tokens);
+    match body_requested.or_else(|| provider.explicit_output_limit()) {
+        Some(requested) => {
+            let output = available_output(provider.context_limit(), limit, requested, input_tokens);
+            if output <= reasoning_budget {
+                return Err(OutputSpaceExceeded {
+                    estimated: input_tokens,
+                    available: output,
+                    reasoning_budget,
+                }
+                .into());
+            }
+            body[field] = json!(output);
         }
-        .into());
+        None => {
+            if headroom <= reasoning_budget {
+                return Err(OutputSpaceExceeded {
+                    estimated: input_tokens,
+                    available: headroom,
+                    reasoning_budget,
+                }
+                .into());
+            }
+            // Anthropic Messages requires `max_tokens`; OpenAI Chat/Responses use the
+            // model's native max output when omitted.
+            if provider.anthropic() {
+                let target = headroom
+                    .min(64_000)
+                    .max(reasoning_budget.saturating_add(1024))
+                    .min(headroom);
+                body[field] = json!(target);
+            }
+        }
     }
-    body[field] = json!(output);
     Ok(input_tokens)
 }
 

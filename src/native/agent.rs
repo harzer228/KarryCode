@@ -10,6 +10,13 @@ struct UserSubmission {
     draft: Option<draft::Draft>,
 }
 
+pub(super) struct WorkspaceEnv {
+    pub(super) skills: skills::Catalog,
+    pub(super) registry: extensions::Registry,
+    pub(super) packs: Vec<(String, appearance::Appearance)>,
+    pub(super) hub: mcp::Hub,
+}
+
 pub(super) struct Agent<'a> {
     pub(super) hub: mcp::Hub,
     pub(super) skills: skills::Catalog,
@@ -37,6 +44,10 @@ pub(super) struct Agent<'a> {
     pub(super) pending_cd: Option<PathBuf>,
     pub(super) pending_new_tab_cd: Option<PathBuf>,
     pub(super) pending_tab_cmd: Option<tabs::TabCommand>,
+    pub(super) pending_open_session: Option<usize>,
+    pub(super) pending_delete_session: Option<usize>,
+    pub(super) pending_message_action: Option<(usize, ui::MessageAction)>,
+    pub(super) resend_prompt: Option<String>,
     pub(super) index: usize,
     pub(super) session_id: u128,
     pub(super) title: Option<String>,
@@ -65,6 +76,8 @@ pub(super) struct Agent<'a> {
     pub(super) plugins: plugins::Session,
     pub(super) registry: extensions::Registry,
     pub(super) packs: Vec<(String, appearance::Appearance)>,
+    pub(super) workspace_pool: std::collections::HashMap<PathBuf, WorkspaceEnv>,
+    pub(super) tab_sync_sigs: std::collections::HashMap<u128, u64>,
     pub(super) last_check: Option<String>,
     pub(super) last_config_error: Option<String>,
     pub(super) last_project_warning: Option<String>,
@@ -348,6 +361,10 @@ impl<'a> Agent<'a> {
             pending_cd: None,
             pending_new_tab_cd: None,
             pending_tab_cmd: None,
+            pending_open_session: None,
+            pending_delete_session: None,
+            pending_message_action: None,
+            resend_prompt: None,
             browser,
             browser_enabled,
             bundle,
@@ -371,6 +388,8 @@ impl<'a> Agent<'a> {
             last_project_warning,
             model_files,
             packs,
+            workspace_pool: std::collections::HashMap::new(),
+            tab_sync_sigs: std::collections::HashMap::new(),
             plan,
             planning,
             preview,
@@ -411,7 +430,13 @@ impl<'a> Agent<'a> {
             if let Some(bg) = self.bg_turns.remove(&self.session_id) {
                 self.sync_tab_bar();
                 let turn_mode = bg.turn_mode;
-                let turn_provider = bg.resolved.provider.clone();
+                let mut turn_provider = bg.resolved.provider.clone();
+                if let Ok(Some(effective)) =
+                    self.resolve_effective(self.directory.as_path(), self.screen.dialog_mode())
+                {
+                    turn_provider.reasoning = effective.provider.reasoning;
+                }
+                sync_limits(&mut self.screen, &turn_provider);
                 let outcome = self.resume_background_turn(bg)?;
                 self.handle_turn_outcome(turn_mode, &turn_provider, outcome)?;
                 continue;
@@ -454,6 +479,7 @@ impl<'a> Agent<'a> {
                 save(self.profile.work.path(), &self.state)?;
                 self.profile.save_background()?;
             }
+            let mcp_tools = self.hub.tools();
             let label = if let Ok(Some(resolved)) = displayed_resolved {
                 let provider = resolved.provider;
                 sync_limits(&mut self.screen, &provider);
@@ -463,16 +489,7 @@ impl<'a> Agent<'a> {
                 mode.headless = self.screen.is_headless();
                 mode.creator = self.authoring && !self.diagnose && !self.planning;
                 mode.browser = self.browser_enabled;
-                mode.mcp = !self.hub.tools().is_empty();
-                let extra = turn_context(
-                    &self.skills,
-                    &self.hub,
-                    directory,
-                    self.screen.permission_mode(),
-                    &self.plan,
-                    mode,
-                    &preferences,
-                );
+                mode.mcp = !mcp_tools.is_empty();
                 let tools = self.registry.tools(mode);
                 let mut mention_sources: Vec<ui::MentionSource> = self
                     .skills
@@ -510,35 +527,50 @@ impl<'a> Agent<'a> {
                             description: ext.description.clone(),
                         });
                     }
-                    for mcp_tool in self.hub.tools() {
+                    for mcp_tool in &mcp_tools {
                         let desc = if mcp_tool.description.is_empty() {
-                            mcp_tool.server
+                            mcp_tool.server.clone()
                         } else {
                             format!("{} · {}", mcp_tool.server, mcp_tool.description)
                         };
                         mention_sources.push(ui::MentionSource {
                             kind: ui::MentionKind::McpTool,
-                            name: mcp_tool.name,
+                            name: mcp_tool.name.clone(),
                             description: desc,
                         });
                     }
                 }
                 self.screen.sync_mentions(mention_sources);
-                let request = prepare_work_request_with_extensions(
+                let sync_sig = self.idle_sync_signature(
+                    directory,
                     &provider,
-                    &self.history,
                     mode,
-                    &extra,
-                    &self.wire,
+                    &preferences,
                     &tools,
+                    &mcp_tools,
                 );
-                self.screen.sync_request(&request, &provider, &self.history);
+                let cached_ok = self.tab_sync_sigs.get(&self.session_id) == Some(&sync_sig)
+                    && self.screen.has_synced_context();
+                if !cached_ok {
+                    let extra = self.build_turn_context(directory, &self.plan, mode, &preferences);
+                    let request = prepare_work_request_with_extensions(
+                        &provider,
+                        &self.history,
+                        mode,
+                        &extra,
+                        &self.wire,
+                        &tools,
+                    );
+                    self.screen.sync_request(&request, &provider, &self.history);
+                    self.tab_sync_sigs.insert(self.session_id, sync_sig);
+                }
                 format!(
                     "{} / {}",
                     provider.connection.display_name(&self.state.connections),
                     provider.model
                 )
             } else {
+                self.tab_sync_sigs.remove(&self.session_id);
                 self.screen.set_limits(0, 0, 0, Reasoning::ProviderDefault);
                 self.screen.set_input_estimate(None);
                 let mut mention_sources: Vec<ui::MentionSource> = self
@@ -557,7 +589,7 @@ impl<'a> Agent<'a> {
                         planning: self.planning,
                         browser: self.browser_enabled,
                         search: self.state.web.enabled(),
-                        mcp: !self.hub.tools().is_empty(),
+                        mcp: !mcp_tools.is_empty(),
                         desktop: cfg!(windows) && self.state.settings.desktop,
                         ..RequestMode::default()
                     };
@@ -591,24 +623,33 @@ impl<'a> Agent<'a> {
                 !self.bg_turns.is_empty() || !self.pending_titles.is_empty(),
             );
             self.sync_tab_bar();
-            let input_opt = loop {
-                let input = self
-                    .screen
-                    .input(&self.history, &label, directory, self.diagnose)?;
-                if input.as_deref().and_then(tabs::parse_control) != Some(tabs::TabCommand::PollBg)
-                {
-                    break input;
+            let input_opt = if let Some(resend) = self.resend_prompt.take() {
+                Some(resend)
+            } else {
+                loop {
+                    let input =
+                        self.screen
+                            .input(&self.history, &label, directory, self.diagnose)?;
+                    if input.as_deref().and_then(tabs::parse_control)
+                        != Some(tabs::TabCommand::PollBg)
+                    {
+                        break input;
+                    }
+                    if self.poll_background_turns()? {
+                        self.sync_tab_bar();
+                    } else {
+                        self.screen.resume_bg_poll = true;
+                    }
+                    self.screen.set_background_active(
+                        !self.bg_turns.is_empty() || !self.pending_titles.is_empty(),
+                    );
                 }
-                if self.poll_background_turns()? {
-                    self.sync_tab_bar();
-                } else {
-                    self.screen.resume_bg_poll = true;
-                }
-                self.screen.set_background_active(
-                    !self.bg_turns.is_empty() || !self.pending_titles.is_empty(),
-                );
             };
             self.flush_default_permission()?;
+            if let Some((msg_idx, action)) = self.screen.take_message_action() {
+                self.apply_message_action(msg_idx, action, directory)?;
+                continue;
+            }
             let Some(mut input) = input_opt else {
                 break;
             };
@@ -730,7 +771,7 @@ impl<'a> Agent<'a> {
             let turn_mode = self.screen.dialog_mode();
             self.reload_models()?;
             let resolved = self.resolve_effective(directory, turn_mode);
-            let mut turn_resolved = match resolved {
+            let turn_resolved = match resolved {
                 Ok(Some(resolved)) => resolved,
                 Err(error) => {
                     chat_error(
@@ -789,21 +830,45 @@ impl<'a> Agent<'a> {
                 continue;
             };
             let UserSubmission {
-                content,
-                display,
-                parts: user_parts,
+                mut content,
+                mut display,
+                parts: mut user_parts,
                 attachment_bytes,
                 draft: pending_draft,
             } = submission;
             if !continuing
+                && !self.recovery
+                && let Some((mode_cmd, cleaned)) = catalog::extract_inline_mode_command(&content)
+            {
+                let enable_plan = mode_cmd == "/plan";
+                if enable_plan {
+                    self.planning = true;
+                    self.proposed_plan = None;
+                    self.resume_turn = false;
+                    self.screen.set_planning(true);
+                } else if self.planning {
+                    self.planning = false;
+                    self.screen.set_planning(false);
+                }
+                if display.is_none() {
+                    display = Some(content.clone());
+                }
+                content = cleaned;
+                for part in &mut user_parts {
+                    if let draft::PreparedPart::Text(text) = part
+                        && let Some((_, cleaned_part)) = catalog::extract_inline_mode_command(text)
+                    {
+                        *text = cleaned_part;
+                    }
+                }
+            }
+            let greeting_turn = !continuing
+                && !turn_resolved.provider.chat_only
                 && user_parts
                     .iter()
                     .all(|p| matches!(p, draft::PreparedPart::Text(_)))
                 && attachment_bytes == 0
-                && prompts::greeting_only(&content)
-            {
-                turn_resolved.provider.chat_only = true;
-            }
+                && prompts::greeting_only(&content);
             let prepared_check = draft::Prepared {
                 content: content.clone(),
                 display: display.clone(),
@@ -859,25 +924,13 @@ impl<'a> Agent<'a> {
                 check_mode.creator = self.authoring && !self.diagnose && !self.planning;
                 check_mode.browser = self.browser_enabled;
                 check_mode.mcp = !self.hub.tools().is_empty();
-                let check_extra = turn_context(
-                    &self.skills,
-                    &self.hub,
-                    directory,
-                    self.screen.permission_mode(),
-                    &self.plan,
-                    check_mode,
-                    &preferences,
-                );
+                let check_extra =
+                    self.build_turn_context(directory, &self.plan, check_mode, &preferences);
                 let check_tools =
                     if turn_provider.chat_only || self.state.settings.extensions.is_empty() {
                         Vec::new()
                     } else {
-                        extensions::Registry::load(
-                            self.root,
-                            directory,
-                            &self.state.settings.extensions,
-                        )
-                        .tools(check_mode)
+                        self.registry.tools(check_mode)
                     };
                 let precheck = prepare_work_request_with_extensions(
                     &turn_provider,
@@ -910,7 +963,7 @@ impl<'a> Agent<'a> {
             self.screen.set_turn_model(&turn_provider.model);
             self.maybe_spawn_tab_title(&turn_resolved.provider);
 
-            let outcome = self.run_turn(&turn_resolved, turn_mode, &label)?;
+            let outcome = self.run_turn(&turn_resolved, turn_mode, &label, greeting_turn)?;
             self.handle_turn_outcome(turn_mode, &turn_provider, outcome)?;
         }
         // A submitted prompt remains part of its session even if the user
@@ -942,6 +995,40 @@ impl<'a> Agent<'a> {
                     self.handle_tab_command(tab_cmd)?;
                 }
             }
+            turn::TurnOutcome::ParkedOpenSession(session_index) => {
+                if session_index < self.state.sessions.len() {
+                    self.open_session_tab(session_index)?;
+                }
+            }
+            turn::TurnOutcome::ParkedCommand(cmd) => {
+                let label = turn_provider.model.clone();
+                let conn = Some(turn_provider.connection.id);
+                let _ = self.command(&cmd, &label, conn)?;
+            }
+            turn::TurnOutcome::ParkedFork { index } => {
+                let dir = self.directory.clone();
+                self.fork_conversation(Some(index), &dir)?;
+            }
+            turn::TurnOutcome::DeleteActiveSession {
+                session_index,
+                settings_changed,
+            } => {
+                self.tabs.set_busy(self.session_id, false);
+                self.finish_turn(turn_mode, turn_provider, settings_changed)?;
+                let dir = self.directory.clone();
+                let _ = self.delete_session(session_index, &dir)?;
+            }
+            turn::TurnOutcome::MessageAction {
+                index,
+                action,
+                settings_changed,
+            } => {
+                self.tabs.set_busy(self.session_id, false);
+                self.screen.return_queued_to_draft();
+                self.finish_turn(turn_mode, turn_provider, settings_changed)?;
+                let dir = self.directory.clone();
+                self.apply_message_action(index, action, &dir)?;
+            }
             turn::TurnOutcome::Finished {
                 settings_changed,
                 succeeded,
@@ -953,9 +1040,20 @@ impl<'a> Agent<'a> {
                     self.screen.return_queued_to_draft();
                 }
                 self.finish_turn(turn_mode, turn_provider, settings_changed)?;
-                if std::mem::take(&mut self.close_after_turn) {
+                if let Some(del_idx) = self.pending_delete_session.take() {
+                    self.pending_open_session = None;
+                    self.pending_tab_cmd = None;
+                    self.close_after_turn = false;
+                    let dir = self.directory.clone();
+                    let _ = self.delete_session(del_idx, &dir)?;
+                } else if std::mem::take(&mut self.close_after_turn) {
+                    self.pending_open_session = None;
                     self.pending_tab_cmd = None;
                     self.handle_tab_command(tabs::TabCommand::CloseActive)?;
+                } else if let Some(open_idx) = self.pending_open_session.take() {
+                    if open_idx < self.state.sessions.len() {
+                        self.open_session_tab(open_idx)?;
+                    }
                 } else if let Some(tab_cmd) = self.pending_tab_cmd.take() {
                     self.handle_tab_command(tab_cmd)?;
                 } else if let Some(next_dir) = self.pending_cd.take() {
@@ -1128,6 +1226,7 @@ impl<'a> Agent<'a> {
                 self.runtime.retire(bg.op_key);
                 self.tabs.set_busy(sid, false);
                 if let Some(tab) = self.tab_states.get_mut(&sid) {
+                    tab.images.clear();
                     let measured = bg.measurement(&reply);
                     let bg_receipt =
                         tab.ui
@@ -1166,6 +1265,7 @@ impl<'a> Agent<'a> {
                 self.runtime.retire(bg.op_key);
                 self.tabs.set_busy(sid, false);
                 if let Some(tab) = self.tab_states.get_mut(&sid) {
+                    tab.images.clear();
                     tab.ui.stop_background(bg.op_key);
                     super::turn::save_partial_reply(&mut tab.history, output);
                     if !bg.canceled.load(Ordering::Relaxed) {
@@ -1183,13 +1283,34 @@ impl<'a> Agent<'a> {
                     tab.resume_turn = true;
                 }
             }
-            save_needed |= self.sync_background_session(sid);
+            save_needed |= self.sync_background_session(sid) | bg.settings_changed;
         }
         if save_needed && !self.recovery {
             save(self.profile.work.path(), &self.state)?;
             self.profile.save_background()?;
         }
         Ok(changed)
+    }
+
+    fn resolve_dir_for_session(&self, session: &Session) -> (PathBuf, bool) {
+        if let Some(dir) = commands::resolve_session_directory(&self.bundle, session) {
+            (dir, false)
+        } else {
+            (self.directory.clone(), !session.project.is_empty())
+        }
+    }
+
+    fn sync_start_info(&mut self) {
+        let dir = self.directory.clone();
+        self.screen.set_start_info(ui::StartInfo {
+            plugins: if self.recovery {
+                Vec::new()
+            } else {
+                extensions::plugins::enabled_ids(&self.state.settings.plugins, &dir)
+            },
+            mcp_count: self.hub.statuses().iter().filter(|s| s.running).count(),
+            skills_count: self.skills.skills.len(),
+        });
     }
 
     /// Persist the owning tab, including its first turn, without changing the
@@ -1201,8 +1322,20 @@ impl<'a> Agent<'a> {
         if tab.temporary || self.recovery {
             return false;
         }
-        let (project, portable) = project_location(&self.bundle, &tab.directory);
         let existing_idx = self.find_session_index(sid);
+        let (project, portable) = existing_idx
+            .and_then(|idx| {
+                let prev = &self.state.sessions[idx];
+                // If the saved session folder was missing on disk (fallback), do not overwrite it.
+                if !prev.project.is_empty()
+                    && commands::resolve_session_directory(&self.bundle, prev).is_none()
+                {
+                    Some((prev.project.clone(), prev.portable))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| project_location(&self.bundle, &tab.directory));
         let now = now_unix_secs();
         let (created_at, archived, archived_at) = existing_idx
             .map(|idx| {
@@ -1377,16 +1510,20 @@ impl<'a> Agent<'a> {
 
     pub(super) fn activate_tab_state(&mut self, id: u128) -> Result<()> {
         let def_mode = self.state.settings.default_permission_mode;
+        let mut missing_saved_dir = false;
         let next = if let Some(saved_tab) = self.tab_states.remove(&id) {
             saved_tab
         } else if let Some(idx) = self.find_session_index(id) {
-            tabs::TabState::from_session(id, &self.state.sessions[idx], self.directory.clone())
+            let (resolved_dir, missing) = self.resolve_dir_for_session(&self.state.sessions[idx]);
+            missing_saved_dir = missing;
+            tabs::TabState::from_session(id, &self.state.sessions[idx], resolved_dir)
                 .with_permission_mode(def_mode)
         } else {
             tabs::TabState::fresh(id, self.directory.clone(), self.recovery)
                 .with_permission_mode(def_mode)
         };
-        let dir_changed = next.directory != self.directory;
+        let old_directory = self.directory.clone();
+        let dir_changed = next.directory != old_directory;
         #[cfg(windows)]
         {
             self.desktop_access = next.desktop_access;
@@ -1420,26 +1557,63 @@ impl<'a> Agent<'a> {
         self.runtime.set_active_session(self.session_id);
         if let Some(note) = self.runtime.take_notification(self.session_id) {
             self.screen.notice(&note);
+        } else if missing_saved_dir {
+            self.screen.notice(tr!(
+                "Папка сессии не найдена — открыта текущая папка.",
+                "Session folder not found — opened in current folder."
+            ));
         }
         self.screen.set_planning(self.planning);
         self.screen.set_temporary(self.temporary);
         if let Some(idx) = self.find_session_index(self.session_id) {
             self.index = idx;
         }
-        if dir_changed && !self.recovery {
-            self.skills = skills::discover(&self.directory, self.root);
-            self.registry = extensions::Registry::load(
-                self.root,
-                &self.directory,
-                &self.state.settings.extensions,
-            );
-            self.registry.skills(&mut self.skills);
-            if !self.safe_ui {
-                self.packs = self.registry.appearances();
-                restore_appearance(&mut self.screen, &self.packs, &self.state.settings)?;
+        if dir_changed {
+            *self.workspace = self.directory.clone();
+            self.last_project_warning = None;
+            if !self.recovery {
+                let next_env = if let Some(cached) = self.workspace_pool.remove(&self.directory) {
+                    cached
+                } else {
+                    let mut skills = skills::discover(&self.directory, self.root);
+                    let registry = extensions::Registry::load(
+                        self.root,
+                        &self.directory,
+                        &self.state.settings.extensions,
+                    );
+                    registry.skills(&mut skills);
+                    let packs = if self.safe_ui {
+                        Vec::new()
+                    } else {
+                        registry.appearances()
+                    };
+                    let hub = mcp::Hub::load(&self.directory);
+                    WorkspaceEnv {
+                        skills,
+                        registry,
+                        packs,
+                        hub,
+                    }
+                };
+                let prev_env = WorkspaceEnv {
+                    skills: std::mem::replace(&mut self.skills, next_env.skills),
+                    registry: std::mem::replace(&mut self.registry, next_env.registry),
+                    packs: std::mem::replace(&mut self.packs, next_env.packs),
+                    hub: std::mem::replace(&mut self.hub, next_env.hub),
+                };
+                if !old_directory.as_os_str().is_empty() {
+                    self.workspace_pool.insert(old_directory, prev_env);
+                }
+                if !self.safe_ui {
+                    restore_appearance(&mut self.screen, &self.packs, &self.state.settings)?;
+                }
+                self.prune_workspace_pool();
             }
-            self.hub = mcp::Hub::load(&self.directory);
         }
+        let cur_dir = self.directory.clone();
+        self.screen.sync_overview(&self.plan, &cur_dir);
+        self.screen.set_overview_mcp(self.hub.statuses());
+        self.sync_start_info();
         Ok(())
     }
 
@@ -1458,22 +1632,34 @@ impl<'a> Agent<'a> {
         self.stash_active_tab();
         let already_open = self.tabs.order().contains(&target_id);
         self.tabs.open(target_id);
+        let mut missing_saved_dir = false;
         if !already_open && !self.tab_states.contains_key(&target_id) {
+            let (resolved_dir, missing) =
+                self.resolve_dir_for_session(&self.state.sessions[session_idx]);
+            missing_saved_dir = missing;
             let st = tabs::TabState::from_session(
                 target_id,
                 &self.state.sessions[session_idx],
-                self.directory.clone(),
+                resolved_dir,
             )
             .with_permission_mode(self.state.settings.default_permission_mode);
             self.tab_states.insert(target_id, st);
         }
-        self.activate_tab_state(target_id)
+        self.activate_tab_state(target_id)?;
+        if missing_saved_dir {
+            self.screen.notice(tr!(
+                "Папка сессии не найдена — открыта текущая папка.",
+                "Session folder not found — opened in current folder."
+            ));
+        }
+        Ok(())
     }
 
     pub(super) fn open_new_tab_in(&mut self, directory: PathBuf) -> Result<()> {
         self.stash_active_tab();
         let id = tabs::fresh_id()?;
         self.tabs.open(id);
+        self.profile.recent.remember(&self.bundle, &directory);
         let st = tabs::TabState::fresh(id, directory, self.recovery)
             .with_permission_mode(self.state.settings.default_permission_mode);
         self.tab_states.insert(id, st);
@@ -1558,6 +1744,7 @@ impl<'a> Agent<'a> {
         };
         bg.canceled.store(true, Ordering::Relaxed);
         if let Some(tab) = self.tab_states.get_mut(&sid) {
+            tab.images.clear();
             if bg.pending_reply.is_none()
                 && let Some(state) = self.runtime.state_mut(sid)
             {
@@ -1577,7 +1764,7 @@ impl<'a> Agent<'a> {
             tab.ui.stop_background(bg.op_key);
         }
         self.runtime.clear_session(sid);
-        self.sync_background_session(sid)
+        self.sync_background_session(sid) | bg.settings_changed
     }
 
     fn close_tab_id(&mut self, target_id: u128) -> Result<()> {
@@ -1613,8 +1800,519 @@ impl<'a> Agent<'a> {
                 tab.desktop_access = Default::default();
             }
         }
+        self.tab_states
+            .retain(|&id, _| id == self.session_id || self.tabs.is_tracked(id));
+        self.tab_sync_sigs
+            .retain(|&id, _| id == self.session_id || self.tabs.is_tracked(id));
+        self.prune_workspace_pool();
         Ok(())
     }
+
+    pub(super) fn prune_workspace_pool(&mut self) {
+        if self.workspace_pool.is_empty() {
+            return;
+        }
+        let mut active_dirs: std::collections::HashSet<&Path> = std::collections::HashSet::new();
+        active_dirs.insert(self.directory.as_path());
+        for &id in self.tabs.order() {
+            if let Some(tab) = self.tab_states.get(&id) {
+                active_dirs.insert(tab.directory.as_path());
+            }
+        }
+        self.workspace_pool
+            .retain(|dir, _| active_dirs.contains(dir.as_path()));
+    }
+
+    pub(super) fn clear_workspace_pool(&mut self) {
+        self.workspace_pool.clear();
+        self.tab_sync_sigs.clear();
+    }
+
+    fn idle_sync_signature(
+        &self,
+        directory: &Path,
+        provider: &Provider,
+        mode: RequestMode,
+        preferences: &str,
+        ext_tools: &[extensions::Tool],
+        mcp_tools: &[mcp::ToolInfo],
+    ) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.session_id.hash(&mut h);
+        directory.hash(&mut h);
+        provider.connection.id.hash(&mut h);
+        std::mem::discriminant(&provider.connection.protocol).hash(&mut h);
+        provider.model.hash(&mut h);
+        provider.chat_only.hash(&mut h);
+        std::mem::discriminant(&provider.reasoning).hash(&mut h);
+        provider.context_limit().hash(&mut h);
+        provider.input_limit().hash(&mut h);
+        provider.output_limit().hash(&mut h);
+        mode.diagnose.hash(&mut h);
+        mode.planning.hash(&mut h);
+        mode.worker.hash(&mut h);
+        mode.delegate_limit.hash(&mut h);
+        mode.desktop.hash(&mut h);
+        mode.headless.hash(&mut h);
+        mode.creator.hash(&mut h);
+        mode.browser.hash(&mut h);
+        mode.search.hash(&mut h);
+        mode.mcp.hash(&mut h);
+        mode.sandbox_network.hash(&mut h);
+        (mode.direct_shell as u8).hash(&mut h);
+        (self.screen.permission_mode() as u8).hash(&mut h);
+        self.history.len().hash(&mut h);
+        let mut content_bytes = 0usize;
+        let mut attach_bytes = 0usize;
+        let mut summaries = 0usize;
+        let mut image_parts = 0usize;
+        for m in &self.history {
+            content_bytes = content_bytes.saturating_add(m.content.len());
+            attach_bytes = attach_bytes.saturating_add(m.attachment_bytes.unwrap_or(0));
+            summaries += usize::from(m.summary);
+            image_parts += m.user_parts.len();
+        }
+        content_bytes.hash(&mut h);
+        attach_bytes.hash(&mut h);
+        summaries.hash(&mut h);
+        image_parts.hash(&mut h);
+        if let Some(last) = self.history.last() {
+            last.role.hash(&mut h);
+            last.content.len().hash(&mut h);
+            if let Some(r) = last.receipt.as_ref() {
+                true.hash(&mut h);
+                r.last_request
+                    .map(|m| {
+                        (
+                            m.input,
+                            m.output,
+                            m.scope,
+                            m.input_estimated,
+                            m.has_ephemeral_images,
+                            m.reasoning,
+                        )
+                    })
+                    .hash(&mut h);
+            } else {
+                false.hash(&mut h);
+            }
+        }
+        self.wire.len().hash(&mut h);
+        for (&idx, reply) in &self.wire {
+            idx.hash(&mut h);
+            reply.calls.len().hash(&mut h);
+            reply.raw_reasoning.len().hash(&mut h);
+        }
+        self.plan.goal().hash(&mut h);
+        for step in self.plan.step_summaries() {
+            step.title.hash(&mut h);
+            step.done.hash(&mut h);
+            step.active.hash(&mut h);
+        }
+        preferences.hash(&mut h);
+        ext_tools.len().hash(&mut h);
+        for t in ext_tools {
+            t.name.hash(&mut h);
+        }
+        mcp_tools.len().hash(&mut h);
+        for t in mcp_tools {
+            t.name.hash(&mut h);
+            t.server.hash(&mut h);
+        }
+        self.skills.skills.len().hash(&mut h);
+        for s in &self.skills.skills {
+            s.name.hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Permanently deletes a saved session (safely cancelling any background turn without
+    /// re-inserting it, forgetting its tab so `Alt+T` cannot restore it, and switching away
+    /// or creating a fresh tab if it was active).
+    pub(super) fn delete_session(&mut self, session_idx: usize, _directory: &Path) -> Result<bool> {
+        let Some(session) = self.state.sessions.get(session_idx) else {
+            return Ok(false);
+        };
+        let sid = tabs::session_id(session);
+        if let Some(target_id) = sid {
+            let is_busy = self.bg_turns.contains_key(&target_id) || self.tabs.is_busy(target_id);
+            if is_busy && !self.screen.confirm_close_busy_tab()? {
+                return Ok(false);
+            }
+            if let Some(bg) = self.bg_turns.remove(&target_id) {
+                bg.canceled.store(true, Ordering::Relaxed);
+            }
+            self.pending_titles.remove(&target_id);
+            self.tab_states.remove(&target_id);
+            self.tabs.forget(target_id);
+            self.runtime.clear_session(target_id);
+        }
+        self.state.sessions.remove(session_idx);
+
+        if sid == Some(self.session_id) {
+            #[cfg(windows)]
+            {
+                self.desktop_access.end_turn();
+                self.desktop = None;
+                if self.desktop_owner == Some(self.session_id) {
+                    self.desktop_owner = None;
+                }
+                self.screen.desktop_active(false);
+            }
+            self.preview = None;
+            if let Some(next_id) = self.tabs.active() {
+                self.activate_tab_state(next_id)?;
+            } else {
+                let cur_dir = self.directory.clone();
+                let (project, portable) = project_location(&self.bundle, &cur_dir);
+                let fresh_id = tabs::fresh_id()?;
+                let now = now_unix_secs();
+                self.state.sessions.push(Session {
+                    id: Some(tabs::format_id(fresh_id)),
+                    project,
+                    portable,
+                    messages: vec![],
+                    mode: DialogMode::Agent,
+                    created_at: (now > 0).then_some(now),
+                    updated_at: (now > 0).then_some(now),
+                    ..Default::default()
+                });
+                self.tabs.open(fresh_id);
+                let st = tabs::TabState::fresh(fresh_id, cur_dir, self.recovery)
+                    .with_permission_mode(self.state.settings.default_permission_mode);
+                self.tab_states.insert(fresh_id, st);
+                self.activate_tab_state(fresh_id)?;
+            }
+        } else if let Some(idx) = self.find_session_index(self.session_id) {
+            self.index = idx;
+        }
+        self.sync_tab_bar();
+        self.prune_workspace_pool();
+        if !self.recovery {
+            save(self.profile.work.path(), &self.state)?;
+            self.profile.save_background()?;
+        }
+        self.screen
+            .notice(tr!("Сессия удалена.", "Session deleted."));
+        Ok(true)
+    }
+
+    pub(super) fn build_turn_context(
+        &self,
+        directory: &Path,
+        plan: &work_plan::WorkPlan,
+        mode: RequestMode,
+        preferences: &str,
+    ) -> String {
+        let turn_num = self
+            .history
+            .iter()
+            .filter(|msg| ui::is_user_prompt(msg))
+            .count();
+        let session_mode = if self.screen.dialog_mode() == DialogMode::Chat {
+            "chat"
+        } else if mode.planning {
+            "plan"
+        } else if mode.diagnose {
+            "diagnose"
+        } else {
+            "code"
+        };
+        let event = SessionEvent {
+            mode: session_mode,
+            turn: turn_num,
+            branch: ui::cached_git_branch(directory),
+            active_task: plan
+                .step_summaries()
+                .into_iter()
+                .find(|s| s.active)
+                .map(|s| s.title),
+        };
+        turn_context_with_event(
+            &self.skills,
+            &self.hub,
+            directory,
+            self.screen.permission_mode(),
+            plan,
+            mode,
+            preferences,
+            &event,
+        )
+    }
+
+    pub(super) fn apply_message_action(
+        &mut self,
+        msg_idx: usize,
+        action: ui::MessageAction,
+        directory: &Path,
+    ) -> Result<()> {
+        match action {
+            ui::MessageAction::Delete => {
+                self.truncate_history_from(msg_idx)?;
+                self.screen.notice(tr!(
+                    "Сообщение и последующие ответы удалены.",
+                    "Message and subsequent replies deleted."
+                ));
+            }
+            ui::MessageAction::Edit(new_text) => {
+                self.truncate_history_from(msg_idx)?;
+                self.resend_prompt = Some(new_text);
+            }
+            ui::MessageAction::Fork => {
+                self.fork_conversation(Some(msg_idx), directory)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Truncates conversation history from `idx` onward, pruning stale `wire` entries
+    /// and ephemeral turn state so subsequent provider requests stay protocol-valid.
+    pub(super) fn truncate_history_from(&mut self, idx: usize) -> Result<()> {
+        let cut = idx.min(self.history.len());
+        self.history.truncate(cut);
+        self.wire.retain(|&k, _| k < cut);
+        self.resume_turn = false;
+        self.images.clear();
+        self.tab_sync_sigs.remove(&self.session_id);
+        if cut == 0 {
+            let prev_dialog_mode = self.screen.dialog_mode();
+            let prev_permission_mode = self.screen.permission_mode();
+            self.title = None;
+            self.pending_titles.remove(&self.session_id);
+            self.plan = work_plan::WorkPlan::default();
+            self.proposed_plan = None;
+            self.planning = false;
+            self.results = project_tools::Results::default();
+            self.screen.reset_conversation();
+            self.screen.set_dialog_mode(prev_dialog_mode);
+            self.screen.set_permission_mode(prev_permission_mode);
+            self.screen.set_planning(false);
+        } else {
+            self.screen.prune_user_pastes(self.history.len());
+            self.screen.after_history_truncate();
+        }
+        if !self.temporary && !self.recovery {
+            let s_idx = self.sync_session_index();
+            self.state.sessions[s_idx].messages = self.history.clone();
+            if cut == 0 {
+                self.state.sessions[s_idx].title = None;
+                self.state.sessions[s_idx].plan = work_plan::WorkPlan::default();
+                self.state.sessions[s_idx].proposal = None;
+                self.state.sessions[s_idx].results.clear();
+                self.state.sessions[s_idx].mode = self.screen.dialog_mode();
+            }
+            self.state.sessions[s_idx].touch(now_unix_secs());
+            save(self.profile.work.path(), &self.state)?;
+            self.profile.save_background()?;
+        }
+        self.sync_tab_bar();
+        Ok(())
+    }
+
+    /// Clones the current conversation (either in full or inclusively up to the reply
+    /// following `after_user_idx`) into a new saved session and switches to its tab.
+    pub(super) fn fork_conversation(
+        &mut self,
+        after_user_idx: Option<usize>,
+        directory: &Path,
+    ) -> Result<()> {
+        if self.recovery {
+            self.screen.notice(tr!(
+                "Ветвление недоступно в безопасном запуске.",
+                "Fork is unavailable in recovery mode."
+            ));
+            return Ok(());
+        }
+        if self.history.is_empty() {
+            self.screen.notice(tr!(
+                "Нечего ответвлять — диалог пуст.",
+                "Nothing to fork — conversation is empty."
+            ));
+            return Ok(());
+        }
+        let raw_cut = match after_user_idx {
+            Some(user_idx) => fork_cut_after_user_message(&self.history, user_idx),
+            None => self.history.len(),
+        };
+        let (fork_history, fork_wire) =
+            clone_history_and_wire_up_to(&self.history, &self.wire, raw_cut);
+        if fork_history.is_empty() {
+            self.screen.notice(tr!(
+                "Нечего ответвлять — диалог пуст.",
+                "Nothing to fork — conversation is empty."
+            ));
+            return Ok(());
+        }
+        let is_full_fork = raw_cut >= self.history.len();
+
+        // Persist source session first so the original branch is safely saved.
+        if !self.temporary {
+            let s_idx = self.sync_session_index();
+            self.state.sessions[s_idx].messages = self.history.clone();
+            self.state.sessions[s_idx].title = self.title.clone();
+            self.state.sessions[s_idx].touch(now_unix_secs());
+        }
+
+        let base_title = self
+            .title
+            .as_deref()
+            .and_then(tabs::sanitize_ai_title)
+            .unwrap_or_else(|| tabs::session_title(&fork_history));
+        let fork_title = format!(
+            "{} (fork)",
+            base_title.chars().take(48).collect::<String>().trim()
+        );
+        let new_id = tabs::fresh_id()?;
+        let now = now_unix_secs();
+        let (project, portable) = project_location(&self.bundle, directory);
+        let dialog_mode = self.screen.dialog_mode();
+        let perm_mode = self.screen.permission_mode();
+        let fork_plan = if is_full_fork {
+            self.plan.clone()
+        } else {
+            work_plan::WorkPlan::default()
+        };
+        let fork_proposal = if is_full_fork {
+            self.proposed_plan.clone()
+        } else {
+            None
+        };
+        let fork_planning = is_full_fork && self.planning;
+        let fork_choice = self.choice.clone();
+        let fork_efforts = self.efforts.clone();
+        let fork_diagnose = self.diagnose;
+        let fork_browser = self.browser_enabled;
+        let fork_results = self.results.clone();
+        let fork_results_persisted = fork_results.to_persisted();
+
+        self.state.sessions.push(Session {
+            id: Some(tabs::format_id(new_id)),
+            title: Some(fork_title.clone()),
+            project,
+            portable,
+            messages: fork_history.clone(),
+            mode: dialog_mode,
+            plan: fork_plan.clone(),
+            model: fork_choice.clone(),
+            efforts: fork_efforts.clone(),
+            proposal: fork_proposal.clone(),
+            created_at: (now > 0).then_some(now),
+            updated_at: (now > 0).then_some(now),
+            archived: false,
+            archived_at: None,
+            results: fork_results_persisted,
+        });
+
+        let mut tab_ui = ui::TabUiState::fresh(new_id);
+        tab_ui.permission_mode = perm_mode;
+        tab_ui.dialog_mode = dialog_mode;
+        let tab_state = tabs::TabState {
+            #[cfg(windows)]
+            desktop_access: Default::default(),
+            session_id: new_id,
+            title: Some(fork_title),
+            history: fork_history,
+            directory: directory.to_path_buf(),
+            plan: fork_plan,
+            proposed_plan: fork_proposal,
+            planning: fork_planning,
+            diagnose: fork_diagnose,
+            temporary: false,
+            choice: fork_choice,
+            efforts: fork_efforts,
+            wire: fork_wire,
+            wire_route: self.wire_route.clone(),
+            resume_turn: false,
+            images: Vec::new(),
+            batch_undo: None,
+            undo_baseline: None,
+            baseline: writes::Baseline::default(),
+            pending_cd: None,
+            results: fork_results,
+            authoring: false,
+            last_check: None,
+            keys: events::KeyGen::for_session(new_id),
+            plugins: Default::default(),
+            browser_enabled: fork_browser,
+            ui: tab_ui,
+        };
+
+        self.stash_active_tab();
+        self.tabs.open(new_id);
+        self.tab_states.insert(new_id, tab_state);
+        self.activate_tab_state(new_id)?;
+        self.sync_tab_bar();
+        save(self.profile.work.path(), &self.state)?;
+        self.profile.save_background()?;
+        self.screen.notice(tr!(
+            "Создана ветка в новой вкладке.",
+            "Forked into a new tab."
+        ));
+        Ok(())
+    }
+}
+
+/// Computes the exclusive history slice end when forking from user message `user_idx`:
+/// includes that user message and every tool call, tool result, and AI reply until the
+/// next real user prompt (or the end of history if none follows).
+pub(super) fn fork_cut_after_user_message(history: &[Message], user_idx: usize) -> usize {
+    if user_idx >= history.len() {
+        return history.len();
+    }
+    for (idx, msg) in history.iter().enumerate().skip(user_idx + 1) {
+        if ui::is_user_prompt(msg) {
+            return idx;
+        }
+    }
+    history.len()
+}
+
+/// Clones `history[..cut]` and matching `wire` entries, trimming any trailing incomplete
+/// tool round so all three provider protocols (Chat Completions, Responses, Anthropic)
+/// stay valid on subsequent turns.
+pub(super) fn clone_history_and_wire_up_to(
+    history: &[Message],
+    wire: &WireCalls,
+    cut: usize,
+) -> (Vec<Message>, WireCalls) {
+    let mut safe_cut = cut.min(history.len());
+    let mut cloned_wire = WireCalls::new();
+    for (&start, reply) in wire {
+        if start >= safe_cut {
+            break;
+        }
+        let needed_end = start.saturating_add(reply.calls.len().saturating_mul(2));
+        if needed_end <= safe_cut {
+            cloned_wire.insert(start, reply.clone());
+        } else {
+            // Trim trailing incomplete tool round cleanly
+            safe_cut = start;
+            break;
+        }
+    }
+    // Also drop any trailing orphaned tool-result or half-completed tool-call pair if wire was absent
+    let mut cloned_history: Vec<Message> = history[..safe_cut]
+        .iter()
+        .map(|m| {
+            let mut copy = m.clone();
+            copy.op_key = None;
+            copy
+        })
+        .collect();
+    while cloned_history.last().is_some_and(|m| {
+        m.role == "assistant"
+            && m.content.trim_start().starts_with('{')
+            && m.content.contains("\"action\"")
+    }) {
+        cloned_history.pop();
+    }
+    let final_len = cloned_history.len();
+    cloned_wire.retain(|&k, _| k < final_len);
+    (cloned_history, cloned_wire)
+}
+
+impl Agent<'_> {
     /// Builds the user message for a turn: an approved plan, a `/skill` request or the
     /// typed input with its attachments. `None` means the turn was abandoned.
     fn user_message(
@@ -1841,7 +2539,7 @@ fn sync_limits(screen: &mut ui::Screen, provider: &Provider) {
     screen.set_limits(
         provider.context_limit(),
         provider.input_limit(),
-        provider.output_limit(),
+        provider.explicit_output_limit().unwrap_or(0),
         provider.reasoning,
     );
 }
@@ -1945,7 +2643,15 @@ fn refresh_models(
     Ok(())
 }
 
-pub(super) fn turn_context(
+pub(super) struct SessionEvent {
+    pub mode: &'static str,
+    pub turn: usize,
+    pub branch: Option<String>,
+    pub active_task: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn turn_context_with_event(
     skills: &skills::Catalog,
     hub: &mcp::Hub,
     directory: &Path,
@@ -1953,21 +2659,69 @@ pub(super) fn turn_context(
     plan: &work_plan::WorkPlan,
     mode: RequestMode,
     preferences: &str,
+    event: &SessionEvent,
 ) -> String {
+    let mut prefix = String::new();
+    if let Some(dt) = format_local_datetime_context(now_unix_secs()) {
+        prefix.push_str(&format!("Current local time: {dt}.\n"));
+    }
+    let branch = event.branch.as_deref().unwrap_or("none");
+    let active_task = event
+        .active_task
+        .as_deref()
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .unwrap_or("none");
+    prefix.push_str(&format!(
+        "Current session event: mode={}, turn={}, branch={branch}, active_task={active_task}.",
+        event.mode, event.turn
+    ));
     let mut text = if mode.planning {
         format!(
-            "\nProject directory: {}",
+            "{prefix}\nProject directory: {}",
             crate::folders::display(directory)
         )
     } else {
-        prompt_extra(
-            skills,
-            hub,
-            directory,
-            permission,
-            mode.mcp && !mode.diagnose && !mode.headless,
+        format!(
+            "{prefix}{}",
+            prompt_extra(
+                skills,
+                hub,
+                directory,
+                permission,
+                mode.mcp && !mode.diagnose && !mode.headless,
+            )
         )
     };
+    if !mode.worker {
+        let os_shell = if cfg!(windows) {
+            "Windows (PowerShell 5.1)"
+        } else {
+            "Linux (sh)"
+        };
+        let net_status = if mode.sandbox_network {
+            "sandbox internet ON"
+        } else {
+            "sandbox internet OFF (user can enable in /setting)"
+        };
+        let direct_status = match mode.direct_shell {
+            settings::DirectShellMode::Off => "direct host shell OFF (user can enable in /setting)",
+            settings::DirectShellMode::Ask => {
+                "direct host shell ASK (pass direct=true with reason for npm/pip/cargo/git/Playwright; user confirms)"
+            }
+            settings::DirectShellMode::Allow => {
+                "direct host shell ALLOWED (pass direct=true with reason for npm/pip/cargo/git/Playwright)"
+            }
+        };
+        let web_status = if mode.search {
+            "web search ON (web_search & web_fetch available)"
+        } else {
+            "web search OFF (user can enable in /search; web_fetch still available for direct URLs)"
+        };
+        text.push_str(&format!(
+            "\n\nRuntime environment: {os_shell}; {web_status}; {net_status}; {direct_status}. Local preview serves the full project root with Cache-Control: no-store; browser supports resize & eval for responsive QA."
+        ));
+    }
     if !plan.is_empty() {
         text.push_str("\n\nCurrent work plan (structured task state):\n");
         text.push_str(&plan.prompt());
@@ -2047,5 +2801,75 @@ mod recovery_tests {
         // File on disk MUST remain completely untouched by read-only load!
         assert_eq!(fs::read(&path)?, raw);
         Ok(())
+    }
+
+    #[test]
+    fn fork_cut_and_wire_cloning_preserve_valid_tool_rounds() {
+        let history = vec![
+            Message {
+                role: "user".into(),
+                content: "First question".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: r#"{"action":"read","path":"a.rs"}"#.into(),
+                op_key: Some(events::OpKey {
+                    session: 1,
+                    turn: 1,
+                    op: 1,
+                }),
+                ..Default::default()
+            },
+            Message {
+                role: "user".into(),
+                content: "Tool result: ok".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: "First answer".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "user".into(),
+                content: "Second question".into(),
+                ..Default::default()
+            },
+            Message {
+                role: "assistant".into(),
+                content: "Second answer".into(),
+                ..Default::default()
+            },
+        ];
+
+        // Forking from First question includes its tool call, tool result, and First answer
+        // (stops right before Second question at index 4).
+        assert_eq!(fork_cut_after_user_message(&history, 0), 4);
+        assert_eq!(fork_cut_after_user_message(&history, 4), 6);
+
+        let mut wire = WireCalls::new();
+        wire.insert(
+            1,
+            Reply {
+                calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "read".into(),
+                    arguments: r#"{"path":"a.rs"}"#.into(),
+                    malformed_error: None,
+                }],
+                ..Default::default()
+            },
+        );
+
+        let (cloned_full, wire_full) = clone_history_and_wire_up_to(&history, &wire, 4);
+        assert_eq!(cloned_full.len(), 4);
+        assert!(cloned_full.iter().all(|m| m.op_key.is_none()));
+        assert!(wire_full.contains_key(&1));
+
+        // Cutting mid-tool-round (cut = 2 leaves call without Tool result) trims cleanly before index 1
+        let (cloned_mid, wire_mid) = clone_history_and_wire_up_to(&history, &wire, 2);
+        assert_eq!(cloned_mid.len(), 1);
+        assert!(wire_mid.is_empty());
     }
 }

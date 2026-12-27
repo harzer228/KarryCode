@@ -1,6 +1,7 @@
 //! Saved connections and models, legacy profiles, and provider catalogs.
 
 mod presets;
+mod registry;
 
 use super::{
     Message, Provider, Reasoning, ReasoningApi, Session, State, apply_reasoning, chat_error,
@@ -17,6 +18,7 @@ use std::{collections::HashSet, io::Read, time::Duration};
 
 pub(super) const STATE_VERSION: u8 = 2;
 pub(super) const MAX_MODEL_TOKENS: u32 = 10_000_000;
+pub(super) const MAX_SAVED_MODELS: usize = 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,8 +129,15 @@ pub(super) struct ModelSettings {
 }
 
 impl ModelSettings {
+    /// Required limits before a model can be saved (`output == 0` means `"auto"`).
     pub(super) fn missing_limits(&self) -> bool {
-        [self.context, self.input, self.output].contains(&0)
+        self.context == 0 || self.input == 0
+    }
+
+    /// True whenever any limit (including `output`) is still unset and can be filled
+    /// from catalog metadata, local presets, or the cached `models.dev` registry.
+    pub(super) fn needs_autofill(&self) -> bool {
+        self.context == 0 || self.input == 0 || self.output == 0
     }
 
     pub(super) fn validate_limits(&self) -> Result<()> {
@@ -227,7 +236,7 @@ impl ModelSettings {
             model: self.model.clone(),
             context: self.context,
             input: Some(self.input),
-            output: Some(self.output),
+            output: (self.output > 0).then_some(self.output),
             vision: self.vision.unwrap_or_default(),
             reasoning: self.reasoning,
             reasoning_api: self.reasoning_api,
@@ -551,7 +560,7 @@ fn parse_catalog(payload: Value) -> Result<Vec<CatalogModel>> {
                 metadata: raw.clone(),
             })
         })
-        .take(500)
+        .take(MAX_SAVED_MODELS)
         .collect())
 }
 
@@ -559,6 +568,7 @@ fn capacity(min: u32, candidates: &[&Value]) -> Option<u32> {
     candidates.iter().find_map(|value| {
         value
             .as_u64()
+            .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
             .and_then(|number| u32::try_from(number).ok())
             .filter(|number| (min..=MAX_MODEL_TOKENS).contains(number))
     })
@@ -575,8 +585,15 @@ pub(super) fn fill_limits(model: &mut ModelSettings, catalog: Option<&CatalogMod
                 &data["context_length"],
                 &data["max_model_len"],
                 &data["max_context_length"],
+                &data["max_context_tokens"],
+                &data["n_ctx"],
+                &data["max_position_embeddings"],
                 &data["top_provider"]["context_length"],
                 &data["limit"]["context"],
+                &data["limits"]["context"],
+                &data["limits"]["max_context_tokens"],
+                &data["capabilities"]["limits"]["max_context_window_tokens"],
+                &data["metadata"]["context_length"],
                 &data["_meta"]["context_length"],
             ],
         )
@@ -594,8 +611,14 @@ pub(super) fn fill_limits(model: &mut ModelSettings, catalog: Option<&CatalogMod
                 &data["max_input_tokens"],
                 &data["max_input_length"],
                 &data["inputTokenLimit"],
+                &data["input_token_limit"],
                 &data["maxInputTokens"],
                 &data["limit"]["input"],
+                &data["limits"]["input"],
+                &data["limits"]["max_input_tokens"],
+                &data["capabilities"]["limits"]["max_prompt_tokens"],
+                &data["metadata"]["max_input_tokens"],
+                &data["_meta"]["max_input_tokens"],
             ],
         )
         .unwrap_or(model.context)
@@ -608,13 +631,27 @@ pub(super) fn fill_limits(model: &mut ModelSettings, catalog: Option<&CatalogMod
                 &data["max_output_tokens"],
                 &data["max_output_length"],
                 &data["outputTokenLimit"],
+                &data["output_token_limit"],
                 &data["maxOutputTokens"],
+                &data["max_output"],
+                &data["output_tokens"],
                 &data["max_completion_tokens"],
+                &data["maxCompletionTokens"],
+                &data["completion_tokens"],
+                &data["max_completion"],
                 &data["max_tokens"],
                 &data["maxTokens"],
+                &data["max_gen_len"],
                 &data["limit"]["output"],
+                &data["limits"]["output"],
+                &data["limits"]["max_output_tokens"],
                 &data["top_provider"]["max_completion_tokens"],
+                &data["top_provider"]["max_output_tokens"],
+                &data["capabilities"]["limits"]["max_output_tokens"],
+                &data["metadata"]["max_output_tokens"],
                 &data["_meta"]["max_output_tokens"],
+                &data["_meta"]["max_completion_tokens"],
+                &data["_meta"]["max_tokens"],
             ],
         )
         .unwrap_or_default()
@@ -759,15 +796,26 @@ pub(super) fn provider_menu(screen: &mut Screen, state: &mut State) -> Result<bo
                 else {
                     return Ok(dirty);
                 };
-                let model = setup_model(screen, &connection, false)?;
+                let imported = setup_models(screen, &connection, false)?;
                 let id = connection.id;
                 state.connections.push(connection);
-                if let Some(model) = model {
-                    add_models(state, id, vec![model]);
-                    screen.notice(tr!(
-                        "Провайдер и модель сохранены.",
-                        "Provider and model saved."
-                    ));
+                if let Some((models, default_index)) = imported {
+                    let base = state.models.len();
+                    let added = add_models_deduped(state, id, models);
+                    if state.active_model.is_none() && added > 0 {
+                        state.active_model = Some(base + default_index.min(added - 1));
+                    }
+                    if added == 1 {
+                        screen.notice(tr!(
+                            "Провайдер и модель сохранены.",
+                            "Provider and model saved."
+                        ));
+                    } else if added > 1 {
+                        screen.notice(&trf!(
+                            "Провайдер сохранён · добавлено моделей: {added} (лишние можно убрать в /model)",
+                            "Provider saved · imported {added} models (remove any in /model)"
+                        ));
+                    }
                 } else {
                     screen.notice(tr!(
                         "Провайдер сохранён. Добавь его модели в /model.",
@@ -785,15 +833,26 @@ pub(super) fn provider_menu(screen: &mut Screen, state: &mut State) -> Result<bo
                 else {
                     continue;
                 };
-                let model = setup_model(screen, &connection, false)?;
+                let imported = setup_models(screen, &connection, false)?;
                 let id = connection.id;
                 state.connections.push(connection);
-                if let Some(model) = model {
-                    add_models(state, id, vec![model]);
-                    screen.notice(tr!(
-                        "Провайдер и модель сохранены.",
-                        "Provider and model saved."
-                    ));
+                if let Some((models, default_index)) = imported {
+                    let base = state.models.len();
+                    let added = add_models_deduped(state, id, models);
+                    if state.active_model.is_none() && added > 0 {
+                        state.active_model = Some(base + default_index.min(added - 1));
+                    }
+                    if added == 1 {
+                        screen.notice(tr!(
+                            "Провайдер и модель сохранены.",
+                            "Provider and model saved."
+                        ));
+                    } else if added > 1 {
+                        screen.notice(&trf!(
+                            "Провайдер сохранён · добавлено моделей: {added} (лишние можно убрать в /model)",
+                            "Provider saved · imported {added} models (remove any in /model)"
+                        ));
+                    }
                 } else {
                     screen.notice(tr!(
                         "Провайдер сохранён. Добавь его модели в /model.",
@@ -894,6 +953,51 @@ pub(super) fn provider_menu(screen: &mut Screen, state: &mut State) -> Result<bo
                     None => {}
                 }
             }
+            ProviderAction::Sync(index) => {
+                let Some(connection) = state.connections.get(index).cloned() else {
+                    continue;
+                };
+                let name = connection.display_name(&state.connections);
+                let sync_conn = connection.clone();
+                match screen.wait_for_web(
+                    tr!(
+                        "Синхронизирую модели провайдера…",
+                        "Syncing provider models…"
+                    ),
+                    move |_| fetch_and_resolve_catalog(&sync_conn),
+                )? {
+                    Some(Ok((_, resolved, skipped))) => {
+                        let added = add_models_deduped(state, connection.id, resolved);
+                        if added > 0 {
+                            dirty = true;
+                        }
+                        let body = if added > 0 && skipped > 0 {
+                            trf!(
+                                "{name}\nДобавлено новых моделей: {added}.\nПропущено без известного контекста: {skipped} (можно добавить вручную в /model).",
+                                "{name}\nImported {added} new model(s).\nSkipped {skipped} without a known context window (add manually in /model)."
+                            )
+                        } else if added > 0 {
+                            trf!(
+                                "{name}\nДобавлено новых моделей: {added}. Лишние можно убрать через Del в /model.",
+                                "{name}\nImported {added} new model(s). Remove unwanted ones with Del in /model."
+                            )
+                        } else {
+                            trf!(
+                                "{name}\nНовых моделей для добавления не найдено.",
+                                "{name}\nNo new models to import."
+                            )
+                        };
+                        screen.report(tr!("Обновление моделей", "Model sync"), &body)?;
+                    }
+                    Some(Err(error)) => {
+                        screen.report(
+                            tr!("Ошибка подключения", "Connection error"),
+                            &format!("{name}\n{error:#}"),
+                        )?;
+                    }
+                    None => {}
+                }
+            }
         }
     }
 }
@@ -955,6 +1059,11 @@ fn model_preview(settings: &ModelSettings, connection: &Connection) -> String {
         .map(|level| level.identifier())
         .collect::<Vec<_>>()
         .join(", ");
+    let output_label = if settings.output == 0 {
+        tr!("авто", "auto").to_owned()
+    } else {
+        settings.output.to_string()
+    };
     trf!(
         "{} · {}\nКонтекст: {}\nМакс. вход: {}\nМакс. выход: {}\nReasoning: {}",
         "{} · {}\nContext: {}\nMax input: {}\nMax output: {}\nReasoning: {}",
@@ -962,7 +1071,7 @@ fn model_preview(settings: &ModelSettings, connection: &Connection) -> String {
         settings.model,
         settings.context,
         settings.input,
-        settings.output,
+        output_label,
         reasoning
     )
 }
@@ -970,6 +1079,46 @@ fn model_preview(settings: &ModelSettings, connection: &Connection) -> String {
 fn auto_fill(settings: &mut ModelSettings, connection: &Connection, models: &[CatalogModel]) {
     fill_declared(settings, connection, models);
     settings.fill_from_preset();
+    if settings.needs_autofill() || settings.vision.is_none() {
+        registry::fill_from_registry(settings);
+    }
+}
+
+fn fetch_and_resolve_catalog(
+    connection: &Connection,
+) -> Result<(Vec<CatalogModel>, Vec<ModelSettings>, usize)> {
+    let models = catalog(connection)?;
+    let mut resolved = Vec::new();
+    let mut skipped = 0usize;
+    let reg = models
+        .iter()
+        .any(|m| {
+            let probe = m.settings(connection);
+            probe.needs_autofill() || probe.vision.is_none()
+        })
+        .then(registry::load_registry)
+        .flatten();
+    for item in &models {
+        let mut settings = if connection.host_is("api.melious.ai") {
+            item.declared_settings(connection)
+        } else {
+            item.settings(connection)
+        };
+        if let Some(map) = &reg
+            && (settings.needs_autofill() || settings.vision.is_none())
+        {
+            registry::fill_from_registry_map(&mut settings, map);
+        }
+        if !settings.missing_limits() && settings.validate_limits().is_ok() {
+            if settings.name.is_empty() {
+                settings.name = settings.model.chars().take(64).collect();
+            }
+            resolved.push(settings);
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok((models, resolved, skipped))
 }
 
 fn fill_declared(settings: &mut ModelSettings, connection: &Connection, models: &[CatalogModel]) {
@@ -1053,11 +1202,11 @@ fn edit_settings(
             }
             let models = cached.or(fetched.as_deref()).unwrap_or_default();
             if connection.host_is("api.melious.ai")
-                && settings.missing_limits()
+                && settings.needs_autofill()
                 && !settings.model.is_empty()
             {
                 fill_declared(&mut settings, connection, models);
-                if settings.missing_limits() {
+                if settings.needs_autofill() {
                     let conn = connection.clone();
                     let model_id = settings.model.clone();
                     match screen.wait_for_web(
@@ -1117,7 +1266,7 @@ fn edit_settings(
             }
             ModelEdit::Save(draft) => {
                 settings = draft;
-                if settings.missing_limits()
+                if settings.needs_autofill()
                     && let Some(models) = cached.or(fetched.as_deref())
                 {
                     auto_fill(&mut settings, connection, models);
@@ -1147,16 +1296,23 @@ fn edit_settings(
     }
 }
 
-pub(super) fn setup_model(
+pub(super) fn setup_models(
     screen: &mut Screen,
     connection: &Connection,
     onboarding: bool,
-) -> Result<Option<ModelSettings>> {
+) -> Result<Option<(Vec<ModelSettings>, usize)>> {
     let modes = [
-        tr!(
-            "Выбрать модель из каталога",
-            "Choose from the model catalog"
-        )
+        if onboarding {
+            tr!(
+                "Выбрать модель из каталога",
+                "Choose from the model catalog"
+            )
+        } else {
+            tr!(
+                "Загрузить все модели из каталога",
+                "Load all models from catalog"
+            )
+        }
         .into(),
         tr!("Ввести ID модели вручную", "Enter the model ID manually").into(),
         if onboarding {
@@ -1169,27 +1325,33 @@ pub(super) fn setup_model(
     let title = if onboarding {
         tr!("3/3 · Модель по умолчанию", "3/3 · Default model").to_owned()
     } else {
-        trf!("Добавить модель · {}", "Add a model · {}", connection.name)
+        trf!("Добавить модели · {}", "Add models · {}", connection.name)
     };
-    let (draft, catalog) = loop {
+    let (draft, catalog, auto_resolved) = loop {
         match screen.choose(&title, &modes)? {
             Some(0) => {
                 let title = tr!("Каталог моделей", "Model catalog");
                 let conn = connection.clone();
                 match screen.wait_for_web(
                     tr!("Загружаю каталог моделей…", "Loading the model catalog…"),
-                    move |_| catalog(&conn),
+                    move |_| fetch_and_resolve_catalog(&conn),
                 )? {
-                    Some(Ok(models)) if !models.is_empty() => {
+                    Some(Ok((models, resolved, _skipped))) if !models.is_empty() => {
+                        if !onboarding && !resolved.is_empty() {
+                            return Ok(Some((resolved, 0)));
+                        }
                         let available: Vec<_> = models.iter().collect();
                         if let Some(indices) = screen.catalog_picker(&available, false)? {
                             let selected = &models[indices[0]];
-                            let draft = if connection.host_is("api.melious.ai") {
+                            let mut draft = if connection.host_is("api.melious.ai") {
                                 selected.declared_settings(connection)
                             } else {
                                 selected.settings(connection)
                             };
-                            break (draft, models);
+                            if draft.needs_autofill() || draft.vision.is_none() {
+                                registry::fill_from_registry(&mut draft);
+                            }
+                            break (draft, models, resolved);
                         }
                     }
                     Some(Ok(_)) => {
@@ -1200,7 +1362,7 @@ pub(super) fn setup_model(
                                 "The provider returned no models. Enter the model ID manually."
                             ),
                         )?;
-                        break (ModelSettings::default(), Vec::new());
+                        break (ModelSettings::default(), Vec::new(), Vec::new());
                     }
                     Some(Err(error)) => {
                         screen.report(
@@ -1210,7 +1372,7 @@ pub(super) fn setup_model(
                                 "Couldn't load the catalog. Enter the model ID manually.\n\n{error}"
                             ),
                         )?;
-                        break (ModelSettings::default(), Vec::new());
+                        break (ModelSettings::default(), Vec::new(), Vec::new());
                     }
                     None => {
                         screen.notice(tr!(
@@ -1220,7 +1382,7 @@ pub(super) fn setup_model(
                     }
                 }
             }
-            Some(1) => break (ModelSettings::default(), Vec::new()),
+            Some(1) => break (ModelSettings::default(), Vec::new(), Vec::new()),
             _ => return Ok(None),
         }
     };
@@ -1236,7 +1398,15 @@ pub(super) fn setup_model(
         screen.report(tr!("Каталог моделей", "Model catalog"), &error.content)?;
     }
     match choice {
-        EditResult::Saved(settings) => Ok(Some(settings)),
+        EditResult::Saved(primary) => {
+            let mut all = vec![primary];
+            for item in auto_resolved {
+                if !all.iter().any(|m| m.model == item.model) {
+                    all.push(item);
+                }
+            }
+            Ok(Some((all, 0)))
+        }
         _ => Ok(None),
     }
 }
@@ -1276,12 +1446,25 @@ fn import_catalog(
         return Ok(Vec::new());
     };
     let mut drafts = Vec::new();
+    let reg = indices
+        .iter()
+        .any(|&i| {
+            let probe = available[i].settings(connection);
+            probe.needs_autofill() || probe.vision.is_none()
+        })
+        .then(registry::load_registry)
+        .flatten();
     for index in indices {
-        let settings = if connection.host_is("api.melious.ai") {
+        let mut settings = if connection.host_is("api.melious.ai") {
             available[index].declared_settings(connection)
         } else {
             available[index].settings(connection)
         };
+        if let Some(map) = &reg
+            && (settings.needs_autofill() || settings.vision.is_none())
+        {
+            registry::fill_from_registry_map(&mut settings, map);
+        }
         if settings.missing_limits() || settings.validate_limits().is_err() {
             match edit_settings(
                 screen,
@@ -1322,19 +1505,38 @@ fn import_catalog(
 }
 
 pub(super) fn add_models(state: &mut State, connection: u32, settings: Vec<ModelSettings>) -> bool {
+    add_models_deduped(state, connection, settings) > 0
+}
+
+pub(super) fn add_models_deduped(
+    state: &mut State,
+    connection: u32,
+    settings: Vec<ModelSettings>,
+) -> usize {
     if settings.is_empty() {
-        return false;
+        return 0;
     }
-    if state.active_model.is_none() {
-        state.active_model = Some(state.models.len());
-    }
-    state
-        .models
-        .extend(settings.into_iter().map(|settings| SavedModel {
+    let mut added = 0usize;
+    for mut item in settings {
+        if state.models.len() >= MAX_SAVED_MODELS {
+            break;
+        }
+        if item.model.trim().is_empty() || already_saved(state, connection, &item.model, None) {
+            continue;
+        }
+        if item.name.is_empty() {
+            item.name = item.model.chars().take(64).collect();
+        }
+        if state.active_model.is_none() {
+            state.active_model = Some(state.models.len());
+        }
+        state.models.push(SavedModel {
             connection,
-            settings,
-        }));
-    true
+            settings: item,
+        });
+        added += 1;
+    }
+    added
 }
 
 pub(super) fn model_menu(
@@ -1343,175 +1545,182 @@ pub(super) fn model_menu(
     history: &mut Vec<Message>,
     choice: &mut Option<super::model_config::Choice>,
 ) -> Result<bool> {
-    let selected = super::model_config::selected_index(state, choice.as_ref())
-        .ok()
-        .flatten();
-    let action = screen.models(
-        &state.connections,
-        &state.models,
-        selected,
-        state.active_model,
-    )?;
-    match action {
-        ModelAction::Close => Ok(false),
-        ModelAction::Activate(index) => {
-            let changed = state.active_model.is_none();
-            if changed {
-                state.active_model = Some(index);
-            }
-            *choice = super::model_config::choice_at(state, index);
-            Ok(changed)
-        }
-        ModelAction::SetDefault(index) => {
-            if let Some(saved) = state.models.get(index) {
-                let name = saved.settings.name.clone();
-                state.active_model = Some(index);
+    let mut dirty = false;
+    loop {
+        let selected = super::model_config::selected_index(state, choice.as_ref())
+            .ok()
+            .flatten();
+        let action = screen.models(
+            &state.connections,
+            &state.models,
+            selected,
+            state.active_model,
+            &mut state.settings.collapsed_model_providers,
+        )?;
+        match action {
+            ModelAction::Close => return Ok(dirty),
+            ModelAction::Activate(index) => {
+                let changed = state.active_model.is_none();
+                if changed {
+                    state.active_model = Some(index);
+                }
                 *choice = super::model_config::choice_at(state, index);
-                screen.notice(&trf!(
-                    "Модель по умолчанию: {name}",
-                    "Default model: {name}"
-                ));
-                Ok(true)
-            } else {
-                Ok(false)
+                return Ok(dirty || changed);
             }
-        }
-        ModelAction::Add | ModelAction::Catalog => {
-            let Some(id) = choose_connection(screen, state)? else {
-                return Ok(false);
-            };
-            let connection = state
-                .connection(id)
-                .context(tr!("Провайдер не найден", "Missing provider"))?
-                .clone();
-            ensure!(
-                !state.settings.needs_model_key.contains(&connection.id),
-                "Configure authorization for this route through /provider first"
-            );
-            if matches!(action, ModelAction::Catalog) {
-                let settings = import_catalog(screen, state, &connection, history)?;
-                return Ok(add_models(state, id, settings));
+            ModelAction::SetDefault(index) => {
+                if let Some(saved) = state.models.get(index) {
+                    let name = saved.settings.name.clone();
+                    state.active_model = Some(index);
+                    *choice = super::model_config::choice_at(state, index);
+                    screen.notice(&trf!(
+                        "Модель по умолчанию: {name}",
+                        "Default model: {name}"
+                    ));
+                    return Ok(true);
+                }
+                return Ok(dirty);
             }
-            let mut draft = ModelSettings::default();
-            loop {
-                match edit_settings(screen, &connection, draft, ModelOpening::New, history)? {
-                    EditResult::Saved(settings) => {
-                        if already_saved(state, id, &settings.model, None) {
-                            screen.report(
-                                tr!("Модель", "Model"),
-                                tr!(
-                                    "У этого провайдера уже есть модель с таким ID.",
-                                    "This provider already has a model with this ID."
-                                ),
-                            )?;
+            ModelAction::Add | ModelAction::Catalog => {
+                let Some(id) = choose_connection(screen, state)? else {
+                    continue;
+                };
+                let connection = state
+                    .connection(id)
+                    .context(tr!("Провайдер не найден", "Missing provider"))?
+                    .clone();
+                ensure!(
+                    !state.settings.needs_model_key.contains(&connection.id),
+                    "Configure authorization for this route through /provider first"
+                );
+                if matches!(action, ModelAction::Catalog) {
+                    let settings = import_catalog(screen, state, &connection, history)?;
+                    if add_models(state, id, settings) {
+                        dirty = true;
+                    }
+                    continue;
+                }
+                let mut draft = ModelSettings::default();
+                loop {
+                    match edit_settings(screen, &connection, draft, ModelOpening::New, history)? {
+                        EditResult::Saved(settings) => {
+                            if already_saved(state, id, &settings.model, None) {
+                                screen.report(
+                                    tr!("Модель", "Model"),
+                                    tr!(
+                                        "У этого провайдера уже есть модель с таким ID.",
+                                        "This provider already has a model with this ID."
+                                    ),
+                                )?;
+                                draft = settings;
+                                continue;
+                            }
+                            if add_models(state, id, vec![settings]) {
+                                dirty = true;
+                            }
+                            break;
+                        }
+                        EditResult::Catalog(settings) => {
+                            let added = import_catalog(screen, state, &connection, history)?;
+                            if !added.is_empty() {
+                                if add_models(state, id, added) {
+                                    dirty = true;
+                                }
+                                break;
+                            }
                             draft = settings;
-                            continue;
                         }
-                        return Ok(add_models(state, id, vec![settings]));
+                        EditResult::Cancel => break,
                     }
-                    EditResult::Catalog(settings) => {
-                        let added = import_catalog(screen, state, &connection, history)?;
-                        if !added.is_empty() {
-                            return Ok(add_models(state, id, added));
-                        }
-                        draft = settings;
-                    }
-                    EditResult::Cancel => return Ok(false),
                 }
             }
-        }
-        ModelAction::Delete(index) => {
-            let model = &state.models[index].settings;
-            if screen.confirm(tr!("Удалить модель?", "Delete model?"), &model.name)? {
-                if *choice == super::model_config::choice_at(state, index) {
-                    *choice = None;
+            ModelAction::Delete(index) => {
+                let model_name = state.models[index].settings.name.clone();
+                if screen.confirm(tr!("Удалить модель?", "Delete model?"), &model_name)?
+                {
+                    if *choice == super::model_config::choice_at(state, index) {
+                        *choice = None;
+                    }
+                    state.remove_model(index);
+                    dirty = true;
                 }
-                state.remove_model(index);
-                return Ok(true);
             }
-            Ok(false)
-        }
-        ModelAction::Edit(index) | ModelAction::Auto(index) => {
-            let saved = &state.models[index];
-            let connection = state
-                .connection(saved.connection)
-                .context(tr!("Провайдер не найден", "Missing provider"))?
-                .clone();
-            let original = saved.settings.model.clone();
-            ensure!(
-                !state.settings.needs_model_key.contains(&connection.id),
-                "Configure authorization for this route through /provider first"
-            );
-            let mut draft = saved.settings.clone();
-            let mut auto = matches!(action, ModelAction::Auto(_));
-            loop {
-                match edit_settings(
+            ModelAction::Edit(index) | ModelAction::Auto(index) => {
+                let saved = &state.models[index];
+                let connection = state
+                    .connection(saved.connection)
+                    .context(tr!("Провайдер не найден", "Missing provider"))?
+                    .clone();
+                let original = saved.settings.model.clone();
+                ensure!(
+                    !state.settings.needs_model_key.contains(&connection.id),
+                    "Configure authorization for this route through /provider first"
+                );
+                let mut draft = saved.settings.clone();
+                let mut auto = matches!(action, ModelAction::Auto(_));
+                while let EditResult::Saved(settings) = edit_settings(
                     screen,
                     &connection,
                     draft,
                     ModelOpening::Edit { autofill: auto },
                     history,
                 )? {
-                    EditResult::Saved(settings) => {
-                        if settings.model != original
-                            && already_saved(state, connection.id, &settings.model, Some(index))
-                        {
-                            screen.report(
-                                tr!("Модель", "Model"),
-                                tr!(
-                                    "У этого провайдера уже есть модель с таким ID.",
-                                    "This provider already has a model with this ID."
-                                ),
-                            )?;
-                            draft = settings;
-                            auto = false;
-                            continue;
-                        }
-                        state.models[index].settings = settings;
-                        return Ok(true);
+                    if settings.model != original
+                        && already_saved(state, connection.id, &settings.model, Some(index))
+                    {
+                        screen.report(
+                            tr!("Модель", "Model"),
+                            tr!(
+                                "У этого провайдера уже есть модель с таким ID.",
+                                "This provider already has a model with this ID."
+                            ),
+                        )?;
+                        draft = settings;
+                        auto = false;
+                        continue;
                     }
-                    _ => return Ok(false),
+                    state.models[index].settings = settings;
+                    dirty = true;
+                    break;
                 }
             }
-        }
-        ModelAction::Test(index) => {
-            let saved = &state.models[index];
-            let connection = state
-                .connection(saved.connection)
-                .context(tr!("Провайдер не найден", "Missing provider"))?;
-            let provider = saved.settings.resolve(connection, DialogMode::Chat);
-            match screen.wait_for_web(
-                tr!("Проверяю модель…", "Testing the model…"),
-                move |_| probe_provider(&provider),
-            )? {
-                Some(Ok(probe)) => {
-                    let result = if probe.reasoning {
-                        tr!(
-                            "В ответе есть признаки reasoning.",
-                            "The response included evidence of reasoning."
-                        )
-                    } else {
-                        tr!(
-                            "Ответ не подтвердил reasoning.",
-                            "The response did not confirm reasoning."
-                        )
-                    };
-                    screen.report(
-                        tr!("Проверка модели", "Model test"),
-                        &trf!(
-                            "API принял запрос за {:.1} с.\n{}",
-                            "The API accepted the request in {:.1}s.\n{}",
-                            probe.seconds,
-                            result
-                        ),
-                    )?;
+            ModelAction::Test(index) => {
+                let saved = &state.models[index];
+                let connection = state
+                    .connection(saved.connection)
+                    .context(tr!("Провайдер не найден", "Missing provider"))?;
+                let provider = saved.settings.resolve(connection, DialogMode::Chat);
+                match screen.wait_for_web(
+                    tr!("Проверяю модель…", "Testing the model…"),
+                    move |_| probe_provider(&provider),
+                )? {
+                    Some(Ok(probe)) => {
+                        let result = if probe.reasoning {
+                            tr!(
+                                "В ответе есть признаки reasoning.",
+                                "The response included evidence of reasoning."
+                            )
+                        } else {
+                            tr!(
+                                "Ответ не подтвердил reasoning.",
+                                "The response did not confirm reasoning."
+                            )
+                        };
+                        screen.report(
+                            tr!("Проверка модели", "Model test"),
+                            &trf!(
+                                "API принял запрос за {:.1} с.\n{}",
+                                "The API accepted the request in {:.1}s.\n{}",
+                                probe.seconds,
+                                result
+                            ),
+                        )?;
+                    }
+                    Some(Err(error)) => {
+                        chat_error(history, tr!("Проверка модели", "Model test"), error)
+                    }
+                    None => screen.notice(tr!("Проверка модели отменена.", "Model test canceled.")),
                 }
-                Some(Err(error)) => {
-                    chat_error(history, tr!("Проверка модели", "Model test"), error)
-                }
-                None => screen.notice(tr!("Проверка модели отменена.", "Model test canceled.")),
             }
-            Ok(false)
         }
     }
 }
@@ -2009,6 +2218,116 @@ mod tests {
                     .contains(crate::native::prompts::REASONING)
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn expanded_limits_registry_auto_output_and_deduped_import() -> Result<()> {
+        // 1. String integers & nested limit keys fill context/input/output properly.
+        let catalog = parse_catalog(json!({"data": [
+            {
+                "id": "vendor/string-model",
+                "context_length": "256000",
+                "output_token_limit": "32768"
+            },
+            {
+                "id": "deepseek/deepseek-v4.1-flash-fast",
+                "context_length": 1_000_000
+            },
+            {
+                "id": "custom/auto-output-model",
+                "context_length": 128_000
+            }
+        ]}))?;
+        let conn = Connection::default();
+        let m0 = catalog[0].settings(&conn);
+        assert_eq!(
+            (m0.context, m0.input, m0.output),
+            (256_000, 256_000, 32_768)
+        );
+
+        // 2. CommandCode-style DeepSeek V4.1 Flash Fast gets real output from exact preset.
+        let m1 = catalog[1].settings(&conn);
+        assert_eq!(
+            (m1.context, m1.input, m1.output),
+            (1_000_000, 1_000_000, 65_536)
+        );
+
+        // 3. Unknown model with context > 0 and output == 0 is valid ("auto") and omits max_tokens on Chat/Responses.
+        let m2 = catalog[2].settings(&conn);
+        assert_eq!((m2.context, m2.input, m2.output), (128_000, 128_000, 0));
+        assert!(!m2.missing_limits());
+        assert!(m2.needs_autofill());
+
+        let chat_provider = m2.resolve(&conn, DialogMode::Chat);
+        assert_eq!(chat_provider.output, None);
+        let plan = super::super::provider::request::prepare_work_request(
+            &chat_provider,
+            &[Message {
+                role: "user".into(),
+                content: "hi".into(),
+                ..Default::default()
+            }],
+            super::super::provider::request::RequestMode::default(),
+            "",
+            &Default::default(),
+        )?;
+        assert!(plan.body.get("max_tokens").is_none());
+
+        let mut anth_conn = conn.clone();
+        anth_conn.protocol = Protocol::AnthropicMessages;
+        let anth_provider = m2.resolve(&anth_conn, DialogMode::Chat);
+        let anth_plan = super::super::provider::request::prepare_work_request(
+            &anth_provider,
+            &[Message {
+                role: "user".into(),
+                content: "hi".into(),
+                ..Default::default()
+            }],
+            super::super::provider::request::RequestMode::default(),
+            "",
+            &Default::default(),
+        )?;
+        assert!(anth_plan.body["max_tokens"].as_u64().unwrap() >= 60_000);
+
+        // 4. models.dev payload parsing + canonical provider priority + tag stripping.
+        let reg_map = registry::parse_models_dev_payload(&json!({
+            "reseller": {
+                "models": {
+                    "nova-x": { "id": "nova-x", "limit": { "context": 64000, "output": 4096 } }
+                }
+            },
+            "deepseek": {
+                "models": {
+                    "nova-x": {
+                        "id": "nova-x",
+                        "limit": { "context": 200000, "output": 65536 },
+                        "modalities": { "input": ["text", "image"] }
+                    }
+                }
+            }
+        }));
+        let mut reg_model = ModelSettings {
+            model: "openrouter/nova-x:free".into(),
+            ..ModelSettings::default()
+        };
+        registry::fill_from_registry_map(&mut reg_model, &reg_map);
+        assert_eq!((reg_model.context, reg_model.output), (200_000, 65_536));
+        assert_eq!(reg_model.vision, Some(true));
+
+        // 5. add_models_deduped skips duplicate IDs cleanly.
+        let mut state = State::default();
+        state.connections.push(Connection {
+            id: 1,
+            name: "Demo".into(),
+            ..Connection::default()
+        });
+        assert_eq!(
+            add_models_deduped(&mut state, 1, vec![m0.clone(), m1.clone(), m0]),
+            2
+        );
+        assert_eq!(state.models.len(), 2);
+        assert_eq!(add_models_deduped(&mut state, 1, vec![m1]), 0);
         Ok(())
     }
 }

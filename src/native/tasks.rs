@@ -1414,6 +1414,7 @@ mod tests {
                 secrets: Vec::new(),
                 sender: tx,
             },
+            false,
         )?;
         assert!(out.success);
         let events: Vec<_> = rx.try_iter().collect();

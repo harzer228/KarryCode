@@ -18,7 +18,7 @@ pub(in crate::native) enum Delta {
     ToolStream { name: String, bytes: usize },
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::native) struct Reply {
     pub(in crate::native) content: String,
     pub(in crate::native) reasoning: Option<String>,
@@ -29,7 +29,7 @@ pub(in crate::native) struct Reply {
     pub(in crate::native) usage: Usage,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::native) struct Usage {
     pub(in crate::native) input: Option<u32>,
     pub(in crate::native) output: Option<u32>,
@@ -43,20 +43,34 @@ pub(in crate::native) struct Usage {
 }
 
 impl Usage {
-    fn update(&mut self, value: &Value) {
+    fn update(&mut self, value: &Value, anthropic: bool) {
+        if !value.is_object() {
+            return;
+        }
         let number = |name| value[name].as_u64().and_then(|n| u32::try_from(n).ok());
         let nested = |group, name| {
             value[group][name]
                 .as_u64()
                 .and_then(|n| u32::try_from(n).ok())
         };
+        let merge_nonzero = |next: Option<u32>, prev: Option<u32>| match (next, prev) {
+            (Some(n), _) if n > 0 => Some(n),
+            (Some(0), Some(p)) if p > 0 => Some(p),
+            (Some(0), None) => Some(0),
+            (None, p) => p,
+            _ => prev,
+        };
         let read = number("cache_read_input_tokens");
         let write = number("cache_creation_input_tokens");
-        self.separate_cache |= read.is_some() || write.is_some();
-        self.ordinary_input = number("input_tokens")
-            .or_else(|| number("prompt_tokens"))
-            .or(self.ordinary_input);
+        // Only Anthropic Messages reports `input_tokens` separately from cache read/write tokens.
+        // OpenAI-compatible proxies may mirror `cache_read_input_tokens` alongside total `prompt_tokens`.
+        if anthropic && (read.is_some() || write.is_some()) {
+            self.separate_cache = true;
+        }
+        let raw_input = number("input_tokens").or_else(|| number("prompt_tokens"));
+        self.ordinary_input = merge_nonzero(raw_input, self.ordinary_input);
         self.cached = read
+            .or_else(|| number("prompt_cache_hit_tokens"))
             .or_else(|| nested("prompt_tokens_details", "cached_tokens"))
             .or_else(|| nested("input_tokens_details", "cached_tokens"))
             .or(self.cached);
@@ -64,7 +78,7 @@ impl Usage {
             .or_else(|| nested("prompt_tokens_details", "cache_write_tokens"))
             .or_else(|| nested("input_tokens_details", "cache_write_tokens"))
             .or(self.cache_write);
-        self.input = self.ordinary_input.map(|n| {
+        let computed_input = self.ordinary_input.map(|n| {
             if self.separate_cache {
                 n.saturating_add(self.cached.unwrap_or_default())
                     .saturating_add(self.cache_write.unwrap_or_default())
@@ -72,9 +86,10 @@ impl Usage {
                 n
             }
         });
-        self.output = number("output_tokens")
-            .or_else(|| number("completion_tokens"))
-            .or(self.output);
+        // Treat a zero total prompt count as unmeasured placeholder so callers keep the estimate.
+        self.input = computed_input.filter(|&n| n > 0).or(self.input);
+        let raw_output = number("output_tokens").or_else(|| number("completion_tokens"));
+        self.output = merge_nonzero(raw_output, self.output);
         self.reasoning = nested("completion_tokens_details", "reasoning_tokens")
             .or_else(|| nested("output_tokens_details", "reasoning_tokens"))
             .filter(|&n| n > 0)
@@ -117,7 +132,7 @@ impl std::fmt::Display for OutputTruncated {
 
 impl std::error::Error for OutputTruncated {}
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(in crate::native) struct ToolCall {
     pub(in crate::native) id: String,
     pub(in crate::native) name: String,
@@ -187,6 +202,8 @@ fn emit_tool_stream(
     }
 }
 
+pub(super) const STREAM_BYTE_LIMIT: usize = 64 * 1024 * 1024;
+
 #[cfg(test)]
 pub(in crate::native) fn decode_stream(
     reader: impl BufRead,
@@ -224,6 +241,8 @@ pub(in crate::native) fn decode_stream_mode(
     let mut first_line = true;
     let mut io_failure: Option<std::io::ErrorKind> = None;
     let mut cut_mid_line = false;
+    let mut total_bytes = 0usize;
+    let mut body_cap_hit = false;
     loop {
         if canceled.load(Ordering::Relaxed) {
             bail!("Canceled");
@@ -235,7 +254,14 @@ pub(in crate::native) fn decode_stream_mode(
         line.clear();
         let eof = match reader.read_until(b'\n', &mut line) {
             Ok(0) => true,
-            Ok(_) => false,
+            Ok(n) => {
+                total_bytes = total_bytes.saturating_add(n);
+                if total_bytes > STREAM_BYTE_LIMIT {
+                    body_cap_hit = true;
+                    break;
+                }
+                false
+            }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(error)
                 if matches!(
@@ -247,6 +273,7 @@ pub(in crate::native) fn decode_stream_mode(
                         | std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::BrokenPipe
                         | std::io::ErrorKind::InvalidData
+                        | std::io::ErrorKind::InvalidInput
                         | std::io::ErrorKind::NotConnected
                 ) =>
             {
@@ -379,9 +406,9 @@ pub(in crate::native) fn decode_stream_mode(
             }
         };
         saw_event = true;
-        usage.update(&event["usage"]);
-        usage.update(&event["message"]["usage"]);
-        usage.update(&event["response"]["usage"]);
+        usage.update(&event["usage"], anthropic);
+        usage.update(&event["message"]["usage"], anthropic);
+        usage.update(&event["response"]["usage"], anthropic);
         if let Some(error) = event.get("error").filter(|error| !error.is_null()) {
             let detail = error["message"]
                 .as_str()
@@ -696,6 +723,15 @@ pub(in crate::native) fn decode_stream_mode(
         }
     }
     if !complete || (output.is_empty() && reasoning.is_empty() && tools.is_empty()) {
+        if body_cap_hit {
+            bail!(
+                "{}",
+                tr!(
+                    "Поток ответа провайдера превысил лимит 64 МиБ. Снизь уровень рассуждений в /reasoning или разбей задачу.",
+                    "The provider response stream exceeded the 64 MiB limit. Lower /reasoning or split the task."
+                )
+            );
+        }
         let body = plain.trim();
         if !saw_event && (body.starts_with('{') || body.starts_with('<')) {
             bail!("{}", super::http::http_error_text(200, body, ""));
@@ -735,6 +771,13 @@ pub(in crate::native) fn decode_stream_mode(
                     tr!(
                         "Провайдер неожиданно закрыл TLS-соединение до завершения ответа.",
                         "The provider closed the TLS connection unexpectedly before finishing."
+                    )
+                    .to_owned(),
+                ),
+                Some(std::io::ErrorKind::InvalidInput) => Some(
+                    tr!(
+                        "Провайдер оборвал HTTP-чанк во время передачи ответа.",
+                        "The provider truncated an HTTP chunk while streaming the response."
                     )
                     .to_owned(),
                 ),
@@ -996,12 +1039,12 @@ mod tests {
     #[test]
     fn context_status_partial_and_repeated_usage() {
         let mut usage = Usage::default();
-        usage.update(&json!({"input_tokens":500}));
+        usage.update(&json!({"input_tokens":500}), true);
         assert_eq!(usage.cached, None);
-        usage.update(&json!({"cache_creation_input_tokens":100}));
+        usage.update(&json!({"cache_creation_input_tokens":100}), true);
         for _ in 0..2 {
-            usage.update(&json!({"cache_read_input_tokens":400}));
-            usage.update(&json!({"input_tokens":500,"output_tokens":30}));
+            usage.update(&json!({"cache_read_input_tokens":400}), true);
+            usage.update(&json!({"input_tokens":500,"output_tokens":30}), true);
         }
         assert_eq!(
             (usage.input, usage.cached, usage.cache_write),
@@ -1012,12 +1055,15 @@ mod tests {
             ("input_tokens", "input_tokens_details"),
         ] {
             let mut u = Usage::default();
-            u.update(&json!({total:1200, details:{"cached_tokens":800,"cache_write_tokens":100}}));
+            u.update(
+                &json!({total:1200, details:{"cached_tokens":800,"cache_write_tokens":100}}),
+                false,
+            );
             assert_eq!(
                 (u.input, u.cached, u.cache_write),
                 (Some(1200), Some(800), Some(100))
             );
-            u.update(&json!({details:{"cached_tokens":0}}));
+            u.update(&json!({details:{"cached_tokens":0}}), false);
             assert_eq!(
                 (u.input, u.cached, u.cache_write),
                 (Some(1200), Some(0), Some(100))
@@ -1028,36 +1074,45 @@ mod tests {
     #[test]
     fn usage_parses_cached_and_reasoning_tokens_across_protocols() {
         let mut chat = Usage::default();
-        chat.update(&json!({
-            "prompt_tokens": 1200,
-            "completion_tokens": 420,
-            "prompt_tokens_details": { "cached_tokens": 800 },
-            "completion_tokens_details": { "reasoning_tokens": 150 }
-        }));
+        chat.update(
+            &json!({
+                "prompt_tokens": 1200,
+                "completion_tokens": 420,
+                "prompt_tokens_details": { "cached_tokens": 800 },
+                "completion_tokens_details": { "reasoning_tokens": 150 }
+            }),
+            false,
+        );
         assert_eq!(chat.input, Some(1200));
         assert_eq!(chat.output, Some(420));
         assert_eq!(chat.cached, Some(800));
         assert_eq!(chat.reasoning, Some(150));
 
         let mut responses = Usage::default();
-        responses.update(&json!({
-            "input_tokens": 900,
-            "output_tokens": 300,
-            "input_tokens_details": { "cached_tokens": 250 },
-            "output_tokens_details": { "reasoning_tokens": 90 }
-        }));
+        responses.update(
+            &json!({
+                "input_tokens": 900,
+                "output_tokens": 300,
+                "input_tokens_details": { "cached_tokens": 250 },
+                "output_tokens_details": { "reasoning_tokens": 90 }
+            }),
+            false,
+        );
         assert_eq!(responses.input, Some(900));
         assert_eq!(responses.output, Some(300));
         assert_eq!(responses.cached, Some(250));
         assert_eq!(responses.reasoning, Some(90));
 
         let mut anthropic = Usage::default();
-        anthropic.update(&json!({
-            "input_tokens": 500,
-            "cache_creation_input_tokens": 100,
-            "cache_read_input_tokens": 400,
-            "output_tokens": 120
-        }));
+        anthropic.update(
+            &json!({
+                "input_tokens": 500,
+                "cache_creation_input_tokens": 100,
+                "cache_read_input_tokens": 400,
+                "output_tokens": 120
+            }),
+            true,
+        );
         assert_eq!(anthropic.input, Some(1000));
         assert_eq!(anthropic.output, Some(120));
         assert_eq!(anthropic.cached, Some(400));
@@ -1282,6 +1337,118 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.is::<InterruptedStream>(), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn usage_update_guards_protocol_cache_deepseek_and_zero_overwrites() {
+        // OpenAI-compatible proxy mirroring cache_read_input_tokens alongside total prompt_tokens
+        // must NOT double-count cache tokens when anthropic == false.
+        let mut proxy = Usage::default();
+        proxy.update(
+            &json!({
+                "prompt_tokens": 3000,
+                "completion_tokens": 250,
+                "cache_read_input_tokens": 1000
+            }),
+            false,
+        );
+        assert_eq!(proxy.input, Some(3000));
+        assert_eq!(proxy.cached, Some(1000));
+        assert_eq!(proxy.output, Some(250));
+
+        // Trailing zero chunk must not clobber real input/output usage.
+        proxy.update(&json!({"prompt_tokens": 0, "completion_tokens": 0}), false);
+        assert_eq!(proxy.input, Some(3000));
+        assert_eq!(proxy.output, Some(250));
+
+        // DeepSeek top-level prompt_cache_hit_tokens populates cached.
+        let mut deepseek = Usage::default();
+        deepseek.update(
+            &json!({
+                "prompt_tokens": 5000,
+                "completion_tokens": 400,
+                "prompt_cache_hit_tokens": 3200
+            }),
+            false,
+        );
+        assert_eq!(deepseek.input, Some(5000));
+        assert_eq!(deepseek.cached, Some(3200));
+
+        // Standalone prompt_tokens: 0 stays unmeasured (None).
+        let mut empty = Usage::default();
+        empty.update(&json!({"prompt_tokens": 0, "completion_tokens": 50}), false);
+        assert_eq!(empty.input, None);
+        assert_eq!(empty.output, Some(50));
+
+        // Anthropic 100% cache hit (`input_tokens: 0` + `cache_read_input_tokens: 4000`) sums to 4000.
+        let mut anth = Usage::default();
+        anth.update(
+            &json!({"input_tokens": 0, "cache_read_input_tokens": 4000, "output_tokens": 12}),
+            true,
+        );
+        assert_eq!(anth.input, Some(4000));
+        assert_eq!(anth.cached, Some(4000));
+    }
+
+    #[test]
+    fn invalid_input_chunk_error_is_retryable_and_complete_reply_survives_trailing_cutoff()
+    -> Result<()> {
+        struct FailInvalidInput;
+        impl std::io::Read for FailInvalidInput {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "malformed chunk size",
+                ))
+            }
+        }
+        let (tx, _rx) = mpsc::channel();
+        let err = decode_stream_mode(
+            std::io::BufReader::new(FailInvalidInput),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )
+        .unwrap_err();
+        assert!(err.is::<InterruptedStream>(), "{err}");
+
+        // Already-complete reply followed by truncated trailing chunk still succeeds.
+        struct CompleteThenCut {
+            stage: u8,
+        }
+        impl std::io::Read for CompleteThenCut {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.stage {
+                    0 => {
+                        self.stage = 1;
+                        let chunk = b"data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n";
+                        buf[..chunk.len()].copy_from_slice(chunk);
+                        Ok(chunk.len())
+                    }
+                    1 => {
+                        self.stage = 2;
+                        let partial = b"data: {\"usage\":{\"prompt_tokens\":10";
+                        buf[..partial.len()].copy_from_slice(partial);
+                        Ok(partial.len())
+                    }
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "truncated trailer",
+                    )),
+                }
+            }
+        }
+        let (tx, _rx) = mpsc::channel();
+        let reply = decode_stream_mode(
+            std::io::BufReader::new(CompleteThenCut { stage: 0 }),
+            false,
+            false,
+            &AtomicBool::new(false),
+            tx,
+        )?;
+        assert_eq!(reply.content, "done");
         Ok(())
     }
 }

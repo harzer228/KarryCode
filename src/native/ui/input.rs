@@ -45,6 +45,7 @@ pub(in crate::native) enum HitTarget {
     OverviewToggle,
     OverviewTasks,
     OverviewChanges,
+    OverviewChangeFile(usize),
     OverviewToggleMcp,
     OverviewMcp,
     OverviewFolder,
@@ -76,6 +77,7 @@ pub(in crate::native) enum HitTarget {
     QuestionPrev,
     QuestionNext,
     QuestionOption(usize),
+    QuestionMultiNext,
     QuestionCollapse,
     QuestionCancel,
     QuestionConfirm,
@@ -91,6 +93,15 @@ pub(in crate::native) enum HitTarget {
     PanelItem(usize),
     PanelClose,
     StartAction(&'static str),
+    UserMessageMenu(usize),
+    UserPasteToggle(usize),
+    SessionsClose,
+    SessionsNew,
+    SessionsArchive,
+    SessionsScopeToggle,
+    SessionSelect(usize),
+    SessionDelete(usize),
+    SessionDeleteConfirm(bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,6 +121,7 @@ pub(in crate::native) enum UiAction {
     ScrollHistory(i16),
     ScrollPicker(i16),
     ScrollRail(i16),
+    ScrollLeftRail(i16),
     ScrollTabs(i16),
     TabNew,
     TabClose,
@@ -270,7 +282,9 @@ pub(in crate::native) fn route(
                     KeyCode::Char('l' | 'L' | 'д' | 'Д') if key.modifiers == KeyModifiers::ALT => {
                         Some(UiAction::OpenReasoning)
                     }
-                    KeyCode::Char('r' | 'R' | 'к' | 'К') if key.modifiers == KeyModifiers::ALT => {
+                    KeyCode::Char('r' | 'R' | 'к' | 'К')
+                        if key.modifiers == KeyModifiers::CONTROL =>
+                    {
                         Some(UiAction::ToggleReasoningSummary)
                     }
                     KeyCode::Char('n' | 'N' | 'т' | 'Т') if key.modifiers == KeyModifiers::ALT => {
@@ -317,6 +331,8 @@ pub(in crate::native) fn route(
                     };
                     if layout.picker.is_some_and(|r| r.contains(col, row)) {
                         Some(UiAction::ScrollPicker(delta))
+                    } else if layout.left_rail.is_some_and(|r| r.contains(col, row)) {
+                        Some(UiAction::ScrollLeftRail(delta))
                     } else if layout.rail.is_some_and(|r| r.contains(col, row)) {
                         Some(UiAction::ScrollRail(delta))
                     } else if layout.tabs.contains(col, row) {

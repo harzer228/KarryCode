@@ -284,13 +284,19 @@ fn task_spinner_with_depth(phase: u64, p: &Palette, depth: ColorDepth) -> (&'sta
 /// Diagonal gleam intensity in `[0.0, 1.0]` for the 16x16 half-block logo mark.
 /// Sweeps for ~1.0 s once every ~4.2 s so idle screens stay calm.
 pub(super) fn logo_shimmer_factor(col: usize, row: usize, phase: u64) -> f32 {
+    logo_shimmer_factor_for(col, row, 16, phase)
+}
+
+/// Diagonal gleam intensity in `[0.0, 1.0]` for a square half-block logo of `size × size` pixels.
+pub(super) fn logo_shimmer_factor_for(col: usize, row: usize, size: usize, phase: u64) -> f32 {
     let step = phase % LOGO_CYCLE_TICKS;
-    if step >= LOGO_ACTIVE_TICKS {
+    if step >= LOGO_ACTIVE_TICKS || size == 0 {
         return 0.0;
     }
     let progress = step as f32 / (LOGO_ACTIVE_TICKS - 1) as f32;
     let front = -4.0 + progress * 38.0;
-    let diag = (col + row) as f32;
+    let scale = 16.0 / size as f32;
+    let diag = (col as f32 + row as f32) * scale;
     let band = 4.8f32;
     let dist = (diag - front).abs();
     if dist >= band {

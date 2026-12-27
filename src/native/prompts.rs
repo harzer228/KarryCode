@@ -31,7 +31,7 @@ Use search, glob and bounded reads to narrow the scope. Fetch missing output wit
 For multi-step work, use plan to define or resume steps. Update their status as work proceeds and include evidence for completed or blocked steps. \
 Recheck current files after an interruption or conflict. Preserve unrelated edits and avoid repeating completed actions.\n\
 Prefer apply_patch for existing files and apply_changes for related edits across files. Follow local conventions. \
-Use run_task for standard tasks and shell for other commands. Run focused checks, then broader checks as warranted. \
+Use run_task for standard tasks and shell for other commands. Use wait(seconds, reason) instead of shell sleep when waiting for a background process, server, or build. Run focused checks, then broader checks as warranted. \
 Inspect failures before retrying. Retry a transient failure once, then change approach. \
 Report the result, checks actually run and any remaining blockers.";
 
@@ -108,6 +108,12 @@ pub(super) fn skill(name: &str, task: &str, guide: &str) -> String {
 }
 
 pub(super) fn preferences(root: &Path) -> String {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, SystemTime};
+    type PrefsCache = HashMap<std::path::PathBuf, (SystemTime, u64, String)>;
+    static CACHE: OnceLock<Mutex<PrefsCache>> = OnceLock::new();
+
     let path = root.join("agent-instructions.md");
     let Ok(metadata) = fs::symlink_metadata(&path) else {
         return String::new();
@@ -115,21 +121,58 @@ pub(super) fn preferences(root: &Path) -> String {
     if !metadata.is_file() || crate::safe_files::is_link(&metadata) || metadata.len() > 16 * 1024 {
         return String::new();
     }
+    if let Ok(modified) = metadata.modified()
+        && modified
+            .elapsed()
+            .is_ok_and(|age| age >= Duration::from_secs(2))
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some((m, len, cached)) = guard.get(&path)
+        && *m == modified
+        && *len == metadata.len()
+    {
+        return cached.clone();
+    }
     let mut value = String::new();
-    if fs::File::open(path)
+    if fs::File::open(&path)
         .and_then(|file| file.take(16 * 1024 + 1).read_to_string(&mut value))
         .is_err()
         || value.len() > 16 * 1024
     {
         return String::new();
     }
+    if let Ok(modified) = metadata.modified()
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
+        guard.insert(path, (modified, metadata.len(), value.clone()));
+    }
     value
 }
 
 pub(super) fn system(provider: &Provider, mode: RequestMode, extra: &str) -> String {
-    let mut sections = vec!["You are KarryCode, a terminal coding assistant.", REASONING];
+    let safe_model: String = provider
+        .model
+        .chars()
+        .filter(|c| c.is_ascii() && !c.is_control())
+        .take(128)
+        .collect();
+    let identity = if safe_model.is_empty() {
+        "You are an AI coding assistant running inside the KarryCode terminal harness. Speak from your own identity rather than claiming to be KarryCode.".to_owned()
+    } else {
+        format!(
+            "You are an AI coding assistant (model: {safe_model}) running inside the KarryCode terminal harness. Speak from your own identity rather than claiming to be KarryCode."
+        )
+    };
+    let mut sections: Vec<&str> = vec![identity.as_str(), REASONING];
     if provider.chat_only {
         sections.extend([REPLIES, CHAT]);
+    } else if mode.greeting {
+        sections.extend([
+            REPLIES,
+            "This is a conversational greeting inside an active coding workspace. Reply briefly and naturally from your own identity; project tools will be available as soon as the user gives a task.",
+        ]);
     } else if mode.worker {
         sections.extend([TOOLS, WORKER]);
     } else {
@@ -147,7 +190,7 @@ pub(super) fn system(provider: &Provider, mode: RequestMode, extra: &str) -> Str
                 sections.push(CREATOR);
             }
         }
-        if mode.search && !mode.planning {
+        if mode.search {
             sections.push("When external facts matter, use web_search and verify relevant sources before citing them.");
         }
         if mode.desktop && !mode.planning && !mode.headless {
@@ -157,8 +200,25 @@ pub(super) fn system(provider: &Provider, mode: RequestMode, extra: &str) -> Str
     if mode.headless {
         sections.push(HEADLESS);
     }
-    if !provider.chat_only && !mode.worker && !extra.is_empty() {
-        sections.push(extra);
+    let mut owned_chat_extra = None;
+    if !mode.worker && !extra.is_empty() {
+        if provider.chat_only || mode.greeting {
+            let runtime_lines: Vec<&str> = extra
+                .lines()
+                .filter(|line| {
+                    line.starts_with("Current local time:")
+                        || line.starts_with("Current session event:")
+                })
+                .collect();
+            if !runtime_lines.is_empty() {
+                owned_chat_extra = Some(runtime_lines.join("\n"));
+            }
+        } else {
+            sections.push(extra);
+        }
+    }
+    if let Some(chat_extra) = owned_chat_extra.as_deref() {
+        sections.push(chat_extra);
     }
     sections.join("\n")
 }
@@ -291,6 +351,16 @@ mod tests {
         assert!(with_desktop.is_ascii());
         assert!(with_desktop.contains("computer_list"));
         assert!(with_desktop.contains("Stay strictly focused"));
+        let plan_with_search = system(
+            &model,
+            RequestMode {
+                planning: true,
+                search: true,
+                ..Default::default()
+            },
+            "",
+        );
+        assert!(plan_with_search.contains("web_search"));
         let worker = RequestMode {
             worker: true,
             ..Default::default()
@@ -303,5 +373,43 @@ mod tests {
         let selected = skill("sample", plan, extra);
         assert!(selected.contains(plan));
         assert!(selected.ends_with(extra));
+    }
+
+    #[test]
+    fn identity_uses_model_id_and_greeting_mode_omits_tools_without_claiming_no_access()
+    -> anyhow::Result<()> {
+        let mut model = provider("fixture", "", 128_000);
+        model.model = "deepseek/deepseek-v4.1-flash".into();
+        let sys = system(&model, RequestMode::default(), "");
+        assert!(sys.is_ascii());
+        assert!(!sys.contains("You are KarryCode"));
+        assert!(sys.contains("model: deepseek/deepseek-v4.1-flash"));
+        assert!(sys.contains("running inside the KarryCode terminal harness"));
+
+        // Non-ASCII / control characters in model ID are sanitized so built-in prompt stays ASCII.
+        model.model = "модель\nfoo".into();
+        let sanitized = system(&model, RequestMode::default(), "");
+        assert!(sanitized.is_ascii());
+        assert!(sanitized.contains("model: foo"));
+
+        // Plain greeting in Agent mode omits tools without claiming "no tools or live project access".
+        model.chat_only = false;
+        model.model = "gpt-5".into();
+        let mode = RequestMode {
+            greeting: true,
+            ..Default::default()
+        };
+        let history = [Message {
+            role: "user".into(),
+            content: "Привет".into(),
+            ..Default::default()
+        }];
+        let plan = prepare_work_request(&model, &history, mode, "", &WireCalls::new())?;
+        assert!(plan.body.get("tools").is_none());
+        let sent_sys = plan.body["messages"][0]["content"].as_str().unwrap();
+        assert!(sent_sys.is_ascii());
+        assert!(!sent_sys.contains("You have no tools or live project access"));
+        assert!(sent_sys.contains("model: gpt-5"));
+        Ok(())
     }
 }
