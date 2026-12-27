@@ -279,7 +279,7 @@ impl Workspace {
         #[cfg(unix)]
         {
             let _ = command;
-            let mut probe = linux_command(self.temp.path(), relative)?;
+            let mut probe = linux_command(self.temp.path(), relative, false)?;
             probe.arg("/bin/true");
             let result = tasks::execute_cancellable(probe, self.temp.path(), 3, cancel)?;
             ensure!(
